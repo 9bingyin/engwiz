@@ -46,7 +46,7 @@ pub fn main(init: std.process.Init) !u8 {
     var dns = try engwiz.dns.Service.init(init.io, init.gpa, &config);
     var proxy = try engwiz.Proxy.init(init.io, init.gpa, &config);
     defer proxy.deinit();
-    const net = try engwiz.network.Network.init(init.io, g.lan, g.wan, config.link_mode);
+    var net = try engwiz.network.Network.init(init.io, init.gpa, g.lan, g.wan, config.link_mode);
     defer net.deinit(init.io);
     var controller = try engwiz.Controller.init(init.gpa, &net, &config.policy);
     defer controller.deinit();
@@ -54,8 +54,8 @@ pub fn main(init: std.process.Init) !u8 {
     defer dns.stop();
     try proxy.start(&net, &controller, if (config.settings.dns != null) &dns.handler.table else null);
     defer proxy.stop();
-    std.log.info("TCX active: LAN={s} WAN={s} link={s} fallback={t}", .{
-        g.lan orelse "-", g.wan orelse "-", if (net.netkit) "netkit" else "veth", config.policy.fallback.action,
+    std.log.info("TCX active: LAN={f} WAN={f} link={s} fallback={t}", .{
+        std.json.fmt(g.lan, .{}), std.json.fmt(g.wan, .{}), if (net.netkit) "netkit" else "veth", config.policy.fallback.action,
     });
     var fds = [_]linux.pollfd{
         .{ .fd = signal_fd, .events = linux.POLL.IN },

@@ -19,7 +19,7 @@ test "JSONC keeps escaped strings, strips comments and trailing commas regardles
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const data =
-        \\{ "gateway":{"lan":"lan",}, // WAN omitted
+        \\{ "gateway":{"lan":["lan"],}, // WAN omitted
         \\  "outbounds":{"edge":{"address":"localhost:1080", "username":"abc", "password":"//x\"/* */\\",}},
         \\  "dns":{"listen":["[fd00::1]:53",],"upstream":"127.0.0.1:5353","reject_qtypes":["HTTPS"]},
         \\  "route":{"rules":["NETWORK,tcp,direct","MATCH,edge", /*
@@ -30,7 +30,8 @@ test "JSONC keeps escaped strings, strips comments and trailing commas regardles
         defer cfg.deinit();
         try t.expectEqualStrings("//x\"/* */\\", cfg.settings.outbounds.get("edge").?.password.?);
         try t.expect(cfg.settings.outbounds.get("edge").?.udp);
-        try t.expectEqualStrings("lan", cfg.settings.gateway.lan.?);
+        try t.expectEqualStrings("lan", cfg.settings.gateway.lan[0]);
+        try t.expectEqual(0, cfg.settings.gateway.wan.len);
         try t.expectEqual(30, cfg.settings.sniffing.timeout_ms);
         try t.expectEqual(1, cfg.policy.fallback.outbound);
         try t.expect(cfg.policy.usesProxy());
@@ -38,12 +39,29 @@ test "JSONC keeps escaped strings, strips comments and trailing commas regardles
     try t.expectError(error.UnterminatedComment, fixture(tmp, &arena, "b.jsonc", "{/*"));
 }
 
+test "interface lists allow shared names across roles and an empty side" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "[]", "[\"a\",\"w\"]" }, [_]usize{ 0, 2 }) |wan, count| {
+        const data = try std.mem.concat(arena.allocator(), u8, &.{
+            "{\"gateway\":{\"lan\":[\"a\",\"engwiz0\"],\"wan\":", wan, "},\"route\":{\"rules\":[\"MATCH,direct\"]}}",
+        });
+        var cfg = try config.parse(&arena, t.io, "interfaces", data);
+        defer cfg.deinit();
+        const g = cfg.settings.gateway;
+        try t.expectEqual(2, g.lan.len);
+        try t.expectEqualStrings("engwiz0", g.lan[1]);
+        try t.expectEqual(count, g.wan.len);
+        if (count != 0) try t.expectEqualStrings("a", g.wan[0]);
+    }
+}
+
 test "reject incomplete, ambiguous and malformed policies" {
     t.log_level = .err;
     defer t.log_level = .warn;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    const start = "{\"gateway\":{\"wan\":\"wan\"},";
+    const start = "{\"gateway\":{\"wan\":[\"wan\"]},";
     const rules = start ++ "\"route\":{\"rules\":[\"";
     const end = "\",\"MATCH,direct\"]}}";
     const final = "\"route\":{\"rules\":[\"MATCH,block\"]}}";
@@ -71,11 +89,23 @@ test "reject incomplete, ambiguous and malformed policies" {
         .{ error.InvalidDomain, rules ++ "DOMAIN,x\\u0007.example.org,direct" ++ end },
         .{ error.InvalidDomain, rules ++ "DOMAIN," ++ @as([64]u8, @splat('x')) ++ ".org,direct" ++ end },
         .{ error.MissingInterface, "{\"gateway\":{}," ++ final },
-        .{ error.ConflictingInterfaces, "{\"gateway\":{\"lan\":\"a\",\"wan\":\"a\"}," ++ final },
-        .{ error.InvalidLinkMode, "{\"gateway\":{\"wan\":\"w\",\"link\":\"tun\"}," ++ final },
+        .{ error.UnexpectedToken, "{\"gateway\":{\"lan\":\"a\"}," ++ final },
+        .{ error.MissingInterface, "{\"gateway\":{\"lan\":[],\"wan\":[]}," ++ final },
+        .{ error.DuplicateInterface, "{\"gateway\":{\"lan\":[\"a\",\"b\",\"a\"]}," ++ final },
+        .{ error.DuplicateInterface, "{\"gateway\":{\"wan\":[\"w\",\"w\"]}," ++ final },
+        .{ error.InvalidInterface, "{\"gateway\":{\"wan\":[\"ok\",\"\"]}," ++ final },
+        .{ error.InvalidInterface, "{\"gateway\":{\"wan\":[\"ok\",\"a/b\"]}," ++ final },
+        .{ error.InvalidInterface, "{\"gateway\":{\"wan\":[\"ok\",\"a:b\"]}," ++ final },
+        .{ error.InvalidInterface, "{\"gateway\":{\"wan\":[\"ok\",\"x y\"]}," ++ final },
+        .{ error.InvalidInterface, "{\"gateway\":{\"wan\":[\"ok\",\"..\"]}," ++ final },
+        .{ error.InvalidInterface, "{\"gateway\":{\"wan\":[\"ok\",\"0123456789abcdef\"]}," ++ final },
+        .{ error.InvalidInterface, "{\"gateway\":{\"wan\":[\"ok\",\"a\\u0000b\"]}," ++ final },
+        .{ error.InvalidInterface, "{\"gateway\":{\"wan\":[\"ok\",\"engwiz-peer\"]}," ++ final },
+        .{ error.InvalidInterface, "{\"gateway\":{\"wan\":[\"ok\",\"engwiz-host\"]}," ++ final },
+        .{ error.InvalidLinkMode, "{\"gateway\":{\"wan\":[\"w\"],\"link\":\"tun\"}," ++ final },
         .{ error.UnknownField, start ++ "\"route\":{\"dial_mode\":\"ip\",\"rules\":[]}}" },
         .{ error.UnknownField, start ++ "\"route\":{\"final\":\"direct\",\"rules\":[]}}" },
-        .{ error.UnknownField, "{\"gateway\":{\"lan\":\"a\",\"geodata_dir\":\".\"}," ++ final },
+        .{ error.UnknownField, "{\"gateway\":{\"lan\":[\"a\"],\"geodata_dir\":\".\"}," ++ final },
         .{ error.MissingMatch, start ++ "\"route\":{\"rules\":[]}}" },
         .{ error.MissingMatch, rules ++ "NETWORK,tcp,block\"]}}" },
         .{ error.MatchNotLast, rules ++ "MATCH,block\",\"NETWORK,udp,direct\"]}}" },
@@ -106,7 +136,7 @@ test "first match across inherited CIDRs, exact, suffix, keyword, ports and prot
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var cfg = try config.parse(&arena, t.io, "test",
-        \\{"gateway":{"wan":"wan"},"outbounds":{"p":{"address":"127.0.0.1:1080"}},
+        \\{"gateway":{"wan":["wan"]},"outbounds":{"p":{"address":"127.0.0.1:1080"}},
         \\ "sniffing":{"skip":["DOMAIN-SUFFIX,push.test","IP-CIDR,203.0.113.0/25"]},
         \\ "route":{"rules":["DOMAIN,Exact.test,p","IP-CIDR,203.0.0.0/16,direct",
         \\ "DOMAIN-SUFFIX,example.org,p","IP-CIDR,203.0.113.1/24,block","DOMAIN-KEYWORD,ALGOLIA,p",
@@ -137,7 +167,7 @@ test "configured order, protocol priority and static sniff short circuits" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var cfg = try config.parse(&arena, t.io, "test",
-        \\{"gateway":{"lan":"lan"},"outbounds":{"p":{"address":"host:1080"}},
+        \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"address":"host:1080"}},
         \\ "sniffing":{"enable":true,"protocols":["http,80,8080-8880","tls,443","stun","quic,443"],
         \\ "skip":["IP-CIDR,192.0.2.0/24","DOMAIN,skip.test"]},
         \\ "route":{"rules":["DST-PORT,8081,block","DOMAIN,fast.test,direct","PROTOCOL,http,p",
@@ -153,7 +183,7 @@ test "configured order, protocol priority and static sniff short circuits" {
     try t.expectEqual(.block, (try p.matchRoute(null, ip, tcp, 80, null)).action);
     try t.expectEqual(.direct, (try p.matchRoute("fast.test", ip, tcp, 80, .http)).action);
     try t.expectEqual(.block, (try p.matchRoute(null, ip, udp, 443, .quic)).action);
-    var session = (try cfg.beginSniff(null, null, ip, tcp, 80, 100)).?;
+    const session = (try cfg.beginSniff(arena.allocator(), null, null, ip, tcp, 80, 100)).?;
     try t.expect(session.feed(129, "GET /") == .need_more);
     try t.expect(session.feed(130, "GET /") == .not_applicable);
     try t.expect(!try p.shouldSniff(null, null, ip, tcp, 8081));
@@ -171,7 +201,7 @@ test "unknown domain and conflicting names only defer on domain-capable services
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var cfg = try config.parse(&arena, t.io, "domain",
-        \\{"gateway":{"lan":"a"},"sniffing":{"enable":true,"protocols":["tls,443","stun,3478"],
+        \\{"gateway":{"lan":["a"]},"sniffing":{"enable":true,"protocols":["tls,443","stun,3478"],
         \\ "skip":["IP-CIDR,192.0.2.0/24"]},
         \\ "route":{"rules":["DOMAIN,a.test,block","MATCH,direct"]}}
     );
@@ -189,7 +219,7 @@ test "unknown domain and conflicting names only defer on domain-capable services
     try t.expect(!try p.shouldSniff(null, .{ .skip = 1 }, ip, tcp, 443));
 
     var stun = try config.parse(&arena, t.io, "stun",
-        \\{"gateway":{"lan":"a"},"sniffing":{"enable":true,"protocols":["stun"]},
+        \\{"gateway":{"lan":["a"]},"sniffing":{"enable":true,"protocols":["stun"]},
         \\ "route":{"rules":["DOMAIN,a.test,block","MATCH,direct"]}}
     );
     defer stun.deinit();
@@ -201,7 +231,7 @@ test "protocol miss retains unambiguous domain decisions unless sniffing supplie
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var cfg = try config.parse(&arena, t.io, "projection",
-        \\{"gateway":{"lan":"a"},"outbounds":{"p":{"address":"host:1080"},"q":{"address":"host:1081"}},
+        \\{"gateway":{"lan":["a"]},"outbounds":{"p":{"address":"host:1080"},"q":{"address":"host:1081"}},
         \\ "sniffing":{"enable":true,"protocols":["http"]},
         \\ "route":{"rules":["PROTOCOL,http,p","DOMAIN-SUFFIX,deny.test,block","DOMAIN-SUFFIX,pass.test,direct","DOMAIN-SUFFIX,via.test,q","MATCH,p"]}}
     );
@@ -221,7 +251,7 @@ test "disabled sniffing does not install redundant skip prefixes" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var cfg = try config.parse(&arena, t.io, "test",
-        \\{"gateway":{"lan":"a"},"sniffing":{"skip":["IP-CIDR,10.0.0.0/8"]},
+        \\{"gateway":{"lan":["a"]},"sniffing":{"skip":["IP-CIDR,10.0.0.0/8"]},
         \\ "route":{"rules":["IP-CIDR,10.0.0.0/8,block","IP-CIDR,10.1.0.0/16,block",
         \\ "IP-CIDR,10.1.2.0/24,direct","MATCH,direct"]}}
     );
@@ -238,7 +268,7 @@ test "parent lookup backtracks across siblings, including /0 and non-byte-aligne
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var cfg = try config.parse(&arena, t.io, "policy",
-        \\{"gateway":{"lan":"a"},"route":{"rules":[
+        \\{"gateway":{"lan":["a"]},"route":{"rules":[
         \\ "IP-CIDR,2001:db8::1/128,block","IP-CIDR,2001:db8::/33,direct",
         \\ "IP-CIDR,2001:db8:1000::/36,block","IP-CIDR,0.0.0.0/0,direct","IP-CIDR,::/0,block","MATCH,block"]}}
     );
@@ -272,7 +302,7 @@ test "DOMAIN-REGEX preserves commas, priority and sniffing exclusions" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var cfg = try config.parse(&arena, t.io, "regex",
-        \\{"gateway":{"lan":"a"},"sniffing":{"skip":["DOMAIN-REGEX,^(?:skip|备用)\\d{1,2}\\.test$"]},
+        \\{"gateway":{"lan":["a"]},"sniffing":{"skip":["DOMAIN-REGEX,^(?:skip|备用)\\d{1,2}\\.test$"]},
         \\ "route":{"rules":["DOMAIN-REGEX,(?i)^(?:ONE|two)\\d{2,4}\\.test$,block","DOMAIN-SUFFIX,test,direct","MATCH,block"]}}
     );
     defer cfg.deinit();
@@ -292,7 +322,7 @@ test "DNS labels, regex deduplication, limits and cleanup" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var cfg = try config.parse(&arena, t.io, "test",
-        \\{"gateway":{"lan":"lan"},"outbounds":{"p":{"address":"host:1080","udp":false}},
+        \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"address":"host:1080","udp":false}},
         \\ "sniffing":{"skip":["DOMAIN-REGEX,^x$"]},
         \\ "route":{"rules":["DOMAIN-REGEX,^x$,block","DOMAIN-REGEX,^x$,direct",
         \\ "DOMAIN-REGEX,(*NO_JIT)(*LIMIT_MATCH=1)^(a+)+$,block",
@@ -318,7 +348,7 @@ test "concurrent regex lookups share a policy, not match data" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var cfg = try config.parse(&arena, t.io, "test",
-        \\{"gateway":{"wan":"wan"},"route":{"rules":["DOMAIN-REGEX,^api\\d+$,block","MATCH,direct"]}}
+        \\{"gateway":{"wan":["wan"]},"route":{"rules":["DOMAIN-REGEX,^api\\d+$,block","MATCH,direct"]}}
     );
     defer cfg.deinit();
     const Worker = struct {
@@ -348,7 +378,7 @@ test "inverse GeoIP complements overlapping CIDRs across both address families" 
         field(2, field(1, "\xcb\x00\x71\x00") ++ "\x10\x18"));
     try tmp.dir.writeFile(t.io, .{ .sub_path = "geoip.dat", .data = ips });
     var cfg = try fixture(tmp, &arena, "inv.json",
-        \\{"gateway":{"lan":"a","geoip":"geoip.dat"},"route":{"rules":["GEOIP,INV,block","MATCH,direct"]}}
+        \\{"gateway":{"lan":["a"],"geoip":"geoip.dat"},"route":{"rules":["GEOIP,INV,block","MATCH,direct"]}}
     );
     defer cfg.deinit();
     try t.expectEqual(.direct, (try cfg.policy.matchRoute(null, ip, tcp, 1, null)).action);
@@ -389,7 +419,7 @@ test "stream selected GeoIP and GeoSite groups, filter attributes and match Rege
     try tmp.dir.writeFile(t.io, .{ .sub_path = "extra.dat", .data = ips });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "geosite.dat", .data = sites });
     const data =
-        \\{"gateway":{"lan":"eth0","geoip":"extra.dat","geosite":"geosite.dat"},"sniffing":{"skip":["GEOSITE,ai-!cn@!CN","GEOIP,TEST"]},
+        \\{"gateway":{"lan":["eth0"],"geoip":"extra.dat","geosite":"geosite.dat"},"sniffing":{"skip":["GEOSITE,ai-!cn@!CN","GEOIP,TEST"]},
         \\ "route":{"rules":["GEOSITE,AI-!cn@cn,block","GEOSITE,ai-!cn,direct","GEOIP,test,block","MATCH,direct"]}}
     ;
     var cfg = try fixture(tmp, &arena, "a.json", data);

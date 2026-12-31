@@ -164,10 +164,22 @@ fn listener(slot: abi.Slot) !i32 {
 
 pub const LinkMode = enum { auto, veth };
 
+pub const Interface = [:0]const u8;
+
+pub fn validateInterface(name: Interface) !void {
+    if (name.len == 0 or name.len >= c.IF_NAMESIZE or std.mem.findAny(u8, name, "/:\x00 \t\r\n\x0b\x0c") != null)
+        return error.InvalidInterface;
+    for ([_][]const u8{ ".", "..", host, peer }) |reserved|
+        if (std.mem.eql(u8, name, reserved)) return error.InvalidInterface;
+}
+
+const Interfaces = std.array_hash_map.Auto(u32, u8);
+
 pub const Network = struct {
     ns: Namespace,
-    lan_index: u32,
-    wan_index: u32,
+    gpa: std.mem.Allocator,
+    ifaces: Interfaces,
+    multi_lan: bool,
     host_index: u32,
     peer_index: u32,
     peer_nsid: u32,
@@ -176,11 +188,18 @@ pub const Network = struct {
     udp: i32,
 
     // ip must fork synchronously on the calling OS thread inside withNetns (std.Io.Threaded).
-    pub fn init(io: std.Io, lan: ?[:0]const u8, wan: ?[:0]const u8, mode: LinkMode) !Network {
-        if (lan == null and wan == null) return error.MissingInterface;
-        const lan_index = if (lan) |name| try index(name) else 0;
-        const wan_index = if (wan) |name| try index(name) else 0;
-        if (lan_index == wan_index) return error.ConflictingInterfaces;
+    pub fn init(io: Io, gpa: std.mem.Allocator, lan: []const Interface, wan: []const Interface, mode: LinkMode) !Network {
+        if (lan.len == 0 and wan.len == 0) return error.MissingInterface;
+        var ifaces: Interfaces = .empty;
+        errdefer ifaces.deinit(gpa);
+        for ([_][]const Interface{ lan, wan }, [_]u8{ abi.Iface.lan, abi.Iface.wan }) |names, role| {
+            for (names) |name| {
+                try validateInterface(name);
+                const entry = try ifaces.getOrPutValue(gpa, try index(name), 0);
+                if (entry.value_ptr.* & role != 0) return error.DuplicateInterface;
+                entry.value_ptr.* |= role;
+            }
+        }
         const ns = try Namespace.init();
         errdefer ns.deinit();
 
@@ -199,8 +218,9 @@ pub const Network = struct {
 
         var net: Network = .{
             .ns = ns,
-            .lan_index = lan_index,
-            .wan_index = wan_index,
+            .gpa = gpa,
+            .ifaces = ifaces,
+            .multi_lan = lan.len > 1,
             .host_index = host_index,
             .peer_index = undefined,
             .peer_nsid = try rtnl.peerNsid(host_index),
@@ -244,7 +264,8 @@ pub const Network = struct {
         };
     }
 
-    pub fn deinit(net: Network, io: std.Io) void {
+    pub fn deinit(net: *Network, io: Io) void {
+        net.ifaces.deinit(net.gpa);
         _ = linux.close(net.udp);
         _ = linux.close(net.tcp);
         // Namespace destruction is asynchronous; allow an immediate restart.

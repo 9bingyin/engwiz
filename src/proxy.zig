@@ -43,6 +43,7 @@ limit: usize = 0,
 next_id: u64 = 4,
 sessions: Map.Auto(u64, *Session) = .empty,
 datagrams: Map.Auto(abi.Flow, *Session) = .empty,
+owners: Map.Auto(abi.Flow, struct { ifindex: u32, count: u32 }) = .empty,
 next_deadline: i64 = never,
 warning: errors.Warning = .{},
 udp_warning: errors.Warning = .{},
@@ -110,14 +111,15 @@ fn watch(self: *Proxy, fd: i32, op: u32, events: u32, id: u64) !void {
     try errors.check(linux.epoll_ctl(self.epoll, op, fd, &ev));
 }
 
+fn clearSessions(self: *Proxy) void {
+    for (self.sessions.values()) |s| s.destroy(self);
+    self.sessions.clearAndFree(self.gpa);
+    self.datagrams.clearAndFree(self.gpa);
+    self.owners.clearAndFree(self.gpa);
+}
+
 fn run(self: *Proxy) void {
-    defer {
-        for (self.sessions.values()) |s| s.destroy(self.gpa);
-        self.sessions.deinit(self.gpa);
-        self.datagrams.deinit(self.gpa);
-        self.sessions = .empty;
-        self.datagrams = .empty;
-    }
+    defer self.clearSessions();
     self.serve() catch |err| {
         std.log.err("proxy event loop: {t}", .{err});
         network.signal(self.wake);
@@ -219,7 +221,7 @@ const Socket = struct {
 const Session = struct {
     id: u64,
     flow: abi.Flow,
-    phase: union(enum) { sniffing, connecting, handshake, resolving: RelayLookup, relay, blocked } = .sniffing,
+    phase: union(enum) { sniffing: ?abi.Route, connecting, handshake, resolving: RelayLookup, relay, blocked } = .{ .sniffing = null },
     deadline: i64 = never,
     // Front is the accepted TCP or connected UDP socket. Back is always TCP:
     // upstream transport for streams, association control for proxied datagrams.
@@ -228,6 +230,7 @@ const Session = struct {
     target: socks.Target,
     name: [std.Io.net.HostName.max_len]u8 = undefined,
     intercepted: abi.Route,
+    claimed: bool = false,
     projection: ?abi.Projection = null,
     outbound: u32 = 0,
     handshake: socks.Handshake = undefined,
@@ -245,9 +248,41 @@ const Session = struct {
         self.target.domain = dest;
     }
 
-    fn destroy(self: *Session, gpa: Allocator) void {
+    fn prepare(self: *Session, cfg: *const config.Config, gpa: Allocator, now_ms: i64) !?abi.Route {
+        const host = self.target.domain;
+        const ip = self.address();
+        const l4 = self.flow.protocol;
+        const port = self.target.ip.getPort();
+        self.sniffer = try cfg.beginSniff(gpa, host, self.projection, ip, l4, port, now_ms);
+        if (self.sniffer == null) {
+            const action = if (host == null and self.intercepted.outbound != 0)
+                self.intercepted
+            else
+                try cfg.policy.matchProjected(host, self.projection, ip, l4, port, null);
+            if (action.action != .proxy or host != null) return action;
+            if (l4 == linux.IPPROTO.UDP and !(try cfg.settings.outbound(action.outbound)).udp) return action;
+            self.sniffer = try cfg.beginDestinationSniff(gpa, self.projection, ip, l4, port, now_ms) orelse return action;
+            self.phase = .{ .sniffing = action };
+        }
+        return null;
+    }
+
+    fn finishSniff(self: *Session, cfg: *const config.Config, result: sniff.Result) !abi.Route {
+        const protocol = if (result == .found) result.found.protocol else null;
+        const detected = if (result == .found) result.found.domain else null;
+        const host = self.target.domain orelse detected;
+        if (self.target.domain == null and cfg.settings.sniffing.override_destination) {
+            if (detected) |name| self.setHost(name);
+        }
+        if (self.phase.sniffing) |fixed_route| return fixed_route;
+        return cfg.policy.matchProjected(host, self.projection, self.address(), self.flow.protocol, self.target.ip.getPort(), protocol);
+    }
+
+    fn destroy(self: *Session, proxy: *Proxy) void {
+        const gpa = proxy.gpa;
         if (self.front.fd >= 0) _ = linux.close(self.front.fd);
         if (self.back.fd >= 0) _ = linux.close(self.back.fd);
+        if (self.claimed) proxy.release(self.flow);
         if (self.sniffer) |state| gpa.destroy(state);
         if (self.stream) |stream| gpa.destroy(stream);
         self.queue.clear(gpa);
@@ -259,7 +294,7 @@ fn remove(self: *Proxy, s: *Session) void {
     if (s.stream == null) _ = self.datagrams.swapRemove(s.flow);
     _ = self.sessions.swapRemove(s.id);
     if (self.sessions.count() == 0) self.next_deadline = never;
-    s.destroy(self.gpa);
+    s.destroy(self);
 }
 
 fn create(self: *Proxy, flow: abi.Flow, client: i32, intercepted: abi.Route) !*Session {
@@ -290,44 +325,255 @@ fn keepAlive(fd: i32) !void {
 
 fn accept(self: *Proxy) !void {
     const fd = try descriptor(linux.accept4(self.net.tcp, null, null, flags));
-    const s = blk: {
+    const s, const index = blk: {
         errdefer _ = linux.close(fd);
         try keepAlive(fd);
         const flow = try transparent.tcpFlow(fd);
-        break :blk try self.create(flow, fd, try self.controller.interceptedRoute(flow));
+        const cached = try self.controller.interceptedRoute(flow);
+        break :blk .{ try self.create(flow, fd, cached.route), cached.ifindex };
     };
     errdefer self.remove(s);
-    try self.begin(s);
+    try self.begin(s, index);
 }
 
-fn begin(self: *Proxy, s: *Session) !void {
+// A reused TCP tuple can be accepted before the previous session is removed.
+fn claim(self: *Proxy, flow: abi.Flow, index: u32) !void {
+    const entry = try self.owners.getOrPutValue(self.gpa, flow, .{ .ifindex = index, .count = 0 });
+    if (entry.found_existing) {
+        if (entry.value_ptr.ifindex != index) return error.EEXIST;
+    } else {
+        errdefer _ = self.owners.swapRemove(flow);
+        try self.controller.claim(flow, index);
+    }
+    entry.value_ptr.count += 1;
+}
+
+fn release(self: *Proxy, flow: abi.Flow) void {
+    const owner = self.owners.getPtr(flow).?;
+    owner.count -= 1;
+    if (owner.count != 0) return;
+    _ = self.owners.swapRemove(flow);
+    self.controller.release(flow) catch |err| std.log.warn("release LAN flow: {t}", .{err});
+}
+
+fn begin(self: *Proxy, s: *Session, index: u32) !void {
+    if (self.net.multi_lan and index != 0) {
+        try self.claim(s.flow, index);
+        s.claimed = true;
+    }
     if (self.table) |table| {
         const snapshot = table.lookup(&s.name, s.address());
         s.target.domain = snapshot.host;
         s.projection = snapshot.projection;
     }
-    const state = try self.cfg.beginSniff(s.target.domain, s.projection, s.address(), s.flow.protocol, s.target.ip.getPort(), self.now());
-    if (state) |value| {
-        const sniffer = try self.gpa.create(sniff.Session);
-        s.sniffer = sniffer;
-        sniffer.* = value;
-        self.schedule(s, value.deadline_ms);
-        if (s.stream != null) try s.front.interest(self, s.id, EP.IN);
-    } else if (s.intercepted.outbound != 0) {
-        try self.dial(s, s.intercepted);
-    } else try self.route(s, .not_applicable);
+    if (try s.prepare(self.cfg, self.gpa, self.now())) |action| return self.dial(s, action);
+    self.schedule(s, s.sniffer.?.deadline_ms);
+    if (s.stream != null) try s.front.interest(self, s.id, EP.IN);
 }
 
 fn route(self: *Proxy, s: *Session, result: sniff.Result) !void {
-    var protocol: ?sniff.Protocol = null;
-    if (result == .found) {
-        protocol = result.found.protocol;
-        if (result.found.domain) |name| s.setHost(name);
-    }
-    if (s.sniffer) |state| self.gpa.destroy(state);
+    const action = try s.finishSniff(self.cfg, result);
+    self.gpa.destroy(s.sniffer.?);
     s.sniffer = null;
-    const action = try self.cfg.policy.matchProjected(s.target.domain, s.projection, s.address(), s.flow.protocol, s.target.ip.getPort(), protocol);
     try self.dial(s, action);
+}
+
+pub const testing = if (@hasDecl(@import("root"), "engwiz_integration")) struct {
+    // Reproduce listener-first event ordering without relying on the TCP reset timing.
+    pub fn reconnect(proxy: *Proxy, net: *const network.Network, controller: *const Controller, index: u32, other: u32) !void {
+        proxy.controller = controller;
+        proxy.net = net;
+        proxy.limit = 2;
+        proxy.epoll = try descriptor(linux.epoll_create1(EP.CLOEXEC));
+        defer proxy.closePoller();
+        defer proxy.clearSessions();
+        const key = testSession(linux.IPPROTO.TCP, 443, 1).flow;
+        try controller.claim(key, other);
+        try std.testing.expectError(error.EEXIST, open(proxy, key, index));
+        try std.testing.expectEqual(0, proxy.owners.count());
+        try controller.release(key);
+        {
+            const old = try open(proxy, key, index);
+            const fresh = try open(proxy, key, index);
+            defer proxy.remove(fresh);
+            proxy.remove(old);
+            try std.testing.expectError(error.EEXIST, open(proxy, key, other));
+            try std.testing.expectError(error.EEXIST, controller.claim(key, other));
+        }
+        try controller.claim(key, other);
+        try controller.release(key);
+    }
+
+    fn open(proxy: *Proxy, key: abi.Flow, index: u32) !*Session {
+        const s = blk: {
+            const fd = try descriptor(linux.socket(linux.AF.INET, linux.SOCK.STREAM | flags, 0));
+            errdefer _ = linux.close(fd);
+            break :blk try proxy.create(key, fd, .{ .action = .proxy, .outbound = 1 });
+        };
+        errdefer proxy.remove(s);
+        try proxy.begin(s, index);
+        return s;
+    }
+} else struct {};
+
+fn testSession(l4: u8, port: u16, outbound: u32) Session {
+    var flow = std.mem.zeroes(abi.Flow);
+    flow.version = 4;
+    flow.dst.bytes[0..4].* = .{ 203, 0, 113, 1 };
+    flow.dport = std.mem.nativeToBig(u16, port);
+    flow.protocol = l4;
+    return .{
+        .id = 4,
+        .flow = flow,
+        .target = .{ .ip = transparent.endpoint(flow.dst, flow.version, flow.dport) },
+        .intercepted = .{ .action = .proxy, .outbound = outbound },
+    };
+}
+
+test "unique DNS rechecks a cached proxy route before dialing" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var cfg = try config.parse(&arena, t.io, "snapshot",
+        \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"address":"p:1080"},"q":{"address":"q:1080"}},
+        \\ "route":{"rules":["DOMAIN,a.test,p","DOMAIN,b.test,q","MATCH,block"]}}
+    );
+    defer cfg.deinit();
+    for ([_][]const u8{ "b.test", "blocked.test" }, [_]abi.Route{ .{ .action = .proxy, .outbound = 2 }, .{ .action = .block } }) |name, expected| {
+        var s = testSession(linux.IPPROTO.TCP, 443, 1);
+        s.setHost(name);
+        s.projection = .{ .bits = try cfg.policy.matchDomain(name) };
+        try t.expectEqual(expected, (try s.prepare(&cfg, arena.allocator(), 0)).?);
+        try t.expectEqualStrings(name, s.target.domain.?);
+    }
+}
+
+test "UDP-disabled proxy skips destination sniff but still allows protocol routing" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var cfg = try config.parse(&arena, t.io, "udp",
+        \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"address":"p:1080","udp":false}},
+        \\ "sniffing":{"enable":true,"protocols":["quic","stun,3478"]},
+        \\ "route":{"rules":["PROTOCOL,stun,direct","MATCH,p"]}}
+    );
+    defer cfg.deinit();
+    var fixed = testSession(linux.IPPROTO.UDP, 443, 1);
+    try t.expectEqual(cfg.policy.fallback, try fixed.prepare(&cfg, t.failing_allocator, 0));
+    var pending = testSession(linux.IPPROTO.UDP, 3478, 0);
+    try t.expect(try pending.prepare(&cfg, arena.allocator(), 0) == null);
+    try t.expectEqual(.direct, (try pending.finishSniff(&cfg, .{ .found = .{ .protocol = .stun, .domain = null } })).action);
+}
+
+test "unique DNS wins over SNI; disabling destination override still routes by SNI without DNS" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var cfg = try config.parse(&arena, t.io, "routing",
+        \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"address":"p:1080"},"q":{"address":"q:1080"}},
+        \\ "sniffing":{"enable":true,"override_destination":false,"protocols":["http","tls"]},
+        \\ "route":{"rules":["PROTOCOL,http,block","DOMAIN,dns.test,p","DOMAIN,sni.test,q","MATCH,block"]}}
+    );
+    defer cfg.deinit();
+    try t.expect(!cfg.settings.sniffing.override_destination);
+    const tls: sniff.Result = .{ .found = .{ .protocol = .tls, .domain = "sni.test" } };
+    var dns = testSession(linux.IPPROTO.TCP, 443, 0);
+    dns.setHost("dns.test");
+    try t.expect(try dns.prepare(&cfg, arena.allocator(), 0) == null);
+    try t.expectEqual(1, (try dns.finishSniff(&cfg, tls)).outbound);
+    try t.expectEqualStrings("dns.test", dns.target.domain.?);
+
+    var unknown = testSession(linux.IPPROTO.TCP, 443, 0);
+    const original = unknown.target.ip;
+    try t.expect(try unknown.prepare(&cfg, arena.allocator(), 0) == null);
+    try t.expectEqual(2, (try unknown.finishSniff(&cfg, tls)).outbound);
+    try t.expect(unknown.target.domain == null);
+    try t.expectEqual(original, unknown.target.ip);
+}
+
+test "only eligible proxy flows sniff for the destination, never for a second route" {
+    const t = std.testing;
+    const tcp = linux.IPPROTO.TCP;
+    const udp = linux.IPPROTO.UDP;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cfg = try config.parse(&arena, t.io, "destination",
+        \\{"gateway":{"wan":["wan"]},"outbounds":{"p":{"address":"p:1080"}},
+        \\ "sniffing":{"enable":true,"protocols":["dtls","stun","ntp","bittorrent","tls,443,8888","http,80,8080","quic,443"],
+        \\ "skip":["IP-CIDR,203.0.113.2/32"]},
+        \\ "route":{"rules":["DST-PORT,8080,direct","DST-PORT,8888,block","MATCH,p"]}}
+    );
+    defer cfg.deinit();
+    try t.expect(cfg.settings.sniffing.override_destination);
+    for ([_]struct { u8, u16, u32, sniff.Protocol }{
+        .{ tcp, 443, 1, .tls }, .{ tcp, 80, 0, .http }, .{ udp, 443, 1, .quic },
+    }) |case| {
+        var s = testSession(case[0], case[1], case[2]);
+        try t.expect(try s.prepare(&cfg, a, 10) == null);
+        try t.expectEqual(cfg.policy.fallback, s.phase.sniffing.?);
+        const state = s.sniffer.?;
+        try t.expectEqual(3, state.entries.len);
+        for (state.entries) |entry| {
+            if (entry.accepts(case[0], case[1])) try t.expectEqual(case[3], entry.protocol);
+        }
+        const result = state.feed(40, "");
+        try t.expect(result == .not_applicable);
+        try t.expectEqual(cfg.policy.fallback, try s.finishSniff(&cfg, result));
+        try t.expect(s.target.domain == null);
+    }
+    for ([_]struct { u8, u16, abi.Action }{
+        .{ udp, 80, .proxy },    .{ tcp, 3478, .proxy }, .{ udp, 123, .proxy },
+        .{ tcp, 8080, .direct }, .{ tcp, 8888, .block },
+    }) |case| {
+        var s = testSession(case[0], case[1], 0);
+        try t.expectEqual(case[2], (try s.prepare(&cfg, a, 0)).?.action);
+        try t.expect(s.sniffer == null);
+    }
+    var skipped = testSession(tcp, 443, 1);
+    skipped.projection = .{ .skip = 1 };
+    try t.expectEqual(cfg.policy.fallback, (try skipped.prepare(&cfg, a, 0)).?);
+    skipped.projection = null;
+    skipped.flow.dst.bytes[3] = 2;
+    try t.expectEqual(cfg.policy.fallback, (try skipped.prepare(&cfg, a, 0)).?);
+    var known = testSession(tcp, 443, 1);
+    known.setHost("dns.test");
+    try t.expectEqual(cfg.policy.fallback, (try known.prepare(&cfg, a, 0)).?);
+}
+
+test "multiple DNS names with one proxy action allow a new target but not a new route" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var cfg = try config.parse(&arena, t.io, "projection",
+        \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"address":"p:1080"}},
+        \\ "sniffing":{"enable":true,"protocols":["http"]},
+        \\ "route":{"rules":["DOMAIN,a.test,p","DOMAIN,b.test,p","MATCH,block"]}}
+    );
+    defer cfg.deinit();
+    var names: @import("routing.zig").DomainSet = .{};
+    for ([_][]const u8{ "a.test", "b.test" }) |name| names.add(&cfg.policy, try cfg.policy.domainHits(name));
+    var s = testSession(linux.IPPROTO.TCP, 80, 0);
+    s.projection = names.projection(&cfg.policy);
+    try t.expect(!s.projection.?.pending());
+    try t.expect(try s.prepare(&cfg, arena.allocator(), 0) == null);
+    const result = s.sniffer.?.feed(1, "GET / HTTP/1.1\r\nHost: other.test\r\n\r\n");
+    try t.expectEqual(1, (try s.finishSniff(&cfg, result)).outbound);
+    try t.expectEqualStrings("other.test", s.target.domain.?);
+}
+
+test "destination sniff requires both enable and override_destination" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    inline for (.{ "\"enable\":false,\"override_destination\":true", "\"enable\":true,\"override_destination\":false" }) |options| {
+        var cfg = try config.parse(&arena, t.io, "disabled", "{\"gateway\":{\"lan\":[\"lan\"]},\"outbounds\":{\"p\":{\"address\":\"p:1080\"}}," ++
+            "\"sniffing\":{" ++ options ++ ",\"protocols\":[\"tls\"]},\"route\":{\"rules\":[\"MATCH,p\"]}}");
+        defer cfg.deinit();
+        var s = testSession(linux.IPPROTO.TCP, 443, 1);
+        try t.expectEqual(cfg.policy.fallback, (try s.prepare(&cfg, arena.allocator(), 0)).?);
+        try t.expect(s.sniffer == null);
+    }
 }
 
 fn connect(address: IpAddress, kind: u32) !i32 {
@@ -352,9 +598,8 @@ fn dial(self: *Proxy, s: *Session, action: abi.Route) !void {
         },
         .direct => if (udp) return self.associate(s, peer),
         .proxy => {
-            if (action.outbound == 0 or action.outbound > self.nodes.len) return error.InvalidOutbound;
+            const out = try self.cfg.settings.outbound(action.outbound);
             s.outbound = action.outbound;
-            const out = &self.cfg.settings.outbounds.values()[s.outbound - 1];
             if (udp and !out.udp) {
                 self.udp_warning.log(self.now(), "SOCKS5 UDP denied", error.UdpDisabled);
                 return self.block(s);
@@ -758,15 +1003,15 @@ test "pending UDP preserves the last packet across byte and count thresholds" {
 fn receive(self: *Proxy, packet: *Datagram) !void {
     const incoming = try transparent.receive(self.net.udp, packet);
     // TCX classifies every UDP datagram. Compare its decision, not the sniffed outbound.
-    const intercepted = try self.controller.interceptedRoute(incoming.flow);
+    const cached = try self.controller.interceptedRoute(incoming.flow);
     const s = blk: {
         if (self.datagrams.get(incoming.flow)) |current| {
-            if (std.meta.eql(current.intercepted, intercepted)) break :blk current;
+            if (std.meta.eql(current.intercepted, cached.route)) break :blk current;
             self.remove(current);
         }
-        const new = try self.create(incoming.flow, -1, intercepted);
+        const new = try self.create(incoming.flow, -1, cached.route);
         errdefer self.remove(new);
-        try self.begin(new);
+        try self.begin(new, cached.ifindex);
         break :blk new;
     };
     errdefer self.remove(s);

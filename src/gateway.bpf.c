@@ -23,14 +23,17 @@ const volatile struct engwiz_config engwiz_cfg SEC(".rodata.cfg");
     ENGWIZ_MAP(kind, count, key_t, value_t);          \
     __uint(map_flags, BPF_F_NO_PREALLOC)
 
-// Key/value budgets exclude kernel bookkeeping. 64K flows cost 10.75 MiB across the LRUs.
+// Key/value budgets exclude kernel bookkeeping. 64K flows cost 12 MiB across the LRUs.
 #define ENGWIZ_FLOW_CAPACITY (64 * 1024)
 #define ENGWIZ_LOCAL_CAPACITY (32 * 1024 / (sizeof(struct engwiz_address) + sizeof(__u8)))
 #define ENGWIZ_UDP_IDLE_NS (30ULL * 1000000000) // Linux's default unreplied UDP timeout.
 
+struct { ENGWIZ_LAZY_MAP(HASH, 1, __u32, struct engwiz_iface); } engwiz_ifaces SEC(".maps");
 struct { ENGWIZ_MAP(SOCKMAP, 2, __u32, __u64); } engwiz_sockets SEC(".maps");
 struct { ENGWIZ_MAP(LRU_HASH, ENGWIZ_FLOW_CAPACITY, struct engwiz_flow, struct engwiz_path); } engwiz_paths SEC(".maps");
-struct { ENGWIZ_MAP(LRU_HASH, ENGWIZ_FLOW_CAPACITY, struct engwiz_flow, struct engwiz_route); } engwiz_routes SEC(".maps");
+struct { ENGWIZ_MAP(LRU_HASH, ENGWIZ_FLOW_CAPACITY, struct engwiz_flow, struct engwiz_cached_route); } engwiz_routes SEC(".maps");
+// Live multi-LAN sessions retain their ingress even if both LRUs are evicted.
+struct { ENGWIZ_LAZY_MAP(HASH, ENGWIZ_FLOW_CAPACITY, struct engwiz_flow, __u32); } engwiz_owners SEC(".maps");
 struct { ENGWIZ_MAP(LRU_HASH, ENGWIZ_FLOW_CAPACITY, struct engwiz_flow, __u64); } engwiz_udp SEC(".maps");
 struct { ENGWIZ_MAP(ARRAY, ENGWIZ_WORDS * 64, __u32, struct engwiz_route); } engwiz_actions SEC(".maps");
 struct {
@@ -56,6 +59,7 @@ struct engwiz_packet {
 
 enum engwiz_parse_result {
     ENGWIZ_PARSED,
+    ENGWIZ_FIRST_UDP_FRAGMENT,
     ENGWIZ_UNRELATED,
     ENGWIZ_UNSUPPORTED,
     ENGWIZ_MALFORMED,
@@ -71,6 +75,20 @@ static __always_inline int engwiz_extension(__u8 next)
 static __always_inline __u32 engwiz_length(struct __sk_buff *skb, __be16 field, __u32 available)
 {
     return !field && skb->gso_size ? available : bpf_ntohs(field);
+}
+
+// Only the first fragment carries ports. The UDP length describes the full datagram.
+static __always_inline enum engwiz_parse_result
+engwiz_first_udp(struct __sk_buff *skb, struct engwiz_flow *flow, __u32 offset, __u32 end)
+{
+    struct udphdr udp;
+    if (end > skb->len || offset + sizeof(udp) > end || (end - offset) % 8 ||
+        bpf_skb_load_bytes(skb, offset, &udp, sizeof(udp)) || bpf_ntohs(udp.len) <= end - offset)
+        return ENGWIZ_UNSUPPORTED;
+    flow->protocol = IPPROTO_UDP;
+    flow->sport = udp.source;
+    flow->dport = udp.dest;
+    return ENGWIZ_FIRST_UDP_FRAGMENT;
 }
 
 static __always_inline enum engwiz_parse_result
@@ -91,6 +109,8 @@ engwiz_parse(struct __sk_buff *skb, int ethernet, struct engwiz_packet *pkt, int
         offset += ip.ihl * 4;
         if (ip.protocol != IPPROTO_TCP && ip.protocol != IPPROTO_UDP)
             return ENGWIZ_UNRELATED;
+        if (ip.protocol == IPPROTO_UDP && (ip.frag_off & bpf_htons(0x3fff)) == bpf_htons(0x2000))
+            return engwiz_first_udp(skb, flow, offset, end);
         if (ip.frag_off & bpf_htons(0x3fff))
             return ENGWIZ_UNSUPPORTED;
     } else if (skb->protocol == bpf_htons(ETH_P_IPV6)) {
@@ -111,6 +131,8 @@ engwiz_parse(struct __sk_buff *skb, int ethernet, struct engwiz_packet *pkt, int
             if (flow->protocol == IPPROTO_FRAGMENT) {
                 if (offset + 8 > end || end > skb->len)
                     return ENGWIZ_MALFORMED;
+                if (ext[0] == IPPROTO_UDP && !ext[2] && (ext[3] & 0xf9) == 1)
+                    return engwiz_first_udp(skb, flow, offset + 8, end);
                 if (ext[2] || (ext[3] & 0xf9)) {
                     if (ext[0] != IPPROTO_TCP && ext[0] != IPPROTO_UDP && !engwiz_extension(ext[0]))
                         return ENGWIZ_UNRELATED;
@@ -264,6 +286,16 @@ static __always_inline int engwiz_udp_reply(const struct engwiz_flow *flow, int 
     __u64 *seen = bpf_map_lookup_elem(&engwiz_udp, &reverse);
     if (seen && now - *seen < ENGWIZ_UDP_IDLE_NS)
         return 1;
+    if (!observing && engwiz_cfg.multi_lan) {
+        const struct engwiz_cached_route *request = bpf_map_lookup_elem(&engwiz_routes, &reverse);
+        if (request && request->ifindex && request->route.action == ENGWIZ_DIRECT &&
+            now - request->seen_ns < ENGWIZ_UDP_IDLE_NS) {
+            // Preserve the request timestamp: replies cannot extend the direction lifetime.
+            __u64 sent = request->seen_ns;
+            bpf_map_update_elem(&engwiz_udp, &reverse, &sent, BPF_NOEXIST);
+            return 1;
+        }
+    }
     bpf_map_update_elem(&engwiz_udp, flow, &now, BPF_ANY);
     return 0;
 }
@@ -271,7 +303,8 @@ static __always_inline int engwiz_udp_reply(const struct engwiz_flow *flow, int 
 static __always_inline int engwiz_observe(struct __sk_buff *skb, int ethernet)
 {
     struct engwiz_packet pkt = {};
-    if (engwiz_parse(skb, ethernet, &pkt, 1) == ENGWIZ_PARSED)
+    enum engwiz_parse_result result = engwiz_parse(skb, ethernet, &pkt, 1);
+    if (result == ENGWIZ_PARSED || result == ENGWIZ_FIRST_UDP_FRAGMENT)
         engwiz_udp_reply(&pkt.flow, 1);
     return TCX_NEXT;
 }
@@ -301,8 +334,9 @@ static __always_inline int engwiz_peer_tcp(struct __sk_buff *skb, const struct e
     return connected;
 }
 
-static __always_inline int engwiz_route_packet(struct __sk_buff *skb, int local, int ethernet)
+static __always_inline int engwiz_route_packet(struct __sk_buff *skb, int local, const struct engwiz_iface *iface)
 {
+    int ethernet = iface->ethernet;
     struct engwiz_packet pkt = {};
     struct engwiz_flow *flow = &pkt.flow;
     if (skb->pkt_type == PACKET_BROADCAST || skb->pkt_type == PACKET_MULTICAST)
@@ -313,31 +347,63 @@ static __always_inline int engwiz_route_packet(struct __sk_buff *skb, int local,
     if (result == ENGWIZ_MALFORMED)
         return TCX_DROP;
     struct engwiz_address dst = { .ip = flow->dst, .version = flow->version };
-    if (engwiz_special(flow) || bpf_map_lookup_elem(&engwiz_local, &dst))
+    if (bpf_map_lookup_elem(&engwiz_local, &dst)) {
+        // A local UDP service replies through the WAN hook on a shared interface.
+        if (!local && (iface->role & ENGWIZ_IFACE_WAN) && flow->protocol == IPPROTO_UDP &&
+            (result == ENGWIZ_PARSED || result == ENGWIZ_FIRST_UDP_FRAGMENT))
+            engwiz_udp_reply(flow, 1);
+        return TCX_NEXT;
+    }
+    if (engwiz_special(flow))
         return TCX_NEXT;
     // TCX precedes reassembly. Do not forward an unclassifiable fragment as direct.
-    if (result == ENGWIZ_UNSUPPORTED)
+    if (result != ENGWIZ_PARSED)
         return TCX_DROP;
 
+    int guard = !local && engwiz_cfg.multi_lan;
+    int established = flow->protocol == IPPROTO_TCP && !pkt.syn;
+    const struct engwiz_cached_route *cached = NULL;
+    if (guard || established)
+        cached = bpf_map_lookup_elem(&engwiz_routes, flow);
+    __u64 now = bpf_ktime_get_ns();
+    if (guard) {
+        const __u32 *owner = bpf_map_lookup_elem(&engwiz_owners, flow);
+        if (owner && *owner != skb->ifindex)
+            return TCX_DROP;
+        if (!owner) {
+            // Cover the interval before accept/recvmsg claims this tuple.
+            if (cached && cached->ifindex != skb->ifindex && now - cached->seen_ns < ENGWIZ_UDP_IDLE_NS)
+                return TCX_DROP;
+            const struct engwiz_path *old = bpf_map_lookup_elem(&engwiz_paths, flow);
+            if (old && old->ifindex != skb->ifindex &&
+                (now - old->seen_ns < ENGWIZ_UDP_IDLE_NS ||
+                 (flow->protocol == IPPROTO_TCP && engwiz_peer_tcp(skb, flow))))
+                return TCX_DROP;
+        }
+    }
+
     struct engwiz_route route;
-    if (flow->protocol == IPPROTO_TCP && !pkt.syn) {
-        struct engwiz_route *cached = bpf_map_lookup_elem(&engwiz_routes, flow);
+    if (established) {
         if (cached) {
-            route = *cached;
+            route = cached->route;
         } else {
             if (!engwiz_peer_tcp(skb, flow))
                 return TCX_NEXT;
             const struct engwiz_path *path = bpf_map_lookup_elem(&engwiz_paths, flow);
             // The peer owns this connection even if both LRUs lost its original decision.
             route = path ? path->route : (struct engwiz_route){ .action = ENGWIZ_PROXY };
-            if (bpf_map_update_elem(&engwiz_routes, flow, &route, BPF_ANY))
-                return TCX_DROP;
         }
     } else {
         if (flow->protocol == IPPROTO_UDP && engwiz_udp_reply(flow, 0))
             return TCX_NEXT;
         route = engwiz_classify(flow, &dst);
-        if (bpf_map_update_elem(&engwiz_routes, flow, &route, BPF_ANY) && route.action == ENGWIZ_PROXY)
+    }
+    if (!established || !cached) {
+        struct engwiz_cached_route entry = {
+            .route = route, .ifindex = local ? 0 : skb->ifindex, .seen_ns = now,
+        };
+        if (bpf_map_update_elem(&engwiz_routes, flow, &entry, guard && !cached ? BPF_NOEXIST : BPF_ANY) &&
+            route.action == ENGWIZ_PROXY)
             return TCX_DROP;
     }
     if (route.action == ENGWIZ_DIRECT) {
@@ -349,7 +415,7 @@ static __always_inline int engwiz_route_packet(struct __sk_buff *skb, int local,
         return TCX_DROP;
 
     struct engwiz_path path = {
-        .route = route, .ifindex = skb->ifindex, .local = local, .ethernet = ethernet,
+        .route = route, .ifindex = skb->ifindex, .local = local, .ethernet = ethernet, .seen_ns = now,
     };
     if (ethernet) {
         struct ethhdr eth;
@@ -371,21 +437,32 @@ static __always_inline int engwiz_route_packet(struct __sk_buff *skb, int local,
 }
 
 SEC("tcx/ingress")
-int lan_ingress(struct __sk_buff *skb)
+int iface_ingress(struct __sk_buff *skb)
 {
-    if (engwiz_cfg.wan_index && skb->ifindex == engwiz_cfg.wan_index)
-        return engwiz_observe(skb, engwiz_cfg.wan_l2);
-    return engwiz_route_packet(skb, 0, engwiz_cfg.lan_l2);
+    __u32 index = skb->ifindex;
+    const struct engwiz_iface *iface = bpf_map_lookup_elem(&engwiz_ifaces, &index);
+    if (!iface)
+        return TCX_NEXT;
+    if (iface->role & ENGWIZ_IFACE_LAN)
+        return engwiz_route_packet(skb, 0, iface);
+    return engwiz_observe(skb, iface->ethernet);
 }
 
 SEC("tcx/egress")
-int wan_egress(struct __sk_buff *skb)
+int iface_egress(struct __sk_buff *skb)
 {
-    if (engwiz_cfg.lan_index && skb->ifindex == engwiz_cfg.lan_index)
-        return engwiz_observe(skb, engwiz_cfg.lan_l2);
-    if (skb->ingress_ifindex || skb->mark == engwiz_cfg.bypass_mark)
+    __u32 index = skb->ifindex;
+    const struct engwiz_iface *iface = bpf_map_lookup_elem(&engwiz_ifaces, &index);
+    if (!iface)
         return TCX_NEXT;
-    return engwiz_route_packet(skb, 1, engwiz_cfg.wan_l2);
+    if ((iface->role & ENGWIZ_IFACE_WAN) && !skb->ingress_ifindex) {
+        if (skb->mark == engwiz_cfg.bypass_mark)
+            return TCX_NEXT;
+        return engwiz_route_packet(skb, 1, iface);
+    }
+    if (iface->role & ENGWIZ_IFACE_LAN)
+        return engwiz_observe(skb, iface->ethernet);
+    return TCX_NEXT;
 }
 
 static __always_inline int engwiz_mac(const __u8 *mac, const __u8 *expected)

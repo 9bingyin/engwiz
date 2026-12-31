@@ -28,12 +28,13 @@ fn Scalar(comptime T: type) type {
 }
 
 const String = Scalar(Text);
-const Interface = Scalar([:0]const u8);
+const network = @import("network.zig");
+const Interface = network.Interface;
 
 const RawSettings = struct {
     gateway: struct {
-        lan: ?Interface = null,
-        wan: ?Interface = null,
+        lan: []const Scalar(Interface) = &.{},
+        wan: []const Scalar(Interface) = &.{},
         link: String = .{ .value = "auto" },
         geoip: ?String = null,
         geosite: ?String = null,
@@ -51,6 +52,7 @@ const RawSettings = struct {
     }) = .{},
     sniffing: struct {
         enable: bool = false,
+        override_destination: bool = true,
         timeout_ms: Scalar(u32) = .{ .value = 30 },
         protocols: []const String = &.{},
         skip: []const String = &.{},
@@ -63,12 +65,24 @@ const RawSettings = struct {
         return result;
     }
 
+    fn interfaces(a: std.mem.Allocator, items: []const Scalar(Interface)) ![]const Interface {
+        var seen: std.array_hash_map.String(void) = .empty;
+        defer seen.deinit(a);
+        const names = try a.alloc(Interface, items.len);
+        for (names, items) |*name, item| {
+            try network.validateInterface(item.value);
+            if ((try seen.getOrPut(a, item.value)).found_existing) return error.DuplicateInterface;
+            name.* = item.value;
+        }
+        return names;
+    }
+
     fn decode(raw: *const RawSettings, a: std.mem.Allocator) !Settings {
         const g = raw.gateway;
         var settings: Settings = .{
             .gateway = .{
-                .lan = if (g.lan) |v| v.value else null,
-                .wan = if (g.wan) |v| v.value else null,
+                .lan = try interfaces(a, g.lan),
+                .wan = try interfaces(a, g.wan),
                 .link = g.link.value,
                 .geoip = if (g.geoip) |v| v.value else null,
                 .geosite = if (g.geosite) |v| v.value else null,
@@ -84,6 +98,7 @@ const RawSettings = struct {
             } else null,
             .sniffing = .{
                 .enable = raw.sniffing.enable,
+                .override_destination = raw.sniffing.override_destination,
                 .timeout_ms = raw.sniffing.timeout_ms.value,
                 .protocols = try parseProtocols(a, raw.sniffing.protocols),
                 .skip = try strings(a, raw.sniffing.skip),
@@ -103,8 +118,8 @@ const RawSettings = struct {
 };
 
 pub const Gateway = struct {
-    lan: ?[:0]const u8,
-    wan: ?[:0]const u8,
+    lan: []const Interface = &.{},
+    wan: []const Interface = &.{},
     link: Text,
     geoip: ?Text,
     geosite: ?Text,
@@ -121,8 +136,19 @@ pub const Settings = struct {
     gateway: Gateway,
     dns: ?struct { listen: []const Text, upstream: Text, reject_qtypes: []const u16 },
     outbounds: std.array_hash_map.String(Outbound) = .empty,
-    sniffing: struct { enable: bool, timeout_ms: u32, protocols: []const sniff.Entry, skip: []const Text },
+    sniffing: struct {
+        enable: bool,
+        override_destination: bool,
+        timeout_ms: u32,
+        protocols: []const sniff.Entry,
+        skip: []const Text,
+    },
     route: struct { rules: []const Text },
+
+    pub fn outbound(self: *const Settings, id: u32) !*const Outbound {
+        if (id == 0 or id > self.outbounds.count()) return error.InvalidOutbound;
+        return &self.outbounds.values()[id - 1];
+    }
 
     fn target(self: *const Settings, name: Text) !abi.Route {
         if (eql(u8, name, "direct")) return .{};
@@ -133,12 +159,7 @@ pub const Settings = struct {
 
     fn validate(self: *const Settings) !void {
         const g = self.gateway;
-        if (g.lan == null and g.wan == null) return error.MissingInterface;
-        if (g.lan != null and g.wan != null and eql(u8, g.lan.?, g.wan.?)) return error.ConflictingInterfaces;
-        for ([_]?Text{ g.lan, g.wan }) |value| {
-            const name = value orelse continue;
-            if (name.len == 0 or name.len >= @import("c").IF_NAMESIZE or std.mem.findAny(u8, name, "/:\x00 \t\r\n") != null or eql(u8, name, ".") or eql(u8, name, "..")) return error.InvalidInterface;
-        }
+        if (g.lan.len == 0 and g.wan.len == 0) return error.MissingInterface;
         for ([_]?Text{ g.geoip, g.geosite }) |value| {
             const path = value orelse continue;
             if (path.len == 0 or std.mem.findScalar(u8, path, 0) != null) return error.InvalidGeoPath;
@@ -164,17 +185,34 @@ pub const Settings = struct {
 
 pub const Config = struct {
     settings: Settings,
-    link_mode: @import("network.zig").LinkMode,
+    link_mode: network.LinkMode,
     policy: routing.Policy,
+    destination_sniffers: []const sniff.Entry,
 
-    pub fn beginSniff(self: *const Config, host: ?Text, projection: ?abi.Projection, ip: abi.Address, l4: u8, port: u16, now_ms: i64) !?sniff.Session {
+    pub fn beginSniff(self: *const Config, gpa: std.mem.Allocator, host: ?Text, projection: ?abi.Projection, ip: abi.Address, l4: u8, port: u16, now_ms: i64) !?*sniff.Session {
         if (!try self.policy.shouldSniff(host, projection, ip, l4, port)) return null;
-        return .{
-            .entries = self.policy.sniffers,
+        return try self.createSniffer(gpa, self.policy.sniffers, l4, port, now_ms);
+    }
+
+    pub fn beginDestinationSniff(self: *const Config, gpa: std.mem.Allocator, projection: ?abi.Projection, ip: abi.Address, l4: u8, port: u16, now_ms: i64) !?*sniff.Session {
+        if (projection) |p| if (p.skip != 0) return null;
+        for (self.destination_sniffers) |entry| {
+            if (!entry.accepts(l4, port)) continue;
+            if (self.policy.matchIp(ip).skip) return null;
+            return try self.createSniffer(gpa, self.destination_sniffers, l4, port, now_ms);
+        }
+        return null;
+    }
+
+    fn createSniffer(self: *const Config, gpa: std.mem.Allocator, entries: []const sniff.Entry, l4: u8, port: u16, now_ms: i64) !*sniff.Session {
+        const state = try gpa.create(sniff.Session);
+        state.* = .{
+            .entries = entries,
             .l4 = l4,
             .port = port,
             .deadline_ms = now_ms +| self.settings.sniffing.timeout_ms,
         };
+        return state;
     }
 
     pub fn deinit(self: *Config) void {
@@ -368,7 +406,7 @@ fn parseBuffer(arena: *Arena, io: std.Io, path: Text, data: []u8) !Config {
     };
     const settings = try raw.decode(a);
     try settings.validate();
-    const link_mode = std.meta.stringToEnum(@import("network.zig").LinkMode, settings.gateway.link) orelse return error.InvalidLinkMode;
+    const link_mode = std.meta.stringToEnum(network.LinkMode, settings.gateway.link) orelse return error.InvalidLinkMode;
     var policy: routing.Policy = .{
         .fallback = undefined,
         .sniffers = if (settings.sniffing.enable) settings.sniffing.protocols else &.{},
@@ -388,5 +426,12 @@ fn parseBuffer(arena: *Arena, io: std.Io, path: Text, data: []u8) !Config {
     try sources.site.load(arena, io, dir, settings.gateway.geosite, &policy);
     try policy.compileProtocols(a);
     policy.finish();
-    return .{ .settings = settings, .link_mode = link_mode, .policy = policy };
+    var destination: std.ArrayList(sniff.Entry) = .empty;
+    if (settings.sniffing.override_destination) {
+        for (policy.sniffers) |entry| switch (entry.protocol) {
+            .tls, .http, .quic => try destination.append(a, entry),
+            else => {},
+        };
+    }
+    return .{ .settings = settings, .link_mode = link_mode, .policy = policy, .destination_sniffers = destination.items };
 }

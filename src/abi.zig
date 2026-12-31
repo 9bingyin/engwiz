@@ -17,6 +17,12 @@ pub const Flow = extern struct {
     reserved: u16 = 0,
 };
 
+pub const CachedRoute = extern struct {
+    route: Route,
+    ifindex: u32,
+    seen_ns: u64,
+};
+
 pub const Path = extern struct {
     route: Route,
     ifindex: u32,
@@ -25,6 +31,7 @@ pub const Path = extern struct {
     local: u8,
     ethernet: u8,
     reserved: u16 = 0,
+    seen_ns: u64,
 };
 
 pub const Bitmap = extern struct {
@@ -83,18 +90,24 @@ pub const Cidr4 = extern struct { prefix: u32, bytes: [4]u8 };
 pub const Cidr6 = extern struct { prefix: u32, bytes: [16]u8 };
 pub const Service = extern struct { port: u16, protocol: u8, reserved: u8 = 0 };
 
+pub const Iface = extern struct {
+    pub const lan: u8 = c.ENGWIZ_IFACE_LAN;
+    pub const wan: u8 = c.ENGWIZ_IFACE_WAN;
+
+    role: u8,
+    ethernet: u8,
+    reserved: u16 = 0,
+};
+
 pub const Config = extern struct {
     peer_nsid: u32,
     host_index: u32,
     peer_index: u32,
     proxy_mark: u32,
     bypass_mark: u32,
-    lan_index: u32,
-    wan_index: u32,
-    lan_l2: u8,
-    wan_l2: u8,
     netkit: u8,
-    reserved: u8 = 0,
+    multi_lan: u8,
+    reserved: [2]u8 = @splat(0),
     fallback: Route = .{},
 };
 
@@ -112,6 +125,7 @@ test "C and Zig map and rodata layouts" {
     try checkLayout(Ip, c.struct_engwiz_ip);
     try checkLayout(Address, c.struct_engwiz_address);
     try checkLayout(Flow, c.struct_engwiz_flow);
+    try checkLayout(CachedRoute, c.struct_engwiz_cached_route);
     try checkLayout(Path, c.struct_engwiz_path);
     try checkLayout(Bitmap, c.struct_engwiz_bitmap);
     try checkLayout(Projection, c.struct_engwiz_projection);
@@ -120,5 +134,6 @@ test "C and Zig map and rodata layouts" {
     try checkLayout(Cidr4, c.struct_engwiz_cidr4);
     try checkLayout(Cidr6, c.struct_engwiz_cidr6);
     try checkLayout(Service, c.struct_engwiz_service);
+    try checkLayout(Iface, c.struct_engwiz_iface);
     try checkLayout(Config, c.struct_engwiz_config);
 }

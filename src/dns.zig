@@ -60,7 +60,7 @@ test "same action across a port rule, refresh and expiry" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var cfg = try @import("config.zig").parse(&arena, t.io, "dns",
-        \\{"gateway":{"lan":"lan"},"sniffing":{"enable":true,"protocols":["tls"]},
+        \\{"gateway":{"lan":["lan"]},"sniffing":{"enable":true,"protocols":["tls"]},
         \\ "route":{"rules":["DOMAIN,a.test,direct","DOMAIN,b.test,direct","DST-PORT,443,block","MATCH,direct"]}}
     );
     defer cfg.deinit();

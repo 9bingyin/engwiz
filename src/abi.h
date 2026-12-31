@@ -46,12 +46,19 @@ struct engwiz_route {
     __u32 action, outbound, mark;
 };
 
+struct engwiz_cached_route {
+    struct engwiz_route route;
+    __u32 ifindex;
+    __u64 seen_ns;
+};
+
 struct engwiz_path {
     struct engwiz_route route;
     __u32 ifindex;
     __u8 src[6], dst[6];
     __u8 local, ethernet;
     __u16 reserved;
+    __u64 seen_ns;
 };
 
 struct engwiz_cidr4 {
@@ -69,11 +76,17 @@ struct engwiz_service {
     __u8 protocol, reserved;
 };
 
+enum engwiz_iface_role { ENGWIZ_IFACE_LAN = 1, ENGWIZ_IFACE_WAN = 2 };
+
+struct engwiz_iface {
+    __u8 role, ethernet;
+    __u16 reserved;
+};
+
 struct engwiz_config {
     __u32 peer_nsid;
     __u32 host_index, peer_index;
     __u32 proxy_mark, bypass_mark;
-    __u32 lan_index, wan_index;
-    __u8 lan_l2, wan_l2, netkit, reserved;
+    __u8 netkit, multi_lan, reserved[2];
     struct engwiz_route fallback;
 };
