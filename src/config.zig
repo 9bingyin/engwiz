@@ -499,7 +499,8 @@ const Sink = struct {
     validate_only: bool = false,
 
     pub fn domain(self: *Sink, kind: routing.DomainKind, value: Text) !void {
-        if (!self.validate_only or kind == .regex) try self.policy.addDomain(self.arena, kind, value, self.hits);
+        if (self.validate_only) return routing.validateDomain(kind, value);
+        try self.policy.addDomain(self.arena, kind, value, self.hits);
     }
 
     pub fn prefix(self: *Sink, bytes: Text, len: u64) !void {
@@ -521,13 +522,14 @@ const Sink = struct {
             .MATCH, .@"RULE-SET" => return error.InvalidClassicalRule,
             .@"PROCESS-NAME" => try policy.addProcess(arena, value, hits),
             .DOMAIN, .@"DOMAIN-SUFFIX", .@"DOMAIN-KEYWORD" => {
-                try policy.addDomain(arena, switch (kind) {
+                const domain_kind: routing.DomainKind = switch (kind) {
                     .DOMAIN => .exact,
                     .@"DOMAIN-SUFFIX" => .suffix,
                     else => .keyword,
-                }, value, hits);
+                };
+                try self.domain(domain_kind, value);
             },
-            .@"DOMAIN-REGEX" => try policy.addDomain(arena, .regex, value, hits),
+            .@"DOMAIN-REGEX" => try self.domain(.regex, value),
             .GEOIP => try self.sources.ip.add(arena, try arena.dupe(u8, value), hits),
             .GEOSITE => try self.sources.site.add(arena, try arena.dupe(u8, value), hits),
             .@"IP-CIDR", .@"IP-CIDR6" => {
@@ -639,8 +641,12 @@ pub fn load(arena: *Arena, io: std.Io, path: Text) !Config {
 }
 
 pub fn parse(arena: *Arena, io: std.Io, path: Text, data: Text) !Config {
-    const settings = try decode(arena, io, path, try arena.allocator().dupe(u8, data));
+    const settings = try parseSettings(arena, io, path, data);
     return compile(arena, io, path, &settings, .{ .check = true });
+}
+
+pub fn parseSettings(arena: *Arena, io: std.Io, path: Text, data: Text) !Settings {
+    return decode(arena, io, path, try arena.allocator().dupe(u8, data));
 }
 
 fn decode(arena: *Arena, io: std.Io, path: Text, data: []u8) !Settings {
@@ -672,9 +678,10 @@ pub const Plan = struct {
             .arena = arena,
             .settings = settings,
             .matches = try arena.child_allocator.alloc(routing.Match, settings.rule_sets.count()),
-            .policy = .{ .fallback = undefined, .sniffers = if (settings.sniffing.enable) settings.sniffing.protocols else &.{} },
+            .policy = routing.Policy.init(arena.child_allocator),
         };
         errdefer plan.deinit();
+        if (settings.sniffing.enable) plan.policy.sniffers = settings.sniffing.protocols;
         @memset(plan.matches, .{});
         for ([_][]const Text{ settings.route.rules, settings.sniffing.skip }, [_]RuleState{ .route, .skip }) |lines, initial| {
             var state = initial;
@@ -735,7 +742,7 @@ pub const Plan = struct {
         }
         try inputs.loadGeo(self.arena, io, settings, policy, self.sources);
         try policy.compileProtocols(a);
-        policy.finish();
+        try policy.finish(a);
         var destination: std.ArrayList(sniff.Entry) = .empty;
         if (settings.sniffing.override_destination) {
             for (policy.sniffers) |entry| switch (entry.protocol) {

@@ -1945,21 +1945,26 @@ pub fn main(init: std.process.Init) !void {
     try proxyIntegration(init, client, .lan);
     try proxyIntegration(init, client, .wan);
     try proxyIntegration(init, client, .original_ip);
-    var cfg = try @import("config.zig").parse(init.arena, io, "integration",
+    const config = @import("config.zig");
+    const arena = init.arena.allocator();
+    const settings = try config.parseSettings(init.arena, io, "integration",
         \\{"gateway":{"lan":["lan"],"wan":["wan"]},"outbounds":{"a":{"address":"127.0.0.1:1080"},"b":{"address":"127.0.0.1:1081"}},
         \\ "route":{"rules":["DOMAIN-REGEX,^(?:first|host\\d{2,4})\\.test$,a","IP-CIDR,198.51.100.0/24,direct",
         \\ "DOMAIN,later.test,b","IP-CIDR,198.51.0.0/16,block","IP-CIDR,198.51.100.0/25,block",
         \\ "DST-PORT,443,a","IP-CIDR,203.0.113.0/24,direct","DST-PORT,8000-8010,block","IP-CIDR6,2001:db8::/32,block","IP-CIDR,2001:db8:1::/48,direct","DST-PORT,80,direct","MATCH,block"]}}
     );
-    defer cfg.deinit();
-    const arena = init.arena.allocator();
-    const rules = &cfg.policy;
+    var plan = try config.Plan.init(init.arena, "integration", &settings);
+    defer plan.deinit();
+    const pending = &plan.policy;
     // The last two bits compete with the earlier port and prefix rules.
-    while (rules.actions.items.len < abi.Bitmap.capacity - 2) {
-        _ = try rules.slot(arena, .{ .mark = @intCast(rules.actions.items.len) });
+    while (pending.actions.items.len < abi.Bitmap.capacity - 2) {
+        _ = try pending.slot(arena, .{ .mark = @intCast(pending.actions.items.len) });
     }
-    try rules.addDomain(arena, .exact, "last.test", try rules.slot(arena, .{ .action = .proxy, .outbound = 2 }));
-    try rules.addService(arena, linux.IPPROTO.UDP, 0, (try rules.slot(arena, .{ .mark = 42 })).bits);
+    try pending.addDomain(arena, .exact, "last.test", try pending.slot(arena, .{ .action = .proxy, .outbound = 2 }));
+    try pending.addService(arena, linux.IPPROTO.UDP, 0, (try pending.slot(arena, .{ .mark = 42 })).bits);
+    var cfg = try plan.finish(io, .{});
+    defer cfg.deinit();
+    const rules = &cfg.policy;
 
     {
         var net = try network.Network.init(io, init.gpa, &.{"lan"}, &.{}, .auto);

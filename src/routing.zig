@@ -7,6 +7,7 @@ const sniff = @import("sniff.zig");
 pub const Protocol = sniff.Protocol;
 const Address = abi.Address;
 const Map = std.array_hash_map;
+const domain_index = @import("domain_index.zig");
 
 pub const Match = struct {
     bits: Bitmap = .{},
@@ -156,15 +157,22 @@ pub const Policy = struct {
     protocols: std.EnumArray(Protocol, Bitmap) = .initFill(.{}),
     domains: Bitmap = .{},
     non_domain: Bitmap = .{},
-    exact: Map.String(Match) = .empty,
-    suffix: Map.String(Match) = .empty,
-    subdomain: Map.String(Match) = .empty,
-    edges: Map.Auto(u64, u32) = .empty,
-    keywords: Map.Auto(u32, Match) = .empty,
+    building: ?domain_index.Builder = null,
+    names: ?domain_index.Index = null,
     regexes: Map.String(Regex) = .empty,
     scratch: ?*RegexScratch = null,
 
+    pub fn init(gpa: Allocator) Policy {
+        return .{ .fallback = .{}, .building = .{ .gpa = gpa } };
+    }
+
+    fn discardBuilder(self: *Policy) void {
+        if (self.building) |*builder| builder.deinit();
+        self.building = null;
+    }
+
     pub fn deinit(self: *Policy) void {
+        self.discardBuilder();
         if (self.scratch) |scratch| scratch.deinit();
         self.scratch = null;
         for (self.regexes.values()) |re| c.pcre2_code_free_8(re.code);
@@ -257,8 +265,12 @@ pub const Policy = struct {
         try self.prefixes.append(arena, .{ .base = base, .len = @intCast(len), .hits = hits });
     }
 
-    // Parents precede children; the previous entry's ancestor chain is the active stack.
-    pub fn finish(self: *Policy) void {
+    pub fn finish(self: *Policy, arena: Allocator) !void {
+        if (self.building) |*builder| {
+            defer self.discardBuilder();
+            self.names = try builder.finish(arena);
+        } else if (self.names == null) return error.PolicyNotBuilding;
+        // Parents precede children; the previous entry's ancestor chain is the active stack.
         const items = self.prefixes.items;
         std.mem.sortUnstable(Prefix, items, {}, Prefix.less);
         var count: usize = 0;
@@ -293,11 +305,8 @@ pub const Policy = struct {
         return null;
     }
 
-    fn edge(node: u32, char: u8) u64 {
-        return (@as(u64, node) << 8) | std.ascii.toLower(char);
-    }
-
     pub fn addDomain(self: *Policy, arena: Allocator, kind: DomainKind, raw: []const u8, hits: Match) !void {
+        const builder = if (self.building) |*b| b else return error.PolicyNotBuilding;
         self.domains.merge(hits.bits);
         if (kind == .regex) {
             if (self.regexes.getPtr(raw)) |re| return re.hits.merge(hits);
@@ -310,50 +319,20 @@ pub const Policy = struct {
             self.regexes.putAssumeCapacityNoClobber(pattern, .{ .code = code, .hits = hits });
             return;
         }
-        if (kind == .keyword) {
+        const name = if (kind == .keyword) blk: {
             try validateKeyword(raw);
-            var node: u32 = 0;
-            for (raw) |ch| {
-                const entry = try self.edges.getOrPut(arena, edge(node, ch));
-                if (!entry.found_existing) entry.value_ptr.* = @intCast(self.edges.count());
-                node = entry.value_ptr.*;
-            }
-            (try self.keywords.getOrPutValue(arena, node, .{})).value_ptr.merge(hits);
-        } else {
-            const name = try domainName(kind, raw);
-            const map = switch (kind) {
-                .exact => &self.exact,
-                .suffix => &self.suffix,
-                .subdomain => &self.subdomain,
-                else => unreachable,
-            };
-            const key = try std.ascii.allocLowerString(arena, name);
-            const entry = try map.getOrPutValue(arena, key, .{});
-            if (entry.found_existing) arena.free(key);
-            entry.value_ptr.merge(hits);
-        }
+            break :blk raw;
+        } else try domainName(kind, raw);
+        try builder.add(kind, name, hits);
     }
 
     pub fn domainHits(self: *const Policy, host: []const u8) !Match {
+        const names = self.names orelse return error.PolicyNotFinished;
         if (host.len > std.Io.net.HostName.max_len) return .{};
         // PCRE2 JIT may read a full SIMD lane past a short subject.
         var buf: [256]u8 align(32) = @splat(0);
         const name = std.ascii.lowerString(&buf, std.mem.trimEnd(u8, host, "."));
-        var result = self.exact.get(name) orelse Match{};
-        for (name, 0..) |_, i| {
-            if (i == 0 or name[i - 1] == '.') {
-                if (self.suffix.get(name[i..])) |hits| result.merge(hits);
-                if (i != 0) {
-                    if (self.subdomain.get(name[i..])) |hits| result.merge(hits);
-                }
-            }
-            if (self.edges.count() == 0) continue;
-            var node: u32 = 0;
-            for (name[i..]) |ch| {
-                node = self.edges.get(edge(node, ch)) orelse break;
-                if (self.keywords.get(node)) |hits| result.merge(hits);
-            }
-        }
+        var result = names.lookup(name);
         if (self.scratch) |scratch| {
             if (!std.unicode.utf8ValidateSlice(name)) return result;
             // Checkout gives each concurrent lookup exclusive match data.

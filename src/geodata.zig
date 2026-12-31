@@ -345,7 +345,7 @@ test "loadBytes validates unmatched GeoSite records and attributes" {
     defer t.log_level = .warn;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    var policy: routing.Policy = .{ .fallback = .{} };
+    var policy = routing.Policy.init(t.allocator);
     defer policy.deinit();
     var sources: Sources = .{};
     const site = &sources.site;
@@ -356,8 +356,13 @@ test "loadBytes validates unmatched GeoSite records and attributes" {
     try t.expectError(error.InvalidDomainType, site.loadBytes(&arena, testGroup("x", domain ++ "\x08\x04"), &policy));
     const selected = comptime testGroup("x", domain ++ "\x1a\x04\x0a\x02CN");
     const corrupt = comptime testGroup("other", domain ++ "\x1a\x01\x80");
-    try site.loadBytes(&arena, selected, &policy);
-    try t.expect((try policy.domainHits("a.test")).skip);
+    {
+        var first = routing.Policy.init(t.allocator);
+        defer first.deinit();
+        try site.loadBytes(&arena, selected, &first);
+        try first.finish(arena.allocator());
+        try t.expect((try first.domainHits("a.test")).skip);
+    }
     try t.expectError(error.TruncatedGeoData, site.loadBytes(&arena, selected ++ corrupt, &policy));
     const bad_exact = comptime testGroup("other", "\x08\x03\x12\x07a..test");
     const bad_regex = comptime testGroup("other", "\x08\x01\x12\x01(");
@@ -365,6 +370,8 @@ test "loadBytes validates unmatched GeoSite records and attributes" {
     try t.expectError(error.InvalidRegex, site.loadBytes(&arena, selected ++ bad_regex, &policy));
     try t.expectError(error.InvalidDomain, site.loadBytes(&arena, testGroup("x", "\x12\x03a b"), &policy));
     try site.loadBytes(&arena, comptime selected ++ testGroup("other", "\x08\x01\x12\x01x"), &policy);
+    try policy.finish(arena.allocator());
+    try t.expect((try policy.domainHits("a.test")).skip);
     try t.expect(policy.scratch == null);
     try t.expectEqual(0, policy.regexes.count());
 }

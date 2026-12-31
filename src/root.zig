@@ -28,5 +28,6 @@ test {
     _ = @import("dns_io.zig");
     _ = config;
     _ = @import("config_test.zig");
+    _ = @import("domain_index_test.zig");
     _ = Policy;
 }

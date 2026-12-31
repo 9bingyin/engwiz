@@ -176,7 +176,7 @@ const mixed_mrs = @embedFile("fixtures/mixed.mrs");
 
 const TestSink = struct {
     arena: ?std.mem.Allocator = null,
-    policy: routing.Policy = .{ .fallback = .{} },
+    policy: routing.Policy = .init(t.allocator),
     count: usize = 0,
     expected: []const Text = &.{},
 
@@ -219,6 +219,7 @@ test "rule set domain behavior agrees across formats" {
         var sink: TestSink = .{ .arena = arena.allocator() };
         defer sink.policy.deinit();
         try parse(t.allocator, .domain, format, data, 1024, &sink);
+        try sink.policy.finish(arena.allocator());
         try t.expectEqual(4, sink.count);
         for ([_]Text{ "EXACT.example.test", "suffix.example.test", "a.b.suffix.example.test", "b.c.sub.example.test", "x.a.y.example.test" }) |host|
             try t.expect((try sink.policy.domainHits(host)).skip);
@@ -247,7 +248,7 @@ test "Mihomo mixed IP ranges and mapped CIDRs agree across formats" {
         defer sink.policy.deinit();
         try parse(t.allocator, .ipcidr, format, data, 512, &sink);
         try t.expectEqual(sink.expected.len, sink.count);
-        sink.policy.finish();
+        try sink.policy.finish(arena.allocator());
         try t.expect(sink.policy.matchIp(.{ .version = 4, .ip = .{ .bytes = .{ 192, 0, 2, 7 } ++ @as([12]u8, @splat(0)) } }).skip);
         try t.expect(!sink.policy.matchIp(.{ .version = 4, .ip = .{ .bytes = .{ 192, 0, 3, 7 } ++ @as([12]u8, @splat(0)) } }).skip);
     }
