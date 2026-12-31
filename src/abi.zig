@@ -7,6 +7,8 @@ pub const Ip = extern struct { bytes: [16]u8 };
 
 pub const Address = extern struct { ip: Ip, version: u8 };
 
+pub const ProcessName = extern struct { bytes: [c.ENGWIZ_PROCESS_MAX]u8 };
+
 pub const Flow = extern struct {
     src: Ip,
     dst: Ip,
@@ -96,7 +98,8 @@ pub const Iface = extern struct {
 
     role: u8,
     ethernet: u8,
-    reserved: u16 = 0,
+    reserved: [6]u8 = @splat(0),
+    wan_since_ns: u64 = 0,
 };
 
 pub const Config = extern struct {
@@ -107,7 +110,8 @@ pub const Config = extern struct {
     bypass_mark: u32,
     netkit: u8,
     multi_lan: u8,
-    reserved: [2]u8 = @splat(0),
+    has_process_rules: u8 = 0,
+    reserved: u8 = 0,
     fallback: Route = .{},
 };
 
@@ -124,6 +128,7 @@ fn checkLayout(comptime T: type, comptime C: type) !void {
 test "C and Zig map and rodata layouts" {
     try checkLayout(Ip, c.struct_engwiz_ip);
     try checkLayout(Address, c.struct_engwiz_address);
+    try checkLayout(ProcessName, c.struct_engwiz_process_name);
     try checkLayout(Flow, c.struct_engwiz_flow);
     try checkLayout(CachedRoute, c.struct_engwiz_cached_route);
     try checkLayout(Path, c.struct_engwiz_path);

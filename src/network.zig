@@ -66,24 +66,21 @@ pub fn checkConnect(fd: i32) !void {
     if (code != 0) return errors.fromErrno(@fromBackingInt(@intCast(code)));
 }
 
-pub fn resolve(io: Io, address: []const u8) !IpAddress {
-    if (IpAddress.parseLiteral(address)) |literal| return literal else |_| {}
-    const parts = std.mem.cutScalarLast(u8, address, ':').?;
-    const hostname = try Io.net.HostName.init(parts[0]);
-    const port = try std.fmt.parseInt(u16, parts[1], 10);
-    var results: [16]Io.net.HostName.LookupResult = undefined;
-    var queue: Io.Queue(Io.net.HostName.LookupResult) = .init(&results);
-    var lookup = try io.concurrent(Io.net.HostName.lookup, .{ hostname, io, &queue, .{ .port = port } });
-    defer lookup.cancel(io) catch {};
-    while (queue.getOne(io)) |result| {
-        if (result == .address) return result.address;
-    } else |err| switch (err) {
-        error.Closed => {
-            try lookup.await(io);
-            return error.NoAddressReturned;
-        },
-        else => return err,
-    }
+// Use the keepalive policy of each socket's network namespace.
+pub fn keepAlive(fd: i32) !void {
+    try std.posix.setsockopt(fd, linux.SOL.SOCKET, linux.SO.KEEPALIVE, std.mem.asBytes(&@as(i32, 1)));
+}
+
+pub fn connect(address: IpAddress, kind: u32) !i32 {
+    var addr: Io.Threaded.PosixAddress = undefined;
+    const len = Io.Threaded.addressToPosix(&address, &addr);
+    const fd = try descriptor(linux.socket(addr.any.family, kind | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0));
+    errdefer _ = linux.close(fd);
+    try markBypass(fd);
+    if (kind == linux.SOCK.STREAM) try keepAlive(fd);
+    const rc = linux.connect(fd, &addr.any, len);
+    if (kind != linux.SOCK.STREAM or linux.errno(rc) != .INPROGRESS) try errors.check(rc);
+    return fd;
 }
 
 pub const Namespace = struct {
@@ -173,24 +170,14 @@ pub fn validateInterface(name: Interface) !void {
         if (std.mem.eql(u8, name, reserved)) return error.InvalidInterface;
 }
 
-const Interfaces = std.array_hash_map.Auto(u32, u8);
-
-pub const Network = struct {
-    ns: Namespace,
-    gpa: std.mem.Allocator,
-    ifaces: Interfaces,
+pub const Interfaces = struct {
+    roles: std.array_hash_map.Auto(u32, u8),
     multi_lan: bool,
-    host_index: u32,
-    peer_index: u32,
-    peer_nsid: u32,
-    netkit: bool,
-    tcp: i32,
-    udp: i32,
+    wan: bool,
 
-    // ip must fork synchronously on the calling OS thread inside withNetns (std.Io.Threaded).
-    pub fn init(io: Io, gpa: std.mem.Allocator, lan: []const Interface, wan: []const Interface, mode: LinkMode) !Network {
+    pub fn init(gpa: std.mem.Allocator, lan: []const Interface, wan: []const Interface) !Interfaces {
         if (lan.len == 0 and wan.len == 0) return error.MissingInterface;
-        var ifaces: Interfaces = .empty;
+        var ifaces: std.array_hash_map.Auto(u32, u8) = .empty;
         errdefer ifaces.deinit(gpa);
         for ([_][]const Interface{ lan, wan }, [_]u8{ abi.Iface.lan, abi.Iface.wan }) |names, role| {
             for (names) |name| {
@@ -200,6 +187,30 @@ pub const Network = struct {
                 entry.value_ptr.* |= role;
             }
         }
+        return .{ .roles = ifaces, .multi_lan = lan.len > 1, .wan = wan.len != 0 };
+    }
+
+    pub fn deinit(self: *Interfaces, gpa: std.mem.Allocator) void {
+        self.roles.deinit(gpa);
+    }
+};
+
+pub const Network = struct {
+    ns: Namespace,
+    gpa: std.mem.Allocator,
+    ifaces: Interfaces,
+    io: Io,
+    host_index: u32,
+    peer_index: u32,
+    peer_nsid: u32,
+    netkit: bool,
+    tcp: i32,
+    udp: i32,
+
+    // ip must fork synchronously on the calling OS thread inside withNetns (std.Io.Threaded).
+    pub fn init(io: Io, gpa: std.mem.Allocator, lan: []const Interface, wan: []const Interface, mode: LinkMode) !Network {
+        var ifaces = try Interfaces.init(gpa, lan, wan);
+        errdefer ifaces.deinit(gpa);
         const ns = try Namespace.init();
         errdefer ns.deinit();
 
@@ -220,7 +231,7 @@ pub const Network = struct {
             .ns = ns,
             .gpa = gpa,
             .ifaces = ifaces,
-            .multi_lan = lan.len > 1,
+            .io = io,
             .host_index = host_index,
             .peer_index = undefined,
             .peer_nsid = try rtnl.peerNsid(host_index),

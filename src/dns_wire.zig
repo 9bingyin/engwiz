@@ -281,6 +281,15 @@ pub fn servfail(packet: []u8, q: *const Question) usize {
     return minimal(packet, q, 0x0082, 0);
 }
 
+// A truncated datagram can end inside an RR. Only trust TC after matching the question.
+pub fn isTruncated(q: *const Question, packet: []const u8) !bool {
+    if (packet.len < 3 or packet[2] & 2 == 0) return false;
+    var p = try Parser.init(packet);
+    var buf: [255]u8 = undefined;
+    if ((try p.replyQuestion(q, &buf)).len == 0) return error.InvalidDns;
+    return true;
+}
+
 pub fn validateReply(q: *const Question, reply: []const u8) !Parser {
     var p = try Parser.init(reply);
     var buf: [255]u8 = undefined;

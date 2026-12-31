@@ -140,6 +140,7 @@ pub const Policy = struct {
     actions: std.ArrayList(abi.Route) = .empty,
     fallback: abi.Route,
     prefixes: std.ArrayList(Prefix) = .empty,
+    processes: Map.Auto(abi.ProcessName, Match) = .empty,
     services: Map.Auto(abi.Service, abi.ServiceRules) = .empty,
     domain_slot: u32 = Bitmap.capacity,
     sniffers: []const sniff.Entry = &.{},
@@ -168,7 +169,7 @@ pub const Policy = struct {
         return Bitmap.capacity;
     }
 
-    // Equal domain actions can straddle a higher-priority IP, service or protocol rule.
+    // Equal domain actions can straddle a higher-priority non-domain rule.
     fn separatesDomains(self: *const Policy, first: usize, last: usize) bool {
         if (first >= last) return false;
         for (first + 1..last) |i| {
@@ -191,6 +192,19 @@ pub const Policy = struct {
         if (n == Bitmap.capacity) return error.TooManyRuleSlots;
         try self.actions.append(arena, route);
         return .{ .bits = Bitmap.single(n) };
+    }
+
+    pub fn addProcess(self: *Policy, arena: Allocator, name: []const u8, hits: Match) !void {
+        var key: abi.ProcessName = .{ .bytes = @splat(0) };
+        if (name.len == 0 or name.len > key.bytes.len or std.mem.findAny(u8, name, "/\r\n\x00") != null)
+            return error.InvalidProcessName;
+        @memcpy(key.bytes[0..name.len], name);
+        self.non_domain.merge(hits.bits);
+        (try self.processes.getOrPutValue(arena, key, .{})).value_ptr.merge(hits);
+    }
+
+    pub fn matchProcess(self: *const Policy, process: ?abi.ProcessName) Match {
+        return self.processes.get(process orelse return .{}) orelse .{};
     }
 
     pub fn addService(self: *Policy, arena: Allocator, protocol: u8, port: u16, bits: Bitmap) !void {
@@ -365,15 +379,21 @@ pub const Policy = struct {
             known.bits.merge(projection.bits);
     }
 
-    pub fn shouldSniff(self: *const Policy, host: ?[]const u8, projection: ?abi.Projection, ip: Address, l4: u8, port: u16) !bool {
+    fn staticHits(self: *const Policy, ip: Address, process: ?abi.ProcessName, rules: abi.ServiceRules) Match {
+        var hits = self.matchIp(ip);
+        hits.merge(self.matchProcess(process));
+        hits.bits.merge(rules.bits);
+        return hits;
+    }
+
+    pub fn shouldSniffFlow(self: *const Policy, host: ?[]const u8, projection: ?abi.Projection, ip: Address, l4: u8, port: u16, process: ?abi.ProcessName) !bool {
         const rules = self.serviceRules(l4, port);
         var pending = rules.protocol_slot;
         if (host == null and rules.domain_slot < Bitmap.capacity) {
             pending = @min(pending, if (projection) |p| p.conflict_slot else rules.domain_slot);
         }
         if (pending == Bitmap.capacity) return false;
-        var known = self.matchIp(ip);
-        known.bits.merge(rules.bits);
+        var known = self.staticHits(ip, process, rules);
         if (known.skip or (known.bits.first() orelse Bitmap.capacity) <= pending) return false;
         if (host) |name| {
             known.merge(try self.domainHits(name));
@@ -388,14 +408,9 @@ pub const Policy = struct {
         return if (bits.first()) |i| self.actions.items[i] else self.fallback;
     }
 
-    pub fn matchRoute(self: *const Policy, host: ?[]const u8, ip: Address, l4: u8, port: u16, detected_protocol: ?Protocol) !abi.Route {
-        return self.matchProjected(host, null, ip, l4, port, detected_protocol);
-    }
-
-    pub fn matchProjected(self: *const Policy, host: ?[]const u8, projection: ?abi.Projection, ip: Address, l4: u8, port: u16, detected_protocol: ?Protocol) !abi.Route {
-        var known = self.matchIp(ip);
+    pub fn matchFlow(self: *const Policy, host: ?[]const u8, projection: ?abi.Projection, ip: Address, l4: u8, port: u16, detected_protocol: ?Protocol, process: ?abi.ProcessName) !abi.Route {
         const rules = self.serviceRules(l4, port);
-        known.bits.merge(rules.bits);
+        var known = self.staticHits(ip, process, rules);
         if (host) |name| {
             known.bits.merge(try self.matchDomain(name));
         } else if (projection) |p| mergeProjection(&known, p, rules);

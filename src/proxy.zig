@@ -9,7 +9,7 @@ const abi = @import("abi.zig");
 const config = @import("config.zig");
 const Controller = @import("controller.zig");
 const DomainTable = @import("dns.zig").DomainTable;
-const wire = @import("dns_wire.zig");
+const resolver = @import("resolver.zig");
 const errors = @import("errors.zig");
 const network = @import("network.zig");
 const descriptor = network.descriptor;
@@ -25,15 +25,60 @@ const half_close_idle_ms = std.time.ms_per_min;
 const never = std.math.maxInt(i64);
 const Datagram = [std.math.maxInt(u16)]u8;
 
+pub const Generation = struct {
+    gpa: Allocator,
+    id: u64,
+    refs: std.atomic.Value(usize) = .init(1),
+    arena: std.heap.ArenaAllocator,
+    cfg: config.Config,
+    enabled: bool = false,
+    nodes: []IpAddress = &.{},
+    resolver: anyerror!Io.net.HostName.ResolvConf = error.NoNameServer,
+    // Only the current generation may access these live services.
+    table: ?*DomainTable = null,
+    controller: *const Controller = undefined,
+
+    pub fn load(io: Io, gpa: Allocator, id: u64, path: []const u8, data: ?[]const u8) !*Generation {
+        const gen = try gpa.create(Generation);
+        errdefer gpa.destroy(gen);
+        gen.* = .{ .gpa = gpa, .id = id, .arena = .init(gpa), .cfg = undefined };
+        errdefer gen.arena.deinit();
+        gen.cfg = if (data) |json| try config.parse(&gen.arena, io, path, json) else try config.load(&gen.arena, io, path);
+        gen.enabled = gen.cfg.policy.usesProxy();
+        return gen;
+    }
+
+    pub fn resolve(self: *Generation, io: Io, bootstrap: anyerror!Io.net.HostName.ResolvConf) !void {
+        self.nodes = try self.arena.allocator().alloc(IpAddress, self.cfg.settings.outbounds.count());
+        for (self.cfg.settings.outbounds.values(), self.nodes) |out, *node|
+            node.* = try resolver.resolve(io, self.gpa, out.address, bootstrap);
+    }
+
+    fn retain(self: *Generation) *Generation {
+        _ = self.refs.fetchAdd(1, .monotonic);
+        return self;
+    }
+
+    pub fn release(self: *Generation) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        self.cfg.deinit();
+        self.arena.deinit();
+        self.gpa.destroy(self);
+    }
+};
+
 io: Io,
 gpa: Allocator,
-cfg: *const config.Config,
-nodes: []IpAddress,
-// Startup snapshot: never read resolv.conf on the relay event loop.
-resolver: anyerror!Io.net.HostName.ResolvConf,
-controller: *const Controller = undefined,
-table: ?*DomainTable = null,
-net: *const network.Network = undefined,
+current: *Generation,
+net: *const network.Network,
+reload: i32 = -1,
+pending: ?*Generation = null,
+paused: Io.Event = .unset,
+proceed: Io.Event = .unset,
+ack: Io.Event = .unset,
+exited: bool = false,
+drained: bool = false,
+cancelled: bool = false,
 pool: transparent.Pool = .{},
 thread: ?std.Thread = null,
 wake: i32 = -1,
@@ -48,24 +93,18 @@ next_deadline: i64 = never,
 warning: errors.Warning = .{},
 udp_warning: errors.Warning = .{},
 
-pub fn init(io: Io, gpa: Allocator, cfg: *const config.Config) !Proxy {
-    const nodes = try gpa.alloc(IpAddress, cfg.settings.outbounds.count());
-    errdefer gpa.free(nodes);
-    for (cfg.settings.outbounds.values(), nodes) |out, *node| node.* = try network.resolve(io, out.address);
-    return .{ .io = io, .gpa = gpa, .cfg = cfg, .nodes = nodes, .resolver = Io.net.HostName.ResolvConf.init(io) };
+pub fn init(io: Io, gpa: Allocator, net: *const network.Network, gen: *Generation) Proxy {
+    return .{ .io = io, .gpa = gpa, .net = net, .current = gen };
 }
 
-pub fn deinit(self: *Proxy) void {
-    self.stop();
-    self.gpa.free(self.nodes);
-}
-
-pub fn start(self: *Proxy, net: *const network.Network, controller: *const Controller, table: ?*DomainTable) !void {
+pub fn start(self: *Proxy) !void {
     if (self.thread != null) return error.AlreadyStarted;
-    if (!self.cfg.policy.usesProxy()) return;
-    self.net = net;
-    self.controller = controller;
-    self.table = table;
+    try self.launch();
+    self.publish(self.current);
+}
+
+fn launch(self: *Proxy) !void {
+    const net = self.net;
     // Reserve half the fd budget for DNS and the control plane. At most two
     // sockets per session plus a cached reply socket; bound live storage to 128 MiB.
     const budget = (try std.posix.getrlimit(.NOFILE)).cur / 2;
@@ -74,15 +113,89 @@ pub fn start(self: *Proxy, net: *const network.Network, controller: *const Contr
     if (self.limit == 0) return error.EMFILE;
     self.wake = try descriptor(linux.eventfd(0, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC));
     errdefer self.closePoller();
+    self.reload = try descriptor(linux.eventfd(0, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC));
     self.epoll = try descriptor(linux.epoll_create1(EP.CLOEXEC));
-    for ([_]i32{ self.wake, net.tcp, net.udp }, 0..) |fd, id| try self.watch(fd, EP.CTL_ADD, EP.IN, id);
+    for ([_]i32{ self.wake, net.tcp, net.udp, self.reload }, 0..) |fd, id| try self.watch(fd, EP.CTL_ADD, EP.IN, id);
     try self.pool.start(self.io, self.gpa, net.ns, self.limit);
     errdefer self.pool.stop();
+    self.paused.reset();
+    self.exited = false;
+    self.drained = false;
     self.thread = try std.Thread.spawn(.{}, run, .{self});
+    self.paused.waitUncancelable(self.io);
+}
+
+// The event loop parks at a batch boundary. No session or old DNS lookup can
+// race the final projection snapshot and link replacement.
+pub fn stage(self: *Proxy, next: *Generation) !void {
+    if (self.thread != null) {
+        network.signal(self.reload);
+        self.paused.waitUncancelable(self.io);
+        if (self.exited and !self.reap()) return error.ProxyFailed;
+    }
+    if (self.thread == null) {
+        if (!next.enabled) return;
+        try self.launch();
+    }
+    errdefer self.publish(null);
+    if (next.controller.guard and !self.current.controller.guard) {
+        for (self.sessions.values()) |s| {
+            if (s.index != 0) try self.claim(next.controller, s.flow, s.index);
+        }
+    }
+}
+
+pub fn publish(self: *Proxy, next: ?*Generation) void {
+    if (self.thread == null) {
+        if (next) |gen| self.current = gen;
+        return;
+    }
+    self.pending = next;
+    self.paused.reset();
+    self.proceed.set(self.io);
+    self.ack.waitUncancelable(self.io);
+    self.ack.reset();
+    if (self.cancelled) self.stop();
+}
+
+fn handoff(self: *Proxy, starting: bool) bool {
+    self.paused.set(self.io);
+    self.proceed.waitUncancelable(self.io);
+    self.proceed.reset();
+    if (self.pending) |next| {
+        self.apply(next);
+    } else if (!self.current.controller.guard) self.owners.clearRetainingCapacity();
+    self.cancelled = starting and self.pending == null;
+    self.ack.set(self.io);
+    return !self.cancelled;
+}
+
+fn apply(self: *Proxy, next: *Generation) void {
+    self.current = next;
+    if (!next.controller.guard) self.owners.clearRetainingCapacity();
+    var i = self.sessions.count();
+    while (i != 0) {
+        i -= 1;
+        const s = self.sessions.values()[i];
+        s.claimed = next.controller.guard and s.index != 0;
+        if (!next.enabled and s.phase == .blocked) {
+            self.remove(s);
+        } else if (s.stream != null and s.phase == .relay) {
+            s.revalidate(next) catch |err| {
+                self.report(err);
+                self.remove(s);
+            };
+        }
+    }
 }
 
 pub fn failureFd(self: *const Proxy) i32 {
     return self.wake;
+}
+
+pub fn reap(self: *Proxy) bool {
+    self.stop();
+    return self.drained;
 }
 
 pub fn stop(self: *Proxy) void {
@@ -97,6 +210,8 @@ pub fn stop(self: *Proxy) void {
 fn closePoller(self: *Proxy) void {
     if (self.epoll >= 0) _ = linux.close(self.epoll);
     _ = linux.close(self.wake);
+    if (self.reload >= 0) _ = linux.close(self.reload);
+    self.reload = -1;
     self.epoll = -1;
     self.wake = -1;
     self.next_deadline = never;
@@ -119,11 +234,14 @@ fn clearSessions(self: *Proxy) void {
 }
 
 fn run(self: *Proxy) void {
-    defer self.clearSessions();
-    self.serve() catch |err| {
-        std.log.err("proxy event loop: {t}", .{err});
+    defer {
+        self.clearSessions();
+        self.exited = true;
         network.signal(self.wake);
-    };
+        self.paused.set(self.io);
+    }
+    if (!self.handoff(true)) return;
+    self.serve() catch |err| std.log.err("proxy event loop: {t}", .{err});
 }
 
 fn waitTimeout(self: *Proxy) i32 {
@@ -138,13 +256,27 @@ fn serve(self: *Proxy) !void {
     var events: [64]linux.epoll_event = undefined;
     var packet: Datagram = undefined;
     while (true) {
-        const n = linux.epoll_wait(self.epoll, &events, events.len, self.waitTimeout());
+        const timeout = self.waitTimeout();
+        // Old programs can still enqueue packets while the loop is parked.
+        const draining = !self.current.enabled and self.sessions.count() == 0;
+        const n = linux.epoll_wait(self.epoll, &events, events.len, if (draining) 0 else timeout);
         if (linux.errno(n) == .INTR) continue;
         try errors.check(n);
+        if (draining and n == 0) {
+            self.drained = true;
+            return;
+        }
         for (events[0..n]) |ev| {
             const id = ev.data.u64;
             switch (id) {
                 0 => return,
+                3 => {
+                    var count: u64 = undefined;
+                    const rc = linux.read(self.reload, std.mem.asBytes(&count), @sizeOf(u64));
+                    if (retry(rc)) continue;
+                    try errors.check(rc);
+                    _ = self.handoff(false);
+                },
                 1, 2 => {
                     if (ev.events & (EP.ERR | EP.HUP) != 0) return error.ListenerFailed;
                     // Bound each listener to one epoll batch so established flows get a turn.
@@ -221,7 +353,7 @@ const Socket = struct {
 const Session = struct {
     id: u64,
     flow: abi.Flow,
-    phase: union(enum) { sniffing: ?abi.Route, connecting, handshake, resolving: RelayLookup, relay, blocked } = .{ .sniffing = null },
+    phase: union(enum) { sniffing: ?abi.Route, connecting, handshake, resolving: resolver.Lookup, relay, blocked } = .{ .sniffing = null },
     deadline: i64 = never,
     // Front is the accepted TCP or connected UDP socket. Back is always TCP:
     // upstream transport for streams, association control for proxied datagrams.
@@ -231,6 +363,12 @@ const Session = struct {
     name: [std.Io.net.HostName.max_len]u8 = undefined,
     intercepted: abi.Route,
     claimed: bool = false,
+    index: u32 = 0,
+    gen: ?*Generation = null,
+    generation: u64 = 0,
+    process_name: ?abi.ProcessName = null,
+    detected_protocol: ?sniff.Protocol = null,
+    route_host: ?[]const u8 = null,
     projection: ?abi.Projection = null,
     outbound: u32 = 0,
     handshake: socks.Handshake = undefined,
@@ -253,13 +391,11 @@ const Session = struct {
         const ip = self.address();
         const l4 = self.flow.protocol;
         const port = self.target.ip.getPort();
-        self.sniffer = try cfg.beginSniff(gpa, host, self.projection, ip, l4, port, now_ms);
+        self.sniffer = try cfg.beginFlowSniff(gpa, host, self.projection, ip, l4, port, now_ms, self.process_name);
         if (self.sniffer == null) {
-            const action = if (host == null and self.intercepted.outbound != 0)
-                self.intercepted
-            else
-                try cfg.policy.matchProjected(host, self.projection, ip, l4, port, null);
-            if (action.action != .proxy or host != null) return action;
+            // A queued first packet can carry an outbound index from the previous object.
+            const action = try cfg.policy.matchFlow(host, self.projection, ip, l4, port, null, self.process_name);
+            if (action.action != .proxy or host != null or cfg.policy.matchProcess(self.process_name).skip) return action;
             if (l4 == linux.IPPROTO.UDP and !(try cfg.settings.outbound(action.outbound)).udp) return action;
             self.sniffer = try cfg.beginDestinationSniff(gpa, self.projection, ip, l4, port, now_ms) orelse return action;
             self.phase = .{ .sniffing = action };
@@ -270,12 +406,59 @@ const Session = struct {
     fn finishSniff(self: *Session, cfg: *const config.Config, result: sniff.Result) !abi.Route {
         const protocol = if (result == .found) result.found.protocol else null;
         const detected = if (result == .found) result.found.domain else null;
-        const host = self.target.domain orelse detected;
-        if (self.target.domain == null and cfg.settings.sniffing.override_destination) {
-            if (detected) |name| self.setHost(name);
+        self.detected_protocol = protocol;
+        if (self.target.domain == null) {
+            if (detected) |name| {
+                self.setHost(name);
+                self.route_host = self.target.domain;
+                if (!cfg.settings.sniffing.override_destination) self.target.domain = null;
+            }
         }
         if (self.phase.sniffing) |fixed_route| return fixed_route;
-        return cfg.policy.matchProjected(host, self.projection, self.address(), self.flow.protocol, self.target.ip.getPort(), protocol);
+        return cfg.policy.matchFlow(self.target.domain orelse self.route_host, self.projection, self.address(), self.flow.protocol, self.target.ip.getPort(), protocol, self.process_name);
+    }
+
+    fn releaseGeneration(self: *Session) void {
+        if (self.gen) |gen| gen.release();
+        self.gen = null;
+    }
+
+    fn revalidate(self: *Session, next: *Generation) !void {
+        const prev = self.gen.?;
+        if (prev == next) return;
+        if (self.index == 0 and self.process_name == null) self.process_name = try next.controller.process(self.flow);
+        var buf: [Io.net.HostName.max_len]u8 = undefined;
+        const snapshot: DomainTable.Snapshot = if (next.table) |table| table.lookup(&buf, self.address()) else .{};
+        // A missing or ambiguous reverse mapping does not invalidate the original DNS binding.
+        const dns_host = snapshot.host orelse if (self.route_host == null) self.target.domain else null;
+        const policy = &next.cfg.policy;
+        const port = self.target.ip.getPort();
+        const sniffed = for (policy.sniffers) |entry| {
+            if (entry.protocol == self.detected_protocol and entry.accepts(self.flow.protocol, port))
+                break try policy.shouldSniffFlow(dns_host, snapshot.projection, self.address(), self.flow.protocol, port, self.process_name);
+        } else false;
+        const host = dns_host orelse if (sniffed) self.route_host else null;
+        const action = try policy.matchFlow(host, snapshot.projection, self.address(), self.flow.protocol, port, if (sniffed) self.detected_protocol else null, self.process_name);
+        switch (action.action) {
+            .block => return error.Blocked,
+            .direct => if (self.outbound != 0) return error.Blocked,
+            .proxy => {
+                if (self.outbound == 0) return error.Blocked;
+                const old = try prev.cfg.settings.outbound(self.outbound);
+                const out = try next.cfg.settings.outbound(action.outbound);
+                if (!prev.nodes[self.outbound - 1].eql(&next.nodes[action.outbound - 1]) or
+                    !std.mem.eql(u8, old.username orelse "", out.username orelse "") or
+                    !std.mem.eql(u8, old.password orelse "", out.password orelse "")) return error.Blocked;
+            },
+        }
+        self.outbound = action.outbound;
+        self.gen = next.retain();
+        prev.release();
+    }
+
+    fn reusable(self: *Session, current: *Generation, cached: abi.CachedRoute, process: ?abi.ProcessName) bool {
+        return self.generation == current.id and self.index == cached.ifindex and
+            std.meta.eql(self.intercepted, cached.route) and std.meta.eql(self.process_name, process);
     }
 
     fn destroy(self: *Session, proxy: *Proxy) void {
@@ -286,6 +469,7 @@ const Session = struct {
         if (self.sniffer) |state| gpa.destroy(state);
         if (self.stream) |stream| gpa.destroy(stream);
         self.queue.clear(gpa);
+        self.releaseGeneration();
         gpa.destroy(self);
     }
 };
@@ -318,32 +502,27 @@ fn create(self: *Proxy, flow: abi.Flow, client: i32, intercepted: abi.Route) !*S
     return s;
 }
 
-// Use the keepalive policy of each socket's network namespace.
-fn keepAlive(fd: i32) !void {
-    try std.posix.setsockopt(fd, linux.SOL.SOCKET, linux.SO.KEEPALIVE, std.mem.asBytes(&@as(i32, 1)));
-}
-
 fn accept(self: *Proxy) !void {
     const fd = try descriptor(linux.accept4(self.net.tcp, null, null, flags));
     const s, const index = blk: {
         errdefer _ = linux.close(fd);
-        try keepAlive(fd);
+        try network.keepAlive(fd);
         const flow = try transparent.tcpFlow(fd);
-        const cached = try self.controller.interceptedRoute(flow);
+        const cached = try self.current.controller.interceptedRoute(flow);
         break :blk .{ try self.create(flow, fd, cached.route), cached.ifindex };
     };
     errdefer self.remove(s);
-    try self.begin(s, index);
+    try self.begin(s, index, if (index == 0) try self.current.controller.process(s.flow) else null);
 }
 
 // A reused TCP tuple can be accepted before the previous session is removed.
-fn claim(self: *Proxy, flow: abi.Flow, index: u32) !void {
+fn claim(self: *Proxy, controller: *const Controller, flow: abi.Flow, index: u32) !void {
     const entry = try self.owners.getOrPutValue(self.gpa, flow, .{ .ifindex = index, .count = 0 });
     if (entry.found_existing) {
         if (entry.value_ptr.ifindex != index) return error.EEXIST;
     } else {
         errdefer _ = self.owners.swapRemove(flow);
-        try self.controller.claim(flow, index);
+        try controller.claim(flow, index);
     }
     entry.value_ptr.count += 1;
 }
@@ -353,68 +532,50 @@ fn release(self: *Proxy, flow: abi.Flow) void {
     owner.count -= 1;
     if (owner.count != 0) return;
     _ = self.owners.swapRemove(flow);
-    self.controller.release(flow) catch |err| std.log.warn("release LAN flow: {t}", .{err});
+    self.current.controller.release(flow) catch |err| std.log.warn("release LAN flow: {t}", .{err});
 }
 
-fn begin(self: *Proxy, s: *Session, index: u32) !void {
-    if (self.net.multi_lan and index != 0) {
-        try self.claim(s.flow, index);
+fn begin(self: *Proxy, s: *Session, index: u32, process: ?abi.ProcessName) !void {
+    const gen = self.current;
+    s.gen = gen.retain();
+    s.generation = gen.id;
+    s.index = index;
+    s.process_name = process;
+    if (gen.controller.guard and index != 0) {
+        try self.claim(gen.controller, s.flow, index);
         s.claimed = true;
     }
-    if (self.table) |table| {
+    if (gen.table) |table| {
         const snapshot = table.lookup(&s.name, s.address());
         s.target.domain = snapshot.host;
         s.projection = snapshot.projection;
     }
-    if (try s.prepare(self.cfg, self.gpa, self.now())) |action| return self.dial(s, action);
+    if (try s.prepare(&gen.cfg, self.gpa, self.now())) |action| return self.dial(s, action);
     self.schedule(s, s.sniffer.?.deadline_ms);
     if (s.stream != null) try s.front.interest(self, s.id, EP.IN);
 }
 
 fn route(self: *Proxy, s: *Session, result: sniff.Result) !void {
-    const action = try s.finishSniff(self.cfg, result);
+    const action = try s.finishSniff(&s.gen.?.cfg, result);
     self.gpa.destroy(s.sniffer.?);
     s.sniffer = null;
     try self.dial(s, action);
 }
 
 pub const testing = if (@hasDecl(@import("root"), "engwiz_integration")) struct {
-    // Reproduce listener-first event ordering without relying on the TCP reset timing.
-    pub fn reconnect(proxy: *Proxy, net: *const network.Network, controller: *const Controller, index: u32, other: u32) !void {
-        proxy.controller = controller;
-        proxy.net = net;
-        proxy.limit = 2;
-        proxy.epoll = try descriptor(linux.epoll_create1(EP.CLOEXEC));
-        defer proxy.closePoller();
-        defer proxy.clearSessions();
-        const key = testSession(linux.IPPROTO.TCP, 443, 1).flow;
-        try controller.claim(key, other);
-        try std.testing.expectError(error.EEXIST, open(proxy, key, index));
-        try std.testing.expectEqual(0, proxy.owners.count());
-        try controller.release(key);
-        {
-            const old = try open(proxy, key, index);
-            const fresh = try open(proxy, key, index);
-            defer proxy.remove(fresh);
-            proxy.remove(old);
-            try std.testing.expectError(error.EEXIST, open(proxy, key, other));
-            try std.testing.expectError(error.EEXIST, controller.claim(key, other));
-        }
-        try controller.claim(key, other);
-        try controller.release(key);
-    }
+    pub const close = remove;
 
-    fn open(proxy: *Proxy, key: abi.Flow, index: u32) !*Session {
+    pub fn open(proxy: *Proxy, key: abi.Flow, index: u32) !*Session {
         const s = blk: {
             const fd = try descriptor(linux.socket(linux.AF.INET, linux.SOCK.STREAM | flags, 0));
             errdefer _ = linux.close(fd);
             break :blk try proxy.create(key, fd, .{ .action = .proxy, .outbound = 1 });
         };
         errdefer proxy.remove(s);
-        try proxy.begin(s, index);
+        try proxy.begin(s, index, null);
         return s;
     }
-} else struct {};
+} else void;
 
 fn testSession(l4: u8, port: u16, outbound: u32) Session {
     var flow = std.mem.zeroes(abi.Flow);
@@ -428,6 +589,134 @@ fn testSession(l4: u8, port: u16, outbound: u32) Session {
         .target = .{ .ip = transparent.endpoint(flow.dst, flow.version, flow.dport) },
         .intercepted = .{ .action = .proxy, .outbound = outbound },
     };
+}
+
+fn testGeneration(id: u64, text: []const u8) !*Generation {
+    const gen = try Generation.load(std.testing.io, std.testing.allocator, id, "reload", text);
+    errdefer gen.release();
+    try gen.resolve(std.testing.io, gen.resolver);
+    return gen;
+}
+
+test "reloading without a DNS entry retains only the original DNS identity" {
+    const policy =
+        \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"address":"127.0.0.1:1080"}},
+        \\ "sniffing":{"enable":true,"protocols":["tls"],"skip":["DOMAIN,a.test"]},
+        \\ "route":{"rules":["PROTOCOL,tls,block","DOMAIN,a.test,p","MATCH,direct"]}}
+    ;
+    const old = try testGeneration(1, policy);
+    defer old.release();
+    const next = try testGeneration(2, policy);
+    defer next.release();
+    var s = testSession(linux.IPPROTO.TCP, 443, 1);
+    s.index = 1;
+    s.setHost("a.test");
+    s.detected_protocol = .tls;
+    s.outbound = 1;
+    s.gen = old.retain();
+    defer s.releaseGeneration();
+    try s.revalidate(next);
+    try std.testing.expect(s.gen == next);
+
+    // A destination override from a sniffer is not a DNS binding.
+    s.route_host = s.target.domain;
+    const last = try testGeneration(3,
+        \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"address":"127.0.0.1:1080"}},
+        \\ "route":{"rules":["DOMAIN,a.test,p","MATCH,direct"]}}
+    );
+    defer last.release();
+    try std.testing.expectError(error.Blocked, s.revalidate(last));
+}
+
+test "TCP reload compares resolved endpoints and both credentials, not outbound slots" {
+    const t = std.testing;
+    const prefix =
+        \\{"gateway":{"wan":["eth"]},"outbounds":{
+    ;
+    const original =
+        \\"p":{"address":"127.0.0.1:1080","username":"a","password":"b"}
+    ;
+    const end =
+        \\},"route":{"rules":["MATCH,p"]}}
+    ;
+    const old = try testGeneration(1, prefix ++ original ++ end);
+    defer old.release();
+    const same = try testGeneration(2, prefix ++ "\"other\":{\"address\":\"[::1]:1080\"}," ++ original ++ end);
+    defer same.release();
+    var s = testSession(linux.IPPROTO.TCP, 443, 1);
+    s.index = 1;
+    s.gen = old.retain();
+    s.outbound = 1;
+    defer s.releaseGeneration();
+    try s.revalidate(same);
+    try t.expectEqual(2, s.outbound);
+    try t.expectEqual(1, old.refs.load(.monotonic));
+    try t.expectEqual(2, same.refs.load(.monotonic));
+    for ([_][]const u8{
+        prefix ++ "\"p\":{\"address\":\"127.0.0.1:1081\",\"username\":\"a\",\"password\":\"b\"}" ++ end,
+        prefix ++ "\"p\":{\"address\":\"127.0.0.1:1080\",\"username\":\"x\",\"password\":\"b\"}" ++ end,
+        prefix ++ "\"p\":{\"address\":\"127.0.0.1:1080\",\"username\":\"a\",\"password\":\"x\"}" ++ end,
+        prefix ++ "\"p\":{\"address\":\"127.0.0.1:1080\"}" ++ end,
+        prefix ++ "},\"route\":{\"rules\":[\"MATCH,direct\"]}}",
+        prefix ++ "},\"route\":{\"rules\":[\"MATCH,block\"]}}",
+    }) |text| {
+        const changed = try testGeneration(3, text);
+        defer changed.release();
+        try t.expectError(error.Blocked, s.revalidate(changed));
+        try t.expectEqual(1, changed.refs.load(.monotonic));
+    }
+    for ([_]u8{ linux.IPPROTO.TCP, linux.IPPROTO.UDP }) |l4| {
+        var queued = testSession(l4, 443, 1);
+        try t.expectEqual(2, (try queued.prepare(&same.cfg, t.allocator, 1)).?.outbound);
+    }
+    var udp = testSession(linux.IPPROTO.UDP, 53, 1);
+    udp.generation = old.id;
+    for ([_]@TypeOf(udp.phase){ .relay, .blocked, .handshake }) |phase| {
+        udp.phase = phase;
+        const cached: abi.CachedRoute = .{ .route = udp.intercepted, .ifindex = 0, .seen_ns = 1 };
+        try t.expect(udp.reusable(old, cached, null));
+        try t.expect(!udp.reusable(same, cached, null));
+    }
+}
+
+test "in-flight sniff keeps old regex and arena alive, then revalidates direct TCP" {
+    const t = std.testing;
+    const base =
+        \\{"gateway":{"wan":["eth"]},"sniffing":{"enable":true,"protocols":["http"],"override_destination":false},
+        \\"outbounds":{"p":{"address":"127.0.0.1:1080"}},
+    ;
+    var s = testSession(linux.IPPROTO.TCP, 80, 0);
+    s.index = 1;
+    const next = try testGeneration(2, base ++
+        \\"route":{"rules":["PROTOCOL,http,direct","MATCH,p"]}}
+    );
+    defer next.release();
+    {
+        const old = try testGeneration(1, base ++
+            \\"route":{"rules":["DOMAIN-REGEX,^old[.]test$,direct","MATCH,p"]}}
+        );
+        defer old.release();
+        try t.expect(try s.prepare(&old.cfg, t.allocator, 0) == null);
+        s.gen = old.retain();
+    }
+    defer s.releaseGeneration();
+    defer t.allocator.destroy(s.sniffer.?);
+    const result = s.sniffer.?.feed(1, "GET / HTTP/1.1\r\nHost: old.test\r\n\r\n");
+    try t.expectEqual(.direct, (try s.finishSniff(&s.gen.?.cfg, result)).action);
+    try t.expect(s.target.domain == null);
+    try s.revalidate(next);
+    try t.expect(s.gen == next);
+    const restricted = try testGeneration(3,
+        \\{"gateway":{"wan":["eth"]},"sniffing":{"enable":true,"protocols":["http,81","tls,80"]},
+        \\"route":{"rules":["PROTOCOL,http,block","PROTOCOL,tls,block","DOMAIN,old.test,block","MATCH,direct"]}}
+    );
+    defer restricted.release();
+    try s.revalidate(restricted);
+    const changed = try testGeneration(4, base ++
+        \\"route":{"rules":["DOMAIN,old.test,p","MATCH,direct"]}}
+    );
+    defer changed.release();
+    try t.expectError(error.Blocked, s.revalidate(changed));
 }
 
 test "unique DNS rechecks a cached proxy route before dialing" {
@@ -576,35 +865,23 @@ test "destination sniff requires both enable and override_destination" {
     }
 }
 
-fn connect(address: IpAddress, kind: u32) !i32 {
-    var addr: Io.Threaded.PosixAddress = undefined;
-    const len = Io.Threaded.addressToPosix(&address, &addr);
-    const fd = try descriptor(linux.socket(addr.any.family, kind | flags, 0));
-    errdefer _ = linux.close(fd);
-    try network.markBypass(fd);
-    if (kind == linux.SOCK.STREAM) try keepAlive(fd);
-    const rc = linux.connect(fd, &addr.any, len);
-    if (kind != linux.SOCK.STREAM or linux.errno(rc) != .INPROGRESS) try errors.check(rc);
-    return fd;
-}
-
 fn dial(self: *Proxy, s: *Session, action: abi.Route) !void {
     const udp = s.stream == null;
     var peer = s.target.ip;
     switch (action.action) {
         .block => {
-            if (!udp) return error.Blocked;
+            if (!udp or !self.current.enabled) return error.Blocked;
             return self.block(s);
         },
         .direct => if (udp) return self.associate(s, peer),
         .proxy => {
-            const out = try self.cfg.settings.outbound(action.outbound);
+            const out = try s.gen.?.cfg.settings.outbound(action.outbound);
             s.outbound = action.outbound;
             if (udp and !out.udp) {
                 self.udp_warning.log(self.now(), "SOCKS5 UDP denied", error.UdpDisabled);
                 return self.block(s);
             }
-            peer = self.nodes[s.outbound - 1];
+            peer = s.gen.?.nodes[s.outbound - 1];
             const target: socks.Target = if (udp) .{ .ip = switch (peer) {
                 .ip4 => .{ .ip4 = .unspecified(0) },
                 .ip6 => .{ .ip6 = .unspecified(0) },
@@ -615,12 +892,13 @@ fn dial(self: *Proxy, s: *Session, action: abi.Route) !void {
     try s.front.interest(self, s.id, 0);
     s.phase = .connecting;
     self.schedule(s, self.now() + dial_ms);
-    s.back.fd = try connect(peer, linux.SOCK.STREAM);
+    s.back.fd = try network.connect(peer, linux.SOCK.STREAM);
     try s.back.interest(self, s.id + 1, EP.OUT);
 }
 
 fn block(self: *Proxy, s: *Session) void {
     s.queue.clear(self.gpa);
+    s.releaseGeneration();
     s.phase = .blocked;
     self.schedule(s, self.now() + idle_ms);
 }
@@ -669,7 +947,7 @@ fn ready(self: *Proxy, s: *Session, back: bool, packet: *Datagram) !void {
     if (port == 0) return error.InvalidRelay;
     if (bound.domain) |host| {
         if (IpAddress.parse(host, port)) |ip| return self.associate(s, ip) else |_| {}
-        const out = self.cfg.settings.outbounds.values()[s.outbound - 1];
+        const out = s.gen.?.cfg.settings.outbounds.values()[s.outbound - 1];
         const name = std.mem.cutScalarLast(u8, out.address, ':').?[0];
         if (!std.ascii.eqlIgnoreCase(host, name)) {
             // A distinct relay hostname is only known after ASSOCIATE. Never
@@ -682,7 +960,7 @@ fn ready(self: *Proxy, s: *Session, back: bool, packet: *Datagram) !void {
     } else switch (bound.ip) {
         inline else => |ip| if (!std.mem.allEqual(u8, &ip.bytes, 0)) return self.associate(s, bound.ip),
     }
-    var relay = self.nodes[s.outbound - 1];
+    var relay = s.gen.?.nodes[s.outbound - 1];
     relay.setPort(port);
     try self.associate(s, relay);
 }
@@ -690,7 +968,7 @@ fn ready(self: *Proxy, s: *Session, back: bool, packet: *Datagram) !void {
 // Try nameservers in system order, sharing the original handshake deadline.
 fn resolveNext(self: *Proxy, s: *Session, reason: anyerror) !void {
     const lookup = &s.phase.resolving;
-    const servers = if (self.resolver) |*conf| conf.nameservers() else |err| return err;
+    const servers = if (s.gen.?.resolver) |*conf| conf.nameservers() else |err| return err;
     var failure = reason;
     if (s.front.fd >= 0) {
         _ = linux.close(s.front.fd);
@@ -702,7 +980,7 @@ fn resolveNext(self: *Proxy, s: *Session, reason: anyerror) !void {
         const remaining: i64 = @intCast(servers.len - lookup.next);
         const server = servers[lookup.next];
         lookup.next += 1;
-        const fd = connect(server, linux.SOCK.DGRAM) catch |err| {
+        const fd = network.connect(server, linux.SOCK.DGRAM) catch |err| {
             failure = err;
             continue;
         };
@@ -716,142 +994,6 @@ fn resolveNext(self: *Proxy, s: *Session, reason: anyerror) !void {
         return s.front.interest(self, s.id, EP.IN);
     }
     return failure;
-}
-
-const RelayLookup = struct {
-    const DnsRecord = Io.net.HostName.DnsRecord;
-
-    host: []const u8, // Borrowed from the completed SOCKS handshake.
-    port: u16,
-    deadline: i64,
-    next: usize = 0,
-    question: wire.Question = undefined,
-    pending: [2]bool = .{ true, true },
-    failure: ?anyerror = null,
-
-    fn start(self: *RelayLookup, io: Io, fd: i32) !void {
-        var buf: [12 + 255 + 4]u8 = @splat(0);
-        io.random(buf[0..2]);
-        buf[2] = 1;
-        buf[5] = 1;
-        var pos: usize = 12;
-        var labels = std.mem.splitScalar(u8, std.mem.cutSuffix(u8, self.host, ".") orelse self.host, '.');
-        while (labels.next()) |label| {
-            buf[pos] = @intCast(label.len);
-            pos += 1;
-            @memcpy(buf[pos..][0..label.len], label);
-            pos += label.len;
-        }
-        const msg = buf[0 .. pos + 5];
-        buf[pos + 2] = @backingInt(DnsRecord.A);
-        buf[pos + 4] = 1;
-        self.question = try wire.query(msg);
-        const vec = [_]std.posix.iovec_const{.{ .base = msg.ptr, .len = msg.len }};
-        const header: linux.msghdr_const = .{
-            .name = null,
-            .namelen = 0,
-            .iov = &vec,
-            .iovlen = vec.len,
-            .control = null,
-            .controllen = 0,
-            .flags = 0,
-        };
-        try network.sendDatagram(fd, &header, msg.len);
-        buf[1] ^= 1;
-        buf[pos + 2] = @backingInt(DnsRecord.AAAA);
-        try network.sendDatagram(fd, &header, msg.len);
-        self.pending = .{ true, true };
-        self.failure = null;
-    }
-
-    fn finish(self: *RelayLookup, gpa: Allocator, fd: i32, packet: *Datagram) !?IpAddress {
-        const n = linux.read(fd, packet, packet.len);
-        if (retry(n)) return null;
-        try errors.check(n);
-        if (n < 12) return null;
-        var q = self.question;
-        const family = std.mem.readInt(u16, packet[0..2], .big) ^ q.id;
-        if (family > 1 or !self.pending[family]) return null;
-        if (family == 1) {
-            q.id ^= 1;
-            q.qtype = @backingInt(DnsRecord.AAAA);
-        }
-        var arena = std.heap.ArenaAllocator.init(gpa);
-        defer arena.deinit();
-        for (try wire.response(arena.allocator(), &q, packet[0..n])) |record| {
-            const a = record.address;
-            if ((a.version == 4) == (q.qtype == @backingInt(DnsRecord.A)))
-                return transparent.endpoint(a.ip, a.version, std.mem.nativeToBig(u16, self.port));
-        }
-        self.pending[family] = false;
-        if (packet[2] & 2 != 0) {
-            self.failure = error.TruncatedDnsReply;
-        } else switch (packet[3] & 15) {
-            0 => {},
-            3 => self.failure = error.NameNotFound,
-            else => self.failure = error.DnsQueryFailed,
-        }
-        if (self.pending[0] or self.pending[1]) return null;
-        return self.failure orelse error.NoAddressReturned;
-    }
-};
-
-test "UDP relay name resolves from matching A or AAAA reply without blocking for the other family" {
-    const t = std.testing;
-    for ([_]IpAddress{ .{ .ip4 = .loopback(1081) }, .{ .ip6 = .loopback(1081) } }) |relay| {
-        var fds: [2]i32 = undefined;
-        try errors.check(linux.socketpair(linux.AF.UNIX, linux.SOCK.DGRAM | flags, 0, &fds));
-        defer for (fds) |fd| {
-            _ = linux.close(fd);
-        };
-        var lookup: RelayLookup = .{ .host = "Relay.test.", .port = 1081, .deadline = never };
-        try lookup.start(t.io, fds[0]);
-        var buf: Datagram = undefined;
-        try t.expect(try lookup.finish(t.allocator, fds[0], &buf) == null);
-        for ([_]u8{ 1, 28 }) |kind| {
-            const n = linux.read(fds[1], &buf, buf.len);
-            try errors.check(n);
-            const q = try wire.query(buf[0..n]);
-            try t.expectEqualStrings("relay.test", q.name());
-            try t.expectEqual(kind, q.qtype);
-            if ((kind == 1) != (relay == .ip4)) continue;
-            const ip: []const u8 = switch (relay) {
-                inline else => |*addr| &addr.bytes,
-            };
-            buf[2] = 0x81;
-            buf[7] = 1;
-            buf[n..][0..12].* = .{ 0xc0, 12, 0, kind, 0, 1, 0, 0, 0, 60, 0, @intCast(ip.len) };
-            @memcpy(buf[n + 12 ..][0..ip.len], ip);
-            try errors.check(linux.write(fds[1], &buf, n + 12 + ip.len));
-        }
-        try t.expectEqualDeep(relay, (try lookup.finish(t.allocator, fds[0], &buf)).?);
-    }
-}
-
-test "UDP relay waits for distinct replies and stops immediately on two negative answers" {
-    const t = std.testing;
-    var fds: [2]i32 = undefined;
-    try errors.check(linux.socketpair(linux.AF.UNIX, linux.SOCK.DGRAM | flags, 0, &fds));
-    defer for (fds) |fd| {
-        _ = linux.close(fd);
-    };
-    var buf: Datagram = undefined;
-    var packet: [512]u8 = undefined;
-    var lookup: RelayLookup = .{ .host = "relay.test", .port = 1081, .deadline = never };
-    for ([_]u16{ 0x8180, 0x8183, 0x8380, 0x8182 }, [_]anyerror{ error.NoAddressReturned, error.NameNotFound, error.TruncatedDnsReply, error.DnsQueryFailed }) |status, failure| {
-        try lookup.start(t.io, fds[0]);
-        for (0..2) |i| {
-            const n = linux.read(fds[1], &packet, packet.len);
-            try errors.check(n);
-            std.mem.writeInt(u16, packet[2..4], status, .big);
-            try errors.check(linux.write(fds[1], &packet, n));
-            if (i == 0) {
-                try t.expect(try lookup.finish(t.allocator, fds[0], &buf) == null);
-                try errors.check(linux.write(fds[1], &packet, n));
-                try t.expect(try lookup.finish(t.allocator, fds[0], &buf) == null);
-            } else try t.expectError(failure, lookup.finish(t.allocator, fds[0], &buf));
-        }
-    }
 }
 
 const Pipe = struct {
@@ -898,6 +1040,7 @@ const Pipe = struct {
 const Duplex = struct { up: Pipe = .{}, down: Pipe = .{} };
 
 fn streamReady(self: *Proxy, s: *Session) !void {
+    try s.revalidate(self.current);
     s.phase = .relay;
     s.deadline = never;
     try self.pump(s);
@@ -916,12 +1059,15 @@ fn pump(self: *Proxy, s: *Session) !void {
 
 test "half-closed relay refreshes on progress only and releases the session at idle expiry" {
     const t = std.testing;
+    const gen = try Generation.load(t.io, t.allocator, 1, "relay",
+        \\{"gateway":{"lan":["lan"]},"route":{"rules":["MATCH,direct"]}}
+    );
+    defer gen.release();
     var proxy: Proxy = .{
         .io = t.io,
         .gpa = t.allocator,
-        .cfg = undefined,
-        .nodes = &.{},
-        .resolver = error.NoNameServer,
+        .current = gen,
+        .net = undefined,
         .limit = 1,
         .epoll = try descriptor(linux.epoll_create1(EP.CLOEXEC)),
     };
@@ -939,6 +1085,7 @@ test "half-closed relay refreshes on progress only and releases the session at i
     try errors.check(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | flags, 0, &back));
     defer _ = linux.close(back[1]);
     s.back.fd = back[0];
+    s.gen = gen.retain();
     try proxy.streamReady(s);
     try t.expectEqual(never, s.deadline);
     try errors.check(linux.shutdown(front[1], linux.SHUT.WR));
@@ -1003,15 +1150,16 @@ test "pending UDP preserves the last packet across byte and count thresholds" {
 fn receive(self: *Proxy, packet: *Datagram) !void {
     const incoming = try transparent.receive(self.net.udp, packet);
     // TCX classifies every UDP datagram. Compare its decision, not the sniffed outbound.
-    const cached = try self.controller.interceptedRoute(incoming.flow);
+    const cached = try self.current.controller.interceptedRoute(incoming.flow);
+    const process = if (cached.ifindex == 0) try self.current.controller.process(incoming.flow) else null;
     const s = blk: {
         if (self.datagrams.get(incoming.flow)) |current| {
-            if (std.meta.eql(current.intercepted, cached.route)) break :blk current;
+            if (current.reusable(self.current, cached, process)) break :blk current;
             self.remove(current);
         }
         const new = try self.create(incoming.flow, -1, cached.route);
         errdefer self.remove(new);
-        try self.begin(new, cached.ifindex);
+        try self.begin(new, cached.ifindex, process);
         break :blk new;
     };
     errdefer self.remove(s);
@@ -1035,9 +1183,10 @@ fn receive(self: *Proxy, packet: *Datagram) !void {
 }
 
 fn associate(self: *Proxy, s: *Session, peer: IpAddress) !void {
-    s.front.fd = try connect(peer, linux.SOCK.DGRAM);
+    s.front.fd = try network.connect(peer, linux.SOCK.DGRAM);
     try s.front.interest(self, s.id, EP.IN);
     if (s.back.fd >= 0) try s.back.interest(self, s.id + 1, EP.IN);
+    s.releaseGeneration();
     s.phase = .relay;
     self.schedule(s, self.now() + idle_ms);
     for (s.queue.packets[0..s.queue.count]) |data| try self.sendDatagram(s, data);

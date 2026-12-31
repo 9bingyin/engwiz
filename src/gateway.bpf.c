@@ -3,12 +3,14 @@
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
 #include <linux/in.h>
+#include <linux/limits.h>
 #include <linux/ip.h>
 #include <linux/ipv6.h>
 #include <linux/tcp.h>
 #include <linux/udp.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_endian.h>
+#include <bpf/bpf_core_read.h>
 
 char engwiz_license[] SEC("license") = "GPL";
 const volatile struct engwiz_config engwiz_cfg SEC(".rodata.cfg");
@@ -23,7 +25,7 @@ const volatile struct engwiz_config engwiz_cfg SEC(".rodata.cfg");
     ENGWIZ_MAP(kind, count, key_t, value_t);          \
     __uint(map_flags, BPF_F_NO_PREALLOC)
 
-// Key/value budgets exclude kernel bookkeeping. 64K flows cost 12 MiB across the LRUs.
+// Key/value budgets exclude kernel bookkeeping.
 #define ENGWIZ_FLOW_CAPACITY (64 * 1024)
 #define ENGWIZ_LOCAL_CAPACITY (32 * 1024 / (sizeof(struct engwiz_address) + sizeof(__u8)))
 #define ENGWIZ_UDP_IDLE_NS (30ULL * 1000000000) // Linux's default unreplied UDP timeout.
@@ -51,6 +53,121 @@ struct {
 struct {
     ENGWIZ_LAZY_MAP(LPM_TRIE, 1, struct engwiz_cidr6, struct engwiz_projection);
 } engwiz_v6 SEC(".maps");
+
+struct {
+    ENGWIZ_LAZY_MAP(SK_STORAGE, 0, __u32, struct engwiz_process_name);
+} engwiz_sk_process SEC(".maps");
+struct {
+    ENGWIZ_LAZY_MAP(HASH, 1, struct engwiz_process_name, struct engwiz_projection);
+} engwiz_processes SEC(".maps");
+struct {
+    ENGWIZ_MAP(LRU_HASH, ENGWIZ_FLOW_CAPACITY, struct engwiz_flow, struct engwiz_process_name);
+} engwiz_flow_process SEC(".maps");
+
+struct mm_struct {
+    unsigned long arg_start;
+} __attribute__((preserve_access_index));
+
+struct task_struct {
+    struct mm_struct *mm;
+    struct task_struct *group_leader;
+    char comm[16];
+} __attribute__((preserve_access_index));
+
+// argv[0] may be much longer than a path. Bound capture work per socket.
+#define ENGWIZ_ARG_STEP 256
+
+struct engwiz_argv {
+    // Keep a full basename and its preceding slash across the forced NUL.
+    __u8 arg[ENGWIZ_ARG_STEP + ENGWIZ_PROCESS_MAX + 2];
+    const char *start;
+    __s32 n;
+    __u32 base;
+};
+
+static long engwiz_next_arg_chunk(__u32 i, struct engwiz_argv *ctx)
+{
+    ctx->start += ENGWIZ_ARG_STEP;
+    if (i == PATH_MAX / ENGWIZ_ARG_STEP - 2) {
+        // One extra byte distinguishes a fitting NUL from a truncated last chunk.
+        ctx->n = bpf_probe_read_user_str(ctx->arg, ENGWIZ_ARG_STEP + 1, ctx->start);
+        if (ctx->n > ENGWIZ_ARG_STEP)
+            ctx->n = 0;
+        return 1;
+    }
+    ctx->n = bpf_probe_read_user_str(ctx->arg, sizeof(ctx->arg), ctx->start);
+    return ctx->n != sizeof(ctx->arg);
+}
+
+static long engwiz_basename(__u32 i, struct engwiz_argv *ctx)
+{
+    __u32 pos = ctx->n - 2 - i;
+    if (pos >= sizeof(ctx->arg))
+        return 1;
+    if (ctx->arg[pos] != '/')
+        return 0;
+    ctx->base = pos + 1;
+    return 1;
+}
+
+static __always_inline int engwiz_tag_process(struct bpf_sock *sk)
+{
+    if (!sk || bpf_sk_storage_get(&engwiz_sk_process, sk, NULL, 0))
+        return 1;
+
+    struct task_struct *task = bpf_get_current_task_btf();
+    struct engwiz_argv ctx = { .start = (const char *)BPF_CORE_READ(task, mm, arg_start) };
+    ctx.n = bpf_probe_read_user_str(ctx.arg, sizeof(ctx.arg), ctx.start);
+    if (ctx.n == sizeof(ctx.arg))
+        bpf_loop(PATH_MAX / ENGWIZ_ARG_STEP - 1, engwiz_next_arg_chunk, &ctx, 0);
+    int n = ctx.n;
+    struct engwiz_process_name name = {};
+    if (n > 1 && n < sizeof(ctx.arg)) {
+        bpf_loop(ENGWIZ_PROCESS_MAX + 1, engwiz_basename, &ctx, 0);
+        __u32 base = ctx.base;
+        __u32 len = n - 1 - base;
+        if (len && len <= ENGWIZ_PROCESS_MAX)
+            bpf_probe_read_user(name.bytes, len, ctx.start + base);
+    }
+    if (!name.bytes[0]) {
+        struct task_struct *leader = BPF_CORE_READ(task, group_leader);
+        if (bpf_core_read_str(name.bytes, sizeof(leader->comm), &leader->comm) <= 1)
+            bpf_get_current_comm(name.bytes, sizeof(leader->comm));
+    }
+    if (name.bytes[0])
+        bpf_sk_storage_get(&engwiz_sk_process, sk, &name, BPF_SK_STORAGE_GET_F_CREATE);
+    return 1;
+}
+
+SEC("cgroup/sock_create")
+int proc_create(struct bpf_sock *sk)
+{
+    return engwiz_tag_process(sk);
+}
+
+SEC("cgroup/connect4")
+int proc_connect4(struct bpf_sock_addr *ctx)
+{
+    return engwiz_tag_process(ctx->sk);
+}
+
+SEC("cgroup/connect6")
+int proc_connect6(struct bpf_sock_addr *ctx)
+{
+    return engwiz_tag_process(ctx->sk);
+}
+
+SEC("cgroup/sendmsg4")
+int proc_sendmsg4(struct bpf_sock_addr *ctx)
+{
+    return engwiz_tag_process(ctx->sk);
+}
+
+SEC("cgroup/sendmsg6")
+int proc_sendmsg6(struct bpf_sock_addr *ctx)
+{
+    return engwiz_tag_process(ctx->sk);
+}
 
 struct engwiz_packet {
     struct engwiz_flow flow;
@@ -224,7 +341,8 @@ static __always_inline void engwiz_service_hits(struct engwiz_service_rules *rul
 }
 
 static __always_inline struct engwiz_route engwiz_classify(const struct engwiz_flow *flow,
-                                                           const struct engwiz_address *dst)
+                                                           const struct engwiz_address *dst,
+                                                           const struct engwiz_process_name *process)
 {
     struct engwiz_service_rules rules = {
         .protocol_slot = ENGWIZ_NO_CONFLICT, .domain_slot = ENGWIZ_NO_CONFLICT,
@@ -248,6 +366,13 @@ static __always_inline struct engwiz_route engwiz_classify(const struct engwiz_f
         engwiz_merge(&rules.bits, &ip->bits);
     const struct engwiz_projection *domain = bpf_map_lookup_elem(&engwiz_domains, dst);
     int skip = (ip && ip->skip) || (domain && domain->skip);
+    if (process) {
+        const struct engwiz_projection *hits = bpf_map_lookup_elem(&engwiz_processes, process);
+        if (hits) {
+            engwiz_merge(&rules.bits, &hits->bits);
+            skip |= hits->skip;
+        }
+    }
     __u32 pending = skip ? ENGWIZ_NO_CONFLICT : rules.protocol_slot;
     int resolve = !skip && rules.domain_slot < ENGWIZ_NO_CONFLICT;
     if (domain && (!resolve || domain->conflict_slot == ENGWIZ_NO_CONFLICT)) {
@@ -310,7 +435,7 @@ static __always_inline int engwiz_observe(struct __sk_buff *skb, int ethernet)
 }
 
 // A live peer socket, not an evictable userspace result, owns an established flow.
-static __always_inline int engwiz_peer_tcp(struct __sk_buff *skb, const struct engwiz_flow *flow)
+static __always_inline struct bpf_sock *engwiz_lookup_socket(struct __sk_buff *skb, const struct engwiz_flow *flow, int local)
 {
     struct bpf_sock_tuple tuple = {};
     struct bpf_sock *sk;
@@ -319,17 +444,47 @@ static __always_inline int engwiz_peer_tcp(struct __sk_buff *skb, const struct e
         __builtin_memcpy(&tuple.ipv4.daddr, &flow->dst, 4);
         tuple.ipv4.sport = flow->sport;
         tuple.ipv4.dport = flow->dport;
-        sk = bpf_skc_lookup_tcp(skb, &tuple, sizeof(tuple.ipv4), engwiz_cfg.peer_nsid, 0);
+        if (local && flow->protocol == IPPROTO_UDP)
+            return bpf_sk_lookup_udp(skb, &tuple, sizeof(tuple.ipv4), BPF_F_CURRENT_NETNS, 0);
+        sk = local ? bpf_sk_lookup_tcp(skb, &tuple, sizeof(tuple.ipv4), BPF_F_CURRENT_NETNS, 0)
+                   : bpf_skc_lookup_tcp(skb, &tuple, sizeof(tuple.ipv4), engwiz_cfg.peer_nsid, 0);
     } else {
         __builtin_memcpy(tuple.ipv6.saddr, &flow->src, 16);
         __builtin_memcpy(tuple.ipv6.daddr, &flow->dst, 16);
         tuple.ipv6.sport = flow->sport;
         tuple.ipv6.dport = flow->dport;
-        sk = bpf_skc_lookup_tcp(skb, &tuple, sizeof(tuple.ipv6), engwiz_cfg.peer_nsid, 0);
+        if (local && flow->protocol == IPPROTO_UDP)
+            return bpf_sk_lookup_udp(skb, &tuple, sizeof(tuple.ipv6), BPF_F_CURRENT_NETNS, 0);
+        sk = local ? bpf_sk_lookup_tcp(skb, &tuple, sizeof(tuple.ipv6), BPF_F_CURRENT_NETNS, 0)
+                   : bpf_skc_lookup_tcp(skb, &tuple, sizeof(tuple.ipv6), engwiz_cfg.peer_nsid, 0);
     }
+    return sk;
+}
+
+// Invoked only via BPF_PROG_RUN, never attached. Recover the initiating
+// socket's tag when the old policy had no per-flow process map.
+SEC("tc")
+int engwiz_process_lookup(struct __sk_buff *skb)
+{
+    struct engwiz_flow flow;
+    if (bpf_skb_load_bytes(skb, ETH_HLEN, &flow, sizeof(flow)))
+        return 0;
+    struct engwiz_flow reverse = engwiz_reverse(&flow);
+    struct bpf_sock *sk = engwiz_lookup_socket(skb, &reverse, 1);
     if (!sk)
         return 0;
-    int connected = sk->state != BPF_TCP_LISTEN;
+    const struct engwiz_process_name *name = bpf_sk_storage_get(&engwiz_sk_process, sk, NULL, 0);
+    int found = name && !bpf_skb_store_bytes(skb, ETH_HLEN, name, sizeof(*name), 0);
+    bpf_sk_release(sk);
+    return found;
+}
+
+static __always_inline int engwiz_peer_tcp(struct __sk_buff *skb, const struct engwiz_flow *flow, int local)
+{
+    struct bpf_sock *sk = engwiz_lookup_socket(skb, flow, 0);
+    if (!sk)
+        return 0;
+    int connected = sk->state != BPF_TCP_LISTEN && (!local || sk->state != BPF_TCP_TIME_WAIT);
     bpf_sk_release(sk);
     return connected;
 }
@@ -377,17 +532,20 @@ static __always_inline int engwiz_route_packet(struct __sk_buff *skb, int local,
             const struct engwiz_path *old = bpf_map_lookup_elem(&engwiz_paths, flow);
             if (old && old->ifindex != skb->ifindex &&
                 (now - old->seen_ns < ENGWIZ_UDP_IDLE_NS ||
-                 (flow->protocol == IPPROTO_TCP && engwiz_peer_tcp(skb, flow))))
+                 (flow->protocol == IPPROTO_TCP && engwiz_peer_tcp(skb, flow, 0))))
                 return TCX_DROP;
         }
     }
 
     struct engwiz_route route;
     if (established) {
+        // A local tuple may have been reused while this WAN was unmanaged.
+        if (local && cached && cached->seen_ns < iface->wan_since_ns)
+            cached = NULL;
         if (cached) {
             route = cached->route;
         } else {
-            if (!engwiz_peer_tcp(skb, flow))
+            if (!engwiz_peer_tcp(skb, flow, local))
                 return TCX_NEXT;
             const struct engwiz_path *path = bpf_map_lookup_elem(&engwiz_paths, flow);
             // The peer owns this connection even if both LRUs lost its original decision.
@@ -396,7 +554,24 @@ static __always_inline int engwiz_route_packet(struct __sk_buff *skb, int local,
     } else {
         if (flow->protocol == IPPROTO_UDP && engwiz_udp_reply(flow, 0))
             return TCX_NEXT;
-        route = engwiz_classify(flow, &dst);
+        const struct engwiz_process_name *process = NULL;
+        int has_process_rules = engwiz_cfg.has_process_rules;
+        if (local && has_process_rules) {
+            struct bpf_sock *sk = skb->sk;
+            if (sk)
+                sk = bpf_sk_fullsock(sk);
+            if (sk)
+                process = bpf_sk_storage_get(&engwiz_sk_process, sk, NULL, 0);
+        }
+        route = engwiz_classify(flow, &dst, process);
+        if (local && has_process_rules && route.action == ENGWIZ_PROXY) {
+            if (process) {
+                if (bpf_map_update_elem(&engwiz_flow_process, flow, process, BPF_ANY))
+                    return TCX_DROP;
+            } else {
+                bpf_map_delete_elem(&engwiz_flow_process, flow);
+            }
+        }
     }
     if (!established || !cached) {
         struct engwiz_cached_route entry = {

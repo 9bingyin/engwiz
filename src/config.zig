@@ -189,8 +189,8 @@ pub const Config = struct {
     policy: routing.Policy,
     destination_sniffers: []const sniff.Entry,
 
-    pub fn beginSniff(self: *const Config, gpa: std.mem.Allocator, host: ?Text, projection: ?abi.Projection, ip: abi.Address, l4: u8, port: u16, now_ms: i64) !?*sniff.Session {
-        if (!try self.policy.shouldSniff(host, projection, ip, l4, port)) return null;
+    pub fn beginFlowSniff(self: *const Config, gpa: std.mem.Allocator, host: ?Text, projection: ?abi.Projection, ip: abi.Address, l4: u8, port: u16, now_ms: i64, process: ?abi.ProcessName) !?*sniff.Session {
+        if (!try self.policy.shouldSniffFlow(host, projection, ip, l4, port, process)) return null;
         return try self.createSniffer(gpa, self.policy.sniffers, l4, port, now_ms);
     }
 
@@ -291,7 +291,7 @@ fn stripJsonc(data: []u8) !void {
     }
 }
 
-const Condition = enum { DOMAIN, @"DOMAIN-SUFFIX", @"DOMAIN-KEYWORD", @"DOMAIN-REGEX", GEOSITE, @"IP-CIDR", @"IP-CIDR6", GEOIP, @"DST-PORT", NETWORK, PROTOCOL, MATCH };
+const Condition = enum { DOMAIN, @"DOMAIN-SUFFIX", @"DOMAIN-KEYWORD", @"DOMAIN-REGEX", GEOSITE, @"IP-CIDR", @"IP-CIDR6", GEOIP, @"DST-PORT", NETWORK, PROTOCOL, @"PROCESS-NAME", MATCH };
 
 fn column(raw: Text) !Text {
     const value = std.mem.trim(u8, raw, " \t");
@@ -334,13 +334,14 @@ fn rule(arena: std.mem.Allocator, settings: *const Settings, policy: *routing.Po
         policy.fallback = try settings.target(try column(parts[1]));
         return .matched;
     }
-    // A regex may itself contain commas, for example in a {2,4} quantifier.
     const pair = if (skip) null else std.mem.cutScalarLast(u8, parts[1], ',') orelse return error.MissingColumn;
-    const value = try column(if (pair) |p| p[0] else parts[1]);
-    if (kind != .@"DOMAIN-REGEX" and std.mem.findScalar(u8, value, ',') != null) return error.ExtraColumn;
+    const raw = if (pair) |p| p[0] else parts[1];
+    const value = if (kind == .@"PROCESS-NAME") raw else try column(raw);
+    if (kind != .@"DOMAIN-REGEX" and kind != .@"PROCESS-NAME" and std.mem.findScalar(u8, value, ',') != null) return error.ExtraColumn;
     const hits: routing.Match = if (pair) |p| try policy.slot(arena, try settings.target(try column(p[1]))) else .{ .skip = true };
     switch (kind) {
         .MATCH => unreachable,
+        .@"PROCESS-NAME" => try policy.addProcess(arena, value, hits),
         .DOMAIN, .@"DOMAIN-SUFFIX", .@"DOMAIN-KEYWORD" => {
             try policy.addDomain(arena, switch (kind) {
                 .DOMAIN => .exact,

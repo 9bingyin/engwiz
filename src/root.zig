@@ -7,6 +7,7 @@ pub const abi = @import("abi.zig");
 pub const network = @import("network.zig");
 pub const Controller = @import("controller.zig");
 pub const Proxy = @import("proxy.zig");
+pub const notify = @import("notify.zig");
 
 test {
     std.testing.refAllDecls(Controller);
@@ -17,6 +18,7 @@ test {
     _ = @import("socks5.zig");
     _ = @import("transparent.zig");
     _ = Proxy;
+    _ = notify;
     _ = dns;
     _ = @import("dns_wire.zig");
     _ = @import("dns_io.zig");

@@ -24,6 +24,11 @@ struct engwiz_flow {
     __u16 reserved;
 };
 
+#define ENGWIZ_PROCESS_MAX 64
+struct engwiz_process_name {
+    __u8 bytes[ENGWIZ_PROCESS_MAX];
+};
+
 #define ENGWIZ_WORDS 4
 struct engwiz_bitmap {
     __u64 words[ENGWIZ_WORDS];
@@ -80,13 +85,14 @@ enum engwiz_iface_role { ENGWIZ_IFACE_LAN = 1, ENGWIZ_IFACE_WAN = 2 };
 
 struct engwiz_iface {
     __u8 role, ethernet;
-    __u16 reserved;
+    __u8 reserved[6];
+    __u64 wan_since_ns;
 };
 
 struct engwiz_config {
     __u32 peer_nsid;
     __u32 host_index, peer_index;
     __u32 proxy_mark, bypass_mark;
-    __u8 netkit, multi_lan, reserved[2];
+    __u8 netkit, multi_lan, has_process_rules, reserved;
     struct engwiz_route fallback;
 };

@@ -11,6 +11,7 @@ const retry = network.retry;
 const errors = @import("errors.zig");
 const Server = @This();
 const Transport = enum { udp, tcp };
+const Listener = struct { fd: i32, address: IpAddress, transport: Transport };
 const Client = union(Transport) { udp: usize, tcp };
 const flags = linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC;
 // Reserve at most 32 MiB of stacks, including two 64 KiB DNS buffers per worker.
@@ -30,7 +31,9 @@ handler: *Handler = undefined,
 upstream: IpAddress = undefined,
 transport: ?Transport = null,
 wake: i32 = -1,
-listeners: std.ArrayList(struct { fd: i32, transport: Transport }) = .empty,
+listeners: std.ArrayList(Listener) = .empty,
+ready: Io.Event = .unset,
+active: bool = false,
 threads: [max_workers]std.Thread = undefined,
 count: usize = 0,
 system_warning: errors.Warning = .{},
@@ -38,13 +41,13 @@ epoll_warning: errors.Warning = .{},
 upstream_warning: errors.Warning = .{},
 projection_warning: errors.Warning = .{},
 
-pub fn init(io: Io, gpa: std.mem.Allocator, settings: *const config.Settings) !Server {
+pub fn init(io: Io, gpa: std.mem.Allocator, settings: *const config.Settings, conf: anyerror!Io.net.HostName.ResolvConf) !Server {
     const dns = settings.dns orelse return .{};
     const upstream = try config.DnsEndpoint.parse(dns.upstream, .upstream);
     return .{
         .io = io,
         .gpa = gpa,
-        .upstream = try network.resolve(io, upstream.address),
+        .upstream = try @import("resolver.zig").resolve(io, gpa, upstream.address, conf),
         .transport = switch (upstream.transport) {
             .udp => .udp,
             .tcp => .tcp,
@@ -53,21 +56,22 @@ pub fn init(io: Io, gpa: std.mem.Allocator, settings: *const config.Settings) !S
     };
 }
 
-pub fn start(self: *Server, settings: *const config.Settings, handler: *Handler) !void {
+pub fn prepare(self: *Server, settings: *const config.Settings, handler: *Handler, old: ?*const Server) !void {
     const dns = settings.dns.?;
     self.handler = handler;
     self.wake = try descriptor(linux.eventfd(0, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC));
     errdefer self.stop();
+    const previous = if (old) |server| server.listeners.items else &.{};
     for (dns.listen) |spec| {
         const endpoint = try config.DnsEndpoint.parse(spec, .listen);
         const address = try IpAddress.parseLiteral(endpoint.address);
-        if (endpoint.transport != .tcp) try self.listen(address, .udp);
-        if (endpoint.transport != .udp) try self.listen(address, .tcp);
+        if (endpoint.transport != .tcp) try self.listen(address, .udp, previous);
+        if (endpoint.transport != .udp) try self.listen(address, .tcp, previous);
     }
     // Leave half of RLIMIT_NOFILE to the rest of the process. Each worker
     // needs an epoll fd, an upstream socket and space for accepted clients.
     const budget = (try std.posix.getrlimit(.NOFILE)).cur / 2 -| (self.listeners.items.len + 1);
-    const workers = @min(try std.Thread.getCpuCount(), max_workers / 2, budget / (2 * 3));
+    const workers: usize = @min(try std.Thread.getCpuCount(), (max_workers - 1) / 2, budget / (2 * 3));
     if (workers == 0) return error.EMFILE;
     const clients = @min(max_clients, budget / (2 * workers) - 2);
     for ([_]Transport{ .udp, .tcp }) |transport| {
@@ -76,6 +80,52 @@ pub fn start(self: *Server, settings: *const config.Settings, handler: *Handler)
         } else continue;
         for (0..workers) |_| try self.spawn(transport, clients);
     }
+    self.threads[self.count] = try std.Thread.spawn(.{ .stack_size = stack_size }, sweep, .{self});
+    self.count += 1;
+}
+
+fn sweep(self: *Server) void {
+    self.ready.waitUncancelable(self.io);
+    var wake = [_]linux.pollfd{.{ .fd = self.wake, .events = linux.POLL.IN }};
+    while (true) {
+        const n = std.posix.poll(&wake, std.time.ms_per_s) catch |err| {
+            network.signal(self.wake);
+            self.system_warning.log(self.now(), "DNS expiry", err);
+            return;
+        };
+        if (n != 0) return;
+        self.handler.table.expire();
+    }
+}
+
+// SO_MARK cannot bypass a local listener, including on TCP retry.
+pub fn excludeListeners(self: *const Server, conf: *Io.net.HostName.ResolvConf, local: []const @import("abi.zig").Address) void {
+    var n: usize = 0;
+    servers: for (conf.nameservers()) |ip| {
+        for (self.listeners.items) |listener| {
+            const addr = listener.address;
+            if (addr.getPort() != ip.getPort()) continue;
+            if (addr.eql(&ip)) continue :servers;
+            switch (addr) {
+                inline else => |a| if (!std.mem.allEqual(u8, &a.bytes, 0)) continue,
+            }
+            if (std.meta.activeTag(addr) != std.meta.activeTag(ip)) continue;
+            if (ip == .ip4 and ip.ip4.bytes[0] == 127) continue :servers;
+            for (local) |entry| {
+                const bound = @import("transparent.zig").endpoint(entry.ip, entry.version, std.mem.nativeToBig(u16, ip.getPort()));
+                if (bound.eql(&ip)) continue :servers;
+            }
+        }
+        conf.nameservers_buffer[n] = ip;
+        n += 1;
+    }
+    conf.nameservers_len = n;
+}
+
+pub fn activate(self: *Server) void {
+    if (self.wake < 0 or self.active) return;
+    self.active = true;
+    self.ready.set(self.io);
 }
 
 pub fn failureFd(self: *const Server) i32 {
@@ -85,11 +135,12 @@ pub fn failureFd(self: *const Server) i32 {
 pub fn stop(self: *Server) void {
     if (self.wake < 0) return;
     network.signal(self.wake);
+    self.ready.set(self.io);
     for (self.threads[0..self.count]) |thread| thread.join();
     for (self.listeners.items) |listener| _ = linux.close(listener.fd);
     self.listeners.deinit(self.gpa);
     _ = linux.close(self.wake);
-    self.* = .{};
+    self.* = .{ .io = self.io, .gpa = self.gpa, .upstream = self.upstream, .transport = self.transport };
 }
 
 fn socket(address: IpAddress, transport: Transport) !i32 {
@@ -97,7 +148,19 @@ fn socket(address: IpAddress, transport: Transport) !i32 {
     return descriptor(linux.socket(Io.Threaded.posixAddressFamily(&address), kind | flags, 0));
 }
 
-fn listen(self: *Server, address: IpAddress, transport: Transport) !void {
+fn listen(self: *Server, address: IpAddress, transport: Transport, previous: []const Listener) !void {
+    for (self.listeners.items) |listener| {
+        if (listener.transport == transport and std.meta.eql(listener.address, address)) return error.EADDRINUSE;
+    }
+    try self.listeners.ensureUnusedCapacity(self.gpa, 1);
+    const fd = for (previous) |listener| {
+        if (listener.transport == transport and std.meta.eql(listener.address, address))
+            break try descriptor(linux.fcntl(listener.fd, linux.F.DUPFD_CLOEXEC, 0));
+    } else try bind(address, transport);
+    self.listeners.appendAssumeCapacity(.{ .fd = fd, .address = address, .transport = transport });
+}
+
+fn bind(address: IpAddress, transport: Transport) !i32 {
     const fd = try socket(address, transport);
     errdefer _ = linux.close(fd);
     const yes = std.mem.asBytes(&@as(i32, 1));
@@ -107,7 +170,96 @@ fn listen(self: *Server, address: IpAddress, transport: Transport) !void {
     const len = Io.Threaded.addressToPosix(&address, &addr);
     try errors.check(linux.bind(fd, &addr.any, len));
     if (transport == .tcp) try errors.check(linux.listen(fd, std.math.maxInt(i32)));
-    try self.listeners.append(self.gpa, .{ .fd = fd, .transport = transport });
+    return fd;
+}
+
+test "bootstrap ignores our exact and wildcard UDP listeners but keeps independent nameservers" {
+    const t = std.testing;
+    var server: Server = .{ .gpa = t.allocator };
+    defer server.listeners.deinit(t.allocator);
+    const ip: IpAddress = .{ .ip4 = .loopback(53) };
+    const independent = try IpAddress.parse("192.0.2.2", 53);
+    var conf: Io.net.HostName.ResolvConf = undefined;
+    try server.listeners.append(t.allocator, .{ .fd = -1, .address = ip, .transport = .udp });
+    for ([_]IpAddress{ ip, .{ .ip4 = .unspecified(53) } }) |bind_ip| {
+        server.listeners.items[0].address = bind_ip;
+        conf.nameservers_buffer[0..2].* = .{ ip, independent };
+        conf.nameservers_len = 2;
+        server.excludeListeners(&conf, &.{});
+        try t.expectEqual(1, conf.nameservers().len);
+        try t.expect(independent.eql(&conf.nameservers()[0]));
+    }
+    server.listeners.items[0].transport = .tcp;
+    conf.nameservers_buffer[0] = ip;
+    server.excludeListeners(&conf, &.{});
+    try t.expectEqual(0, conf.nameservers().len);
+}
+
+test "reload duplicates a live listener, gates workers and handles disabled DNS" {
+    const t = std.testing;
+    const Service = @import("dns.zig").Service;
+    const controller: @import("controller.zig") = undefined;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var cfg = try config.parse(&arena, t.io, "dns",
+        \\{"gateway":{"lan":["lan"]},"route":{"rules":["MATCH,direct"]}}
+    );
+    defer cfg.deinit();
+    var disabled = try Service.init(t.io, t.allocator, &cfg);
+    defer disabled.stop();
+    try disabled.start(&controller);
+
+    // Let the kernel choose a free port and keep it bound throughout the test.
+    var enabled = cfg;
+    var seed: Service = .{ .server = .{ .gpa = t.allocator }, .cfg = &enabled };
+    defer seed.server.listeners.deinit(t.allocator);
+    try seed.server.listen(.{ .ip4 = .loopback(0) }, .udp, &.{});
+    const listener = &seed.server.listeners.items[0];
+    defer _ = linux.close(listener.fd);
+    var addr: Io.Threaded.PosixAddress = undefined;
+    var len: linux.socklen_t = @sizeOf(@TypeOf(addr));
+    try errors.check(linux.getsockname(listener.fd, &addr.any, &len));
+    listener.address = Io.Threaded.addressFromPosix(&addr);
+    var buf: [64]u8 = undefined;
+    const spec = try std.mem.print(&buf, "udp://{f}", .{listener.address});
+    enabled.settings.dns = .{ .listen = &.{spec}, .upstream = "127.0.0.1:53", .reject_qtypes = &.{1} };
+    var old = try Service.init(t.io, t.allocator, &enabled);
+    defer old.stop();
+    try t.expectError(error.EADDRINUSE, old.prepare(&controller, &disabled));
+    old.stop();
+    try old.prepare(&controller, &seed);
+    try old.inherit(&disabled);
+    old.activate();
+
+    var next = try Service.init(t.io, t.allocator, &enabled);
+    defer next.stop();
+    try next.prepare(&controller, &old);
+    try t.expect(!next.server.ready.isSet());
+    try t.expect(next.server.listeners.items[0].fd != old.server.listeners.items[0].fd);
+    try next.inherit(&old);
+    try t.expect(!old.handler.table.mutex.tryLock());
+    old.thaw();
+    next.stop();
+    try next.prepare(&controller, &old);
+    try next.inherit(&old);
+    old.thaw();
+    old.stop();
+
+    const client = try socket(listener.address, .udp);
+    defer _ = linux.close(client);
+    const query = "\x12\x34\x01\x00\x00\x01" ++ @as([7]u8, @splat(0)) ++ "\x00\x01\x00\x01";
+    try t.expectEqual(query.len, linux.sendto(client, query, query.len, 0, &addr.any, len));
+    var queued: [query.len]u8 = undefined;
+    try t.expectEqual(query.len, linux.recvfrom(next.server.listeners.items[0].fd, &queued, queued.len, linux.MSG.PEEK | linux.MSG.DONTWAIT, null, null));
+    try t.expectEqualSlices(u8, query, &queued);
+    next.activate();
+    var fds = [_]linux.pollfd{.{ .fd = client, .events = linux.POLL.IN }};
+    try t.expectEqual(1, linux.poll(&fds, 1, timeout_ms));
+    var reply: [query.len]u8 = undefined;
+    try t.expectEqual(reply.len, linux.read(client, &reply, reply.len));
+    try t.expectEqualSlices(u8, query[0..2] ++ "\x81\x80" ++ query[4..], &reply);
+    try disabled.inherit(&next);
+    next.stop();
 }
 
 fn watch(epoll: i32, fd: i32, op: u32, events: u32) !void {
@@ -128,6 +280,8 @@ fn spawn(self: *Server, transport: Transport, clients: usize) !void {
 
 fn run(self: *Server, epoll: i32, transport: Transport, capacity: usize) void {
     defer _ = linux.close(epoll);
+    self.ready.waitUncancelable(self.io);
+    if (!self.active) return;
     self.serve(epoll, transport, capacity) catch |err| {
         network.signal(self.wake);
         self.epoll_warning.log(self.now(), "DNS epoll", err);
@@ -223,8 +377,7 @@ fn datagram(self: *Server, fd: i32, request: *Buffer, reply: *Buffer) !void {
 const Session = struct {
     fd: i32,
     deadline: i64,
-    prefix: [2]u8 = undefined,
-    offset: usize = 0,
+    frame: Frame = .{},
     pending: []u8 = &.{},
     writing: bool = false,
 
@@ -232,8 +385,14 @@ const Session = struct {
         gpa.free(self.pending);
         _ = linux.close(self.fd);
     }
+};
 
-    fn transfer(self: *Session, data: []u8) !bool {
+pub const Frame = struct {
+    prefix: [2]u8 = undefined,
+    offset: usize = 0,
+
+    pub fn transfer(self: *Frame, fd: i32, data: []u8, comptime mode: enum { read, write }) !bool {
+        if (mode == .write and self.offset == 0) std.mem.writeInt(u16, &self.prefix, @intCast(data.len), .big);
         while (true) {
             const prefix = self.offset < 2;
             const rest = if (prefix) self.prefix[self.offset..] else blk: {
@@ -242,10 +401,10 @@ const Session = struct {
                 if (self.offset == 2 + @as(usize, len)) return true;
                 break :blk data[self.offset - 2 .. len];
             };
-            const n = if (self.writing)
-                linux.sendto(self.fd, rest.ptr, rest.len, linux.MSG.NOSIGNAL | (if (prefix) @as(u32, linux.MSG.MORE) else 0), null, 0)
+            const n = if (mode == .write)
+                linux.sendto(fd, rest.ptr, rest.len, linux.MSG.NOSIGNAL | (if (prefix) @as(u32, linux.MSG.MORE) else 0), null, 0)
             else
-                linux.read(self.fd, rest.ptr, rest.len);
+                linux.read(fd, rest.ptr, rest.len);
             if (retry(n)) return false;
             try errors.check(n);
             if (n == 0) return error.EndOfStream;
@@ -257,23 +416,22 @@ const Session = struct {
 fn session(self: *Server, epoll: i32, client: *Session, request: *Buffer, reply: *Buffer) !bool {
     const fd = client.fd;
     if (client.writing) {
-        if (!try client.transfer(client.pending)) return false;
+        if (!try client.frame.transfer(fd, client.pending, .write)) return false;
         try watch(epoll, fd, linux.EPOLL.CTL_MOD, linux.EPOLL.IN);
     } else {
         const data = if (client.pending.len != 0) client.pending else request[0..];
-        if (!try client.transfer(data)) {
-            if (client.offset > 2 and client.pending.len == 0) {
-                client.pending = try self.gpa.alloc(u8, std.mem.readInt(u16, &client.prefix, .big));
-                const n = client.offset - 2;
+        if (!try client.frame.transfer(fd, data, .read)) {
+            if (client.frame.offset > 2 and client.pending.len == 0) {
+                client.pending = try self.gpa.alloc(u8, std.mem.readInt(u16, &client.frame.prefix, .big));
+                const n = client.frame.offset - 2;
                 @memcpy(client.pending[0..n], data[0..n]);
             }
             return false;
         }
-        const response = try self.handle(.tcp, data[0 .. client.offset - 2], reply);
-        client.offset = 0;
+        const response = try self.handle(.tcp, data[0 .. client.frame.offset - 2], reply);
+        client.frame = .{};
         client.writing = true;
-        std.mem.writeInt(u16, &client.prefix, @intCast(response.len), .big);
-        if (!try client.transfer(response)) {
+        if (!try client.frame.transfer(fd, response, .write)) {
             try watch(epoll, fd, linux.EPOLL.CTL_MOD, linux.EPOLL.OUT);
             const saved = try self.gpa.dupe(u8, response);
             self.gpa.free(client.pending);

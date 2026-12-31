@@ -32,6 +32,19 @@ const Bucket = struct {
         }
     }
 
+    fn syncExpiry(self: *Bucket, source: *const Bucket, now: i64) bool {
+        if (self.names.count() != source.names.count()) return false;
+        var earliest: i64 = std.math.maxInt(i64);
+        for (self.names.keys(), self.names.values()) |name, *binding| {
+            const current = source.names.get(name) orelse return false;
+            if (current.expires <= now) return false;
+            binding.expires = current.expires;
+            earliest = @min(earliest, current.expires);
+        }
+        self.next_expiry = earliest;
+        return true;
+    }
+
     fn refresh(self: *Bucket, gpa: Allocator, policy: *const Policy, now: i64) abi.Projection {
         self.next_expiry = std.math.maxInt(i64);
         var domains: routing.DomainSet = .{};
@@ -91,6 +104,7 @@ pub const DomainTable = struct {
     capacity: usize = abi.domain_capacity,
     bindings: usize = 0,
     victim: usize = 0,
+    successor: ?*DomainTable = null,
 
     pub const Snapshot = struct {
         count: usize = 0,
@@ -135,6 +149,60 @@ pub const DomainTable = struct {
         return value;
     }
 
+    fn copyNames(self: *DomainTable, old: *const DomainTable, now: i64) !void {
+        try self.entries.ensureTotalCapacity(self.gpa, old.entries.count());
+        for (old.entries.keys(), old.entries.values()) |address, source| {
+            if (self.entries.contains(address)) continue;
+            var bucket: Bucket = .{};
+            errdefer bucket.deinit(self.gpa);
+            for (source.names.keys(), source.names.values()) |name, binding| {
+                if (binding.expires <= now) continue;
+                try bucket.update(self.gpa, name, .{ .expires = binding.expires, .hits = .{} });
+            }
+            if (bucket.names.count() == 0) continue;
+            self.entries.putAssumeCapacityNoClobber(address, bucket);
+            self.bindings += bucket.names.count();
+        }
+    }
+
+    fn project(self: *DomainTable, controller: anytype, now: i64) !void {
+        for (self.entries.keys(), self.entries.values()) |address, *bucket| {
+            if (bucket.projected != null) continue;
+            for (bucket.names.keys(), bucket.names.values()) |name, *binding|
+                binding.hits = try self.policy.domainHits(name);
+            const projection = bucket.refresh(self.gpa, self.policy, now);
+            try controller.putDomain(address, projection);
+            bucket.projected = projection;
+        }
+    }
+
+    fn preload(self: *DomainTable, old: *DomainTable) !void {
+        const now = std.Io.Clock.boot.now(self.io).toMilliseconds();
+        {
+            old.mutex.lockUncancelable(old.io);
+            defer old.mutex.unlock(old.io);
+            try self.copyNames(old, now);
+        }
+        try self.project(self.controller, now);
+    }
+
+    fn inherit(self: *DomainTable, old: *const DomainTable, controller: anytype) !void {
+        const now = std.Io.Clock.boot.now(self.io).toMilliseconds();
+        var i = self.entries.count();
+        while (i != 0) {
+            i -= 1;
+            const address = self.entries.keys()[i];
+            const bucket = &self.entries.values()[i];
+            if (old.entries.getPtr(address)) |source| if (bucket.syncExpiry(source, now)) continue;
+            if (bucket.projected != null) try controller.deleteDomain(address);
+            self.bindings -= bucket.names.count();
+            bucket.deinit(self.gpa);
+            self.entries.swapRemoveAt(i);
+        }
+        try self.copyNames(old, now);
+        try self.project(controller, now);
+    }
+
     fn evict(self: *DomainTable) !void {
         const i = self.victim % self.entries.count();
         const bucket = &self.entries.values()[i];
@@ -151,6 +219,8 @@ pub const DomainTable = struct {
         const hits = try self.policy.domainHits(host);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        // A retiring worker may already have received its upstream answer.
+        if (self.successor) |next| return next.remember(host, records);
         const now = std.Io.Clock.boot.now(self.io).toMilliseconds();
         for (records) |record| {
             if (record.ttl == 0 or self.bindings >= self.capacity or self.entries.count() >= self.capacity) {
@@ -175,7 +245,7 @@ pub const DomainTable = struct {
         }
     }
 
-    fn expire(self: *DomainTable) void {
+    pub fn expire(self: *DomainTable) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const now = std.Io.Clock.boot.now(self.io).toMilliseconds();
@@ -190,14 +260,81 @@ pub const DomainTable = struct {
             }
         }
     }
-
-    fn sweep(self: *DomainTable) std.Io.Cancelable!void {
-        while (true) {
-            try std.Io.sleep(self.io, .fromSeconds(1), .boot);
-            self.expire();
-        }
-    }
 };
+
+test "TTL-only changes keep the shadow projection and its new policy hits" {
+    const t = std.testing;
+    var shadow: Bucket = .{};
+    defer shadow.deinit(t.allocator);
+    var old: Bucket = .{};
+    defer old.deinit(t.allocator);
+    try shadow.update(t.allocator, "a.test", .{ .expires = 10, .hits = .{ .skip = true } });
+    try old.update(t.allocator, "a.test", .{ .expires = 30, .hits = .{} });
+    try t.expect(shadow.syncExpiry(&old, 20));
+    try t.expectEqual(30, shadow.next_expiry);
+    try t.expect(shadow.names.get("a.test").?.hits.skip);
+    try t.expect(!shadow.syncExpiry(&old, 30));
+}
+
+test "reload reprojects live names and retries a partial shadow update without changing the source" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var cfg = try @import("config.zig").parse(&arena, t.io, "dns",
+        \\{"gateway":{"lan":["lan"]},"route":{"rules":["DOMAIN,a.test,block","MATCH,direct"]}}
+    );
+    defer cfg.deinit();
+    var old: DomainTable = .{ .io = t.io, .gpa = t.allocator, .controller = undefined, .policy = &cfg.policy };
+    defer old.deinit();
+    var next = old;
+    defer next.deinit();
+    const expires = std.Io.Clock.boot.now(t.io).toMilliseconds() + 60_000;
+    const first: abi.Address = .{ .version = 4, .ip = .{ .bytes = @splat(1) } };
+    const second: abi.Address = .{ .version = 4, .ip = .{ .bytes = @splat(2) } };
+    for ([_]abi.Address{ first, second }) |address| {
+        const bucket = (try old.entries.getOrPutValue(t.allocator, address, .{})).value_ptr;
+        try bucket.update(t.allocator, "a.test", .{ .expires = expires, .hits = .{} });
+        try bucket.update(t.allocator, "expired.test", .{ .expires = 0, .hits = .{} });
+    }
+    const Sink = struct {
+        fail: bool = true,
+        count: usize = 0,
+        projection: abi.Projection = undefined,
+
+        fn putDomain(self: *@This(), address: abi.Address, value: abi.Projection) !void {
+            if (self.fail and std.meta.eql(address, second)) return error.MapFull;
+            self.projection = value;
+            self.count += 1;
+        }
+
+        fn deleteDomain(self: *@This(), address: abi.Address) !void {
+            try t.expectEqual(first, address);
+            self.count -= 1;
+        }
+    };
+    var sink: Sink = .{};
+    try t.expectError(error.MapFull, next.inherit(&old, &sink));
+    try t.expectEqual(1, sink.count);
+    try t.expectEqual(1, next.entries.get(first).?.names.count());
+    try t.expectEqual(2, old.entries.get(first).?.names.count());
+    // A refresh that arrived between the bulk copy and the final freeze.
+    old.entries.getPtr(first).?.names.getPtr("a.test").?.expires += 100;
+    sink.fail = false;
+    try next.inherit(&old, &sink);
+    try t.expectEqual(2, sink.count);
+    try t.expectEqual(2, next.bindings);
+    const bucket = next.entries.get(first).?;
+    try t.expectEqual(expires + 100, bucket.next_expiry);
+    try t.expectEqual(expires + 100, bucket.names.get("a.test").?.expires);
+    try t.expectEqual(@as(usize, 0), sink.projection.bits.first().?);
+    try t.expectEqual(sink.projection, bucket.projected.?);
+
+    // A worker already waiting for the old lock must refresh the new TTL.
+    old.successor = &next;
+    try old.remember("a.test", &.{.{ .address = first, .ttl = 600 }});
+    try t.expect(next.entries.get(first).?.next_expiry > expires + 100);
+    try t.expectEqual(expires + 100, old.entries.get(first).?.names.get("a.test").?.expires);
+}
 
 pub const Handler = struct {
     table: DomainTable,
@@ -214,14 +351,24 @@ pub const Handler = struct {
 pub const Service = struct {
     server: Server,
     cfg: *const Config,
-    timer: std.Io.Group = .init,
     handler: Handler = undefined,
+    frozen: bool = false,
 
     pub fn init(io: std.Io, gpa: Allocator, cfg: *const Config) !Service {
-        return .{ .server = try Server.init(io, gpa, &cfg.settings), .cfg = cfg };
+        return initWithResolver(io, gpa, cfg, std.Io.net.HostName.ResolvConf.init(io));
+    }
+
+    pub fn initWithResolver(io: std.Io, gpa: Allocator, cfg: *const Config, conf: anyerror!std.Io.net.HostName.ResolvConf) !Service {
+        return .{ .server = try Server.init(io, gpa, &cfg.settings, conf), .cfg = cfg };
     }
 
     pub fn start(self: *Service, controller: *const Controller) !void {
+        try self.prepare(controller, null);
+        self.activate();
+    }
+
+    pub fn prepare(self: *Service, controller: *const Controller, old: ?*Service) !void {
+        if (self.server.failureFd() >= 0) return error.AlreadyStarted;
         const cfg = self.cfg;
         if (cfg.settings.dns == null) return;
         const io = self.server.io;
@@ -230,16 +377,43 @@ pub const Service = struct {
             .table = .{ .io = io, .gpa = gpa, .controller = controller, .policy = &cfg.policy },
             .rejected = cfg.settings.dns.?.reject_qtypes,
         };
-        errdefer self.handler.table.deinit();
-        try self.timer.concurrent(io, DomainTable.sweep, .{&self.handler.table});
-        errdefer self.timer.cancel(io);
-        try self.server.start(&cfg.settings, &self.handler);
+        try self.server.prepare(&cfg.settings, &self.handler, if (old) |service| &service.server else null);
+        errdefer self.stop();
+        if (old) |prev| if (prev.server.failureFd() >= 0) try self.handler.table.preload(&prev.handler.table);
+    }
+
+    pub fn activate(self: *Service) void {
+        self.server.activate();
+    }
+
+    // Keep the old snapshot stable through the link switch, including lookup-driven expiry.
+    pub fn inherit(self: *Service, old: *Service) !void {
+        if (old.server.failureFd() < 0) return;
+        const source = &old.handler.table;
+        source.mutex.lockUncancelable(source.io);
+        old.frozen = true;
+        errdefer old.thaw();
+        if (self.cfg.settings.dns == null) return;
+        const table = &self.handler.table;
+        try table.inherit(source, table.controller);
+    }
+
+    pub fn retire(self: *Service, next: ?*DomainTable) void {
+        if (self.frozen) self.handler.table.successor = next;
+        self.stop();
+    }
+
+    pub fn thaw(self: *Service) void {
+        if (!self.frozen) return;
+        self.frozen = false;
+        const table = &self.handler.table;
+        table.mutex.unlock(table.io);
     }
 
     pub fn stop(self: *Service) void {
-        if (self.cfg.settings.dns == null) return;
+        if (self.server.failureFd() < 0) return;
+        self.thaw();
         self.server.stop();
-        self.timer.cancel(self.handler.table.io);
         self.handler.table.deinit();
     }
 };

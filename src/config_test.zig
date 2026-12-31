@@ -126,6 +126,12 @@ test "reject incomplete, ambiguous and malformed policies" {
         .{ error.UnknownOutbound, rules ++ "DOMAIN,a,missing" ++ end },
         .{ error.InvalidPort, rules ++ "DST-PORT,10-1,direct" ++ end },
         .{ error.InvalidCidr, rules ++ "IP-CIDR,1.2.3.4/33,direct" ++ end },
+        .{ error.InvalidProcessName, rules ++ "PROCESS-NAME,,block" ++ end },
+        .{ error.InvalidProcessName, rules ++ "PROCESS-NAME," ++ @as([65]u8, @splat('x')) ++ ",block" ++ end },
+        .{ error.InvalidProcessName, rules ++ "PROCESS-NAME,a/b,block" ++ end },
+        .{ error.InvalidProcessName, rules ++ "PROCESS-NAME,a\\r,block" ++ end },
+        .{ error.InvalidProcessName, rules ++ "PROCESS-NAME,a\\n,block" ++ end },
+        .{ error.InvalidProcessName, start ++ "\"sniffing\":{\"skip\":[\"PROCESS-NAME,a\\u0000b\"]}," ++ final },
         .{ error.InvalidNetwork, rules ++ "NETWORK,icmp,block" ++ end },
         .{ error.ExtraColumn, rules ++ "NETWORK,tcp,block,x" ++ end },
         .{ error.InvalidGeoSelector, rules ++ "GEOSITE,tag@!,direct" ++ end },
@@ -152,15 +158,45 @@ test "first match across inherited CIDRs, exact, suffix, keyword, ports and prot
     }
     try t.expectEqual(0b10100, (try p.matchDomain("ALGOLIA.Example.org.")).words[0]);
     try t.expectEqual(0, (try p.matchDomain("notexample.org")).words[0]);
-    try t.expectEqual(1, (try p.matchRoute("exact.TEST.", ip, tcp, 443, null)).outbound);
-    try t.expectEqual(.direct, (try p.matchRoute("x.exact.test", ip, tcp, 443, null)).action);
-    try t.expectEqual(.direct, (try p.matchRoute("example.org", ip, tcp, 80, null)).action);
-    try t.expectEqual(.proxy, (try p.matchRoute(null, other, udp, 445, null)).action);
-    try t.expectEqual(.direct, (try p.matchRoute(null, other, udp, 446, null)).action);
-    try t.expectEqual(.block, (try p.matchRoute(null, other, tcp, 446, null)).action);
+    try t.expectEqual(1, (try p.matchFlow("exact.TEST.", null, ip, tcp, 443, null, null)).outbound);
+    try t.expectEqual(.direct, (try p.matchFlow("x.exact.test", null, ip, tcp, 443, null, null)).action);
+    try t.expectEqual(.direct, (try p.matchFlow("example.org", null, ip, tcp, 80, null, null)).action);
+    try t.expectEqual(.proxy, (try p.matchFlow(null, null, other, udp, 445, null, null)).action);
+    try t.expectEqual(.direct, (try p.matchFlow(null, null, other, udp, 446, null, null)).action);
+    try t.expectEqual(.block, (try p.matchFlow(null, null, other, tcp, 446, null, null)).action);
     try t.expect(try p.shouldSkipSniff(null, ip));
     try t.expect(try p.shouldSkipSniff("a.push.test", other));
     try t.expect(!try p.shouldSkipSniff("example.org", other));
+}
+
+test "PROCESS-NAME merges exact local hits and skip in rule order" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const full: abi.ProcessName = .{ .bytes = @splat('x') };
+    const app: abi.ProcessName = .{ .bytes = "App".* ++ @as([61]u8, @splat(0)) };
+    const other: abi.ProcessName = .{ .bytes = "app".* ++ @as([61]u8, @splat(0)) };
+    const data =
+        \\{"gateway":{"wan":["wan"]},
+        \\ "sniffing":{"enable":true,"protocols":["http"],"skip":["PROCESS-NAME,App"]},
+        \\ "route":{"rules":["DST-PORT,443,direct","PROCESS-NAME,
+    ++ full.bytes ++
+        \\,block","DOMAIN,first.test,direct","PROTOCOL,http,block","PROCESS-NAME,App,direct",
+        \\ "IP-CIDR,203.0.113.0/24,block","PROCESS-NAME,App,direct","MATCH,block"]}}
+    ;
+    var cfg = try config.parse(&arena, t.io, "test", data);
+    defer cfg.deinit();
+    const p = &cfg.policy;
+    try t.expectEqual(2, p.processes.count());
+    try t.expectEqual(0b1010000, p.matchProcess(app).bits.words[0]);
+    try t.expect(p.matchProcess(app).skip);
+    try t.expectEqual(.direct, (try p.matchFlow(null, null, ip, tcp, 443, null, full)).action);
+    try t.expectEqual(.block, (try p.matchFlow("first.test", null, ip, tcp, 80, null, full)).action);
+    try t.expectEqual(.direct, (try p.matchFlow(null, null, ip, tcp, 80, null, app)).action);
+    try t.expectEqual(.block, (try p.matchFlow(null, null, ip, tcp, 80, null, other)).action);
+    try t.expectEqual(.block, (try p.matchFlow(null, null, ip, tcp, 80, null, null)).action);
+    for ([_]abi.ProcessName{ full, app }) |process|
+        try t.expect(try cfg.beginFlowSniff(arena.allocator(), null, null, ip, tcp, 80, 0, process) == null);
+    try t.expect(try cfg.beginFlowSniff(arena.allocator(), null, null, ip, tcp, 80, 0, other) != null);
 }
 
 test "configured order, protocol priority and static sniff short circuits" {
@@ -179,22 +215,22 @@ test "configured order, protocol priority and static sniff short circuits" {
     try t.expectEqual(.stun, p.sniffers[2].protocol);
     try t.expect(p.sniffers[0].accepts(tcp, 8880));
     try t.expect(!p.sniffers[0].accepts(tcp, 8881));
-    try t.expectEqual(.proxy, (try p.matchRoute(null, ip, tcp, 80, .http)).action);
-    try t.expectEqual(.block, (try p.matchRoute(null, ip, tcp, 80, null)).action);
-    try t.expectEqual(.direct, (try p.matchRoute("fast.test", ip, tcp, 80, .http)).action);
-    try t.expectEqual(.block, (try p.matchRoute(null, ip, udp, 443, .quic)).action);
-    const session = (try cfg.beginSniff(arena.allocator(), null, null, ip, tcp, 80, 100)).?;
+    try t.expectEqual(.proxy, (try p.matchFlow(null, null, ip, tcp, 80, .http, null)).action);
+    try t.expectEqual(.block, (try p.matchFlow(null, null, ip, tcp, 80, null, null)).action);
+    try t.expectEqual(.direct, (try p.matchFlow("fast.test", null, ip, tcp, 80, .http, null)).action);
+    try t.expectEqual(.block, (try p.matchFlow(null, null, ip, udp, 443, .quic, null)).action);
+    const session = (try cfg.beginFlowSniff(arena.allocator(), null, null, ip, tcp, 80, 100, null)).?;
     try t.expect(session.feed(129, "GET /") == .need_more);
     try t.expect(session.feed(130, "GET /") == .not_applicable);
-    try t.expect(!try p.shouldSniff(null, null, ip, tcp, 8081));
-    try t.expect(!try p.shouldSniff(null, null, ip, udp, 80));
-    try t.expect(!try p.shouldSniff("skip.test", null, ip, tcp, 80));
-    try t.expect(!try p.shouldSniff("other.test", null, ip, udp, 443));
+    try t.expect(!try p.shouldSniffFlow(null, null, ip, tcp, 8081, null));
+    try t.expect(!try p.shouldSniffFlow(null, null, ip, udp, 80, null));
+    try t.expect(!try p.shouldSniffFlow("skip.test", null, ip, tcp, 80, null));
+    try t.expect(!try p.shouldSniffFlow("other.test", null, ip, udp, 443, null));
     const skip: abi.Address = .{ .version = 4, .ip = .{ .bytes = .{ 192, 0, 2, 1 } ++ @as([12]u8, @splat(0)) } };
-    try t.expect(!try p.shouldSniff(null, null, skip, tcp, 80));
+    try t.expect(!try p.shouldSniffFlow(null, null, skip, tcp, 80, null));
     const bits = try p.matchDomain("fast.test");
-    try t.expect(!try p.shouldSniff(null, .{ .bits = bits }, ip, tcp, 80));
-    try t.expect(try p.shouldSniff(null, .{ .bits = bits, .conflict_slot = @intCast(bits.first().?) }, ip, tcp, 80));
+    try t.expect(!try p.shouldSniffFlow(null, .{ .bits = bits }, ip, tcp, 80, null));
+    try t.expect(try p.shouldSniffFlow(null, .{ .bits = bits, .conflict_slot = @intCast(bits.first().?) }, ip, tcp, 80, null));
 }
 
 test "unknown domain and conflicting names only defer on domain-capable services" {
@@ -211,12 +247,12 @@ test "unknown domain and conflicting names only defer on domain-capable services
     try t.expect(p.prefixes.items[0].needsInstall(p));
     const conflict: abi.Projection = .{ .bits = try p.matchDomain("a.test"), .conflict_slot = 0 };
     for ([_]?abi.Projection{ null, conflict }) |projection| {
-        try t.expect(try p.shouldSniff(null, projection, ip, tcp, 443));
-        try t.expect(!try p.shouldSniff(null, projection, ip, tcp, 3478));
-        try t.expect(!try p.shouldSniff(null, projection, ip, udp, 443));
+        try t.expect(try p.shouldSniffFlow(null, projection, ip, tcp, 443, null));
+        try t.expect(!try p.shouldSniffFlow(null, projection, ip, tcp, 3478, null));
+        try t.expect(!try p.shouldSniffFlow(null, projection, ip, udp, 443, null));
     }
-    try t.expect(!try p.shouldSniff(null, .{}, ip, tcp, 443));
-    try t.expect(!try p.shouldSniff(null, .{ .skip = 1 }, ip, tcp, 443));
+    try t.expect(!try p.shouldSniffFlow(null, .{}, ip, tcp, 443, null));
+    try t.expect(!try p.shouldSniffFlow(null, .{ .skip = 1 }, ip, tcp, 443, null));
 
     var stun = try config.parse(&arena, t.io, "stun",
         \\{"gateway":{"lan":["a"]},"sniffing":{"enable":true,"protocols":["stun"]},
@@ -224,7 +260,7 @@ test "unknown domain and conflicting names only defer on domain-capable services
     );
     defer stun.deinit();
     try t.expect(!stun.policy.usesProxy());
-    try t.expect(!try stun.policy.shouldSniff(null, conflict, ip, tcp, 3478));
+    try t.expect(!try stun.policy.shouldSniffFlow(null, conflict, ip, tcp, 3478, null));
 }
 
 test "protocol miss retains unambiguous domain decisions unless sniffing supplies a name" {
@@ -239,12 +275,12 @@ test "protocol miss retains unambiguous domain decisions unless sniffing supplie
     const p = &cfg.policy;
     for ([_][]const u8{ "deny.test", "pass.test", "via.test" }) |name| {
         const projection: abi.Projection = .{ .bits = try p.matchDomain(name) };
-        try t.expect(try p.shouldSniff(null, projection, ip, tcp, 80));
-        try t.expectEqual(try p.matchRoute(name, ip, tcp, 80, null), try p.matchProjected(null, projection, ip, tcp, 80, null));
-        try t.expectEqual(p.fallback, try p.matchProjected("other.test", projection, ip, tcp, 80, null));
+        try t.expect(try p.shouldSniffFlow(null, projection, ip, tcp, 80, null));
+        try t.expectEqual(try p.matchFlow(name, null, ip, tcp, 80, null, null), try p.matchFlow(null, projection, ip, tcp, 80, null, null));
+        try t.expectEqual(p.fallback, try p.matchFlow("other.test", projection, ip, tcp, 80, null, null));
     }
     const conflict: abi.Projection = .{ .bits = try p.matchDomain("deny.test"), .conflict_slot = 1 };
-    try t.expectEqual(p.fallback, try p.matchProjected(null, conflict, ip, tcp, 80, null));
+    try t.expectEqual(p.fallback, try p.matchFlow(null, conflict, ip, tcp, 80, null, null));
 }
 
 test "disabled sniffing does not install redundant skip prefixes" {
@@ -274,7 +310,7 @@ test "parent lookup backtracks across siblings, including /0 and non-byte-aligne
     );
     defer cfg.deinit();
     try t.expect(!cfg.policy.usesProxy());
-    try t.expectEqual(.direct, (try cfg.policy.matchRoute(null, ip, tcp, 1, null)).action);
+    try t.expectEqual(.direct, (try cfg.policy.matchFlow(null, null, ip, tcp, 1, null, null)).action);
     for ([_]struct { []const u8, abi.Action }{
         .{ "2001:db8::1", .block },
         .{ "2001:db8:1000::1", .direct },
@@ -282,7 +318,7 @@ test "parent lookup backtracks across siblings, including /0 and non-byte-aligne
         .{ "2001:db8:8000::", .block },
     }) |case| {
         const addr: abi.Address = .{ .version = 6, .ip = .{ .bytes = (try std.Io.net.Ip6Address.parse(case[0], 0)).bytes } };
-        try t.expectEqual(case[1], (try cfg.policy.matchRoute(null, addr, tcp, 1, null)).action);
+        try t.expectEqual(case[1], (try cfg.policy.matchFlow(null, null, addr, tcp, 1, null, null)).action);
     }
 }
 
@@ -308,13 +344,13 @@ test "DOMAIN-REGEX preserves commas, priority and sniffing exclusions" {
     defer cfg.deinit();
     const p = &cfg.policy;
     try t.expectEqual(3, (try p.matchDomain("OnE42.Test.")).words[0]);
-    try t.expectEqual(.block, (try p.matchRoute("two1234.test", ip, tcp, 1, null)).action);
-    try t.expectEqual(.direct, (try p.matchRoute("two12345.test", ip, tcp, 1, null)).action);
+    try t.expectEqual(.block, (try p.matchFlow("two1234.test", null, ip, tcp, 1, null, null)).action);
+    try t.expectEqual(.direct, (try p.matchFlow("two12345.test", null, ip, tcp, 1, null, null)).action);
     try t.expect(try p.shouldSkipSniff("备用12.test", ip));
     try t.expect(!try p.shouldSkipSniff("skip123.test", ip));
     try t.expectEqual(null, (try p.matchDomain("\xff")).first());
-    try t.expectEqual(.direct, (try p.matchRoute("\xff.test", ip, tcp, 1, null)).action);
-    try t.expectEqual(.block, (try p.matchRoute("\xff", ip, tcp, 1, null)).action);
+    try t.expectEqual(.direct, (try p.matchFlow("\xff.test", null, ip, tcp, 1, null, null)).action);
+    try t.expectEqual(.block, (try p.matchFlow("\xff", null, ip, tcp, 1, null, null)).action);
     try t.expect(!try p.shouldSkipSniff("\xff", ip));
 }
 
@@ -335,10 +371,10 @@ test "DNS labels, regex deduplication, limits and cleanup" {
     try t.expectEqual(2, p.regexes.count());
     try t.expectEqual(3, (try p.matchDomain("x")).words[0]);
     try t.expect(try p.shouldSkipSniff("x", ip));
-    try t.expectEqual(.direct, (try p.matchRoute("aaaa", ip, udp, 53, null)).action);
-    try t.expectEqual(.direct, (try p.matchRoute("\xff", ip, udp, 53, null)).action);
-    try t.expectEqual(.block, (try p.matchRoute("_ACME-challenge.example.com.", ip, tcp, 53, null)).action);
-    try t.expectEqual(.direct, (try p.matchRoute("_443._udp.example.com", ip, tcp, 1, null)).action);
+    try t.expectEqual(.direct, (try p.matchFlow("aaaa", null, ip, udp, 53, null, null)).action);
+    try t.expectEqual(.direct, (try p.matchFlow("\xff", null, ip, udp, 53, null, null)).action);
+    try t.expectEqual(.block, (try p.matchFlow("_ACME-challenge.example.com.", null, ip, tcp, 53, null, null)).action);
+    try t.expectEqual(.direct, (try p.matchFlow("_443._udp.example.com", null, ip, tcp, 1, null, null)).action);
     cfg.deinit();
     try t.expectEqual(0, p.regexes.count());
     try t.expect(p.scratch == null);
@@ -354,7 +390,7 @@ test "concurrent regex lookups share a policy, not match data" {
     const Worker = struct {
         fn run(p: *const Policy, name: []const u8, expected: abi.Action, ok: *bool) void {
             for (0..1000) |_| {
-                const route = p.matchRoute(name, ip, tcp, 443, null) catch return;
+                const route = p.matchFlow(name, null, ip, tcp, 443, null, null) catch return;
                 if (route.action != expected) return;
             }
             ok.* = true;
@@ -381,10 +417,10 @@ test "inverse GeoIP complements overlapping CIDRs across both address families" 
         \\{"gateway":{"lan":["a"],"geoip":"geoip.dat"},"route":{"rules":["GEOIP,INV,block","MATCH,direct"]}}
     );
     defer cfg.deinit();
-    try t.expectEqual(.direct, (try cfg.policy.matchRoute(null, ip, tcp, 1, null)).action);
+    try t.expectEqual(.direct, (try cfg.policy.matchFlow(null, null, ip, tcp, 1, null, null)).action);
     for ([_]u8{ 4, 6 }) |version| {
         const other: abi.Address = .{ .version = version, .ip = .{ .bytes = @splat(0) } };
-        try t.expectEqual(.block, (try cfg.policy.matchRoute(null, other, tcp, 1, null)).action);
+        try t.expectEqual(.block, (try cfg.policy.matchFlow(null, null, other, tcp, 1, null, null)).action);
     }
 }
 
@@ -429,7 +465,7 @@ test "stream selected GeoIP and GeoSite groups, filter attributes and match Rege
     try t.expectEqual(3, (try cfg.policy.matchDomain("sub.example.org")).words[0]);
     try t.expectEqual(2, (try cfg.policy.matchDomain("full.test")).words[0]);
     try t.expectEqual(0, (try cfg.policy.matchDomain("a.full.test")).words[0]);
-    try t.expectEqual(.block, (try cfg.policy.matchRoute(null, ip, udp, 1, null)).action);
+    try t.expectEqual(.block, (try cfg.policy.matchFlow(null, null, ip, udp, 1, null, null)).action);
     try t.expect(try cfg.policy.shouldSkipSniff(null, ip));
     const other: abi.Address = .{ .ip = .{ .bytes = @splat(0) }, .version = 6 };
     try t.expect(try cfg.policy.shouldSkipSniff("full.test", other));
