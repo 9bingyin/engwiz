@@ -1,0 +1,215 @@
+const std = @import("std");
+const c = @import("c");
+const abi = @import("abi.zig");
+const linux = std.os.linux;
+const network = @import("network.zig");
+const Network = network.Network;
+const errors = @import("errors.zig");
+const rtnl = @import("rtnetlink.zig");
+const Addresses = std.array_hash_map.Auto(abi.Address, void);
+const Controller = @This();
+
+gpa: std.mem.Allocator,
+object: *c.struct_bpf_object,
+links: [6]*c.struct_bpf_link = undefined,
+count: usize = 0,
+routes: *c.struct_bpf_map,
+address_fd: i32 = -1,
+addresses: Addresses = .empty,
+
+fn open(gpa: std.mem.Allocator) !Controller {
+    const bytes = @embedFile("engwiz.bpf.o");
+    const object = c.bpf_object__open_mem(bytes.ptr, bytes.len, null) orelse return errors.last();
+    errdefer c.bpf_object__close(object);
+    return .{
+        .gpa = gpa,
+        .object = object,
+        .routes = c.bpf_object__find_map_by_name(object, "engwiz_routes") orelse return error.MissingMap,
+    };
+}
+
+fn map(self: *const Controller, name: [:0]const u8) !*c.struct_bpf_map {
+    return c.bpf_object__find_map_by_name(self.object, name.ptr) orelse error.MissingMap;
+}
+
+fn update(self: *const Controller, name: [:0]const u8, key: anytype, value: anytype) !void {
+    try errors.check(c.bpf_map__update_elem(try self.map(name), &key, @sizeOf(@TypeOf(key)), &value, @sizeOf(@TypeOf(value)), 0));
+}
+
+pub fn putService(self: *const Controller, service: abi.Service, route: abi.Route) !void {
+    try self.update("engwiz_services", service, route);
+}
+
+pub fn putCidr4(self: *const Controller, cidr: abi.Cidr4, route: abi.Route) !void {
+    try self.update("engwiz_v4", cidr, route);
+}
+
+pub fn putCidr6(self: *const Controller, cidr: abi.Cidr6, route: abi.Route) !void {
+    try self.update("engwiz_v6", cidr, route);
+}
+
+pub fn putDomain(self: *const Controller, address: abi.Address, bitmap: u64) !void {
+    try self.update("engwiz_domains", address, bitmap);
+}
+
+pub fn lookup(self: *const Controller, flow: abi.Flow) !?abi.Route {
+    var route: abi.Route = undefined;
+    errors.check(c.bpf_map__lookup_elem(self.routes, &flow, @sizeOf(abi.Flow), &route, @sizeOf(abi.Route), 0)) catch |err| {
+        if (err == error.ENOENT) return null;
+        return err;
+    };
+    return route;
+}
+
+fn attach(self: *Controller, name: [:0]const u8, index: u32) !void {
+    const program = c.bpf_object__find_program_by_name(self.object, name.ptr) orelse return error.MissingProgram;
+    self.links[self.count] = c.bpf_program__attach_tcx(program, @intCast(index), null) orelse return errors.last();
+    self.count += 1;
+}
+
+const Peer = struct {
+    controller: *Controller,
+    index: u32,
+
+    fn attachPeer(ctx: Peer) !void {
+        try ctx.controller.attach("peer_ingress", ctx.index);
+    }
+};
+
+fn ethernet(first: [*c]c.struct_ifaddrs, index: u32) !u8 {
+    var it = first;
+    while (it != null) : (it = it.*.ifa_next) {
+        const addr = it.*.ifa_addr;
+        if (addr == null or addr.*.sa_family != c.AF_PACKET) continue;
+        const link: *const c.struct_sockaddr_ll = @ptrCast(@alignCast(addr));
+        if (link.sll_ifindex == index) return @intFromBool(link.sll_hatype == c.ARPHRD_ETHER);
+    }
+    return error.ENODEV;
+}
+
+fn syncAddresses(self: *Controller, first: [*c]c.struct_ifaddrs) !void {
+    var current: Addresses = .empty;
+    defer current.deinit(self.gpa);
+    var it = first;
+    while (it != null) : (it = it.*.ifa_next) {
+        const addr = it.*.ifa_addr;
+        if (addr == null) continue;
+        var key: abi.Address = .{ .ip = .{ .bytes = @splat(0) }, .version = undefined };
+        switch (addr.*.sa_family) {
+            c.AF_INET => {
+                const v4: *const linux.sockaddr.in = @ptrCast(@alignCast(addr));
+                key.version = 4;
+                key.ip.bytes[0..4].* = @bitCast(v4.addr);
+            },
+            c.AF_INET6 => {
+                const v6: *const linux.sockaddr.in6 = @ptrCast(@alignCast(addr));
+                key.version = 6;
+                key.ip.bytes = v6.addr;
+            },
+            else => continue,
+        }
+        try current.put(self.gpa, key, {});
+    }
+    const local = try self.map("engwiz_local");
+    // Reserve before touching the kernel; commit each successful change without allocating.
+    try self.addresses.ensureTotalCapacity(self.gpa, current.count());
+    var i = self.addresses.count();
+    while (i != 0) {
+        i -= 1;
+        const key = self.addresses.keys()[i];
+        if (current.contains(key)) continue;
+        errors.check(c.bpf_map__delete_elem(local, &key, @sizeOf(abi.Address), 0)) catch |err| {
+            if (err != error.ENOENT) return err;
+        };
+        self.addresses.swapRemoveAt(i);
+    }
+    if (self.addresses.count() == current.count()) return;
+    for (current.keys()) |key| {
+        if (self.addresses.contains(key)) continue;
+        try errors.check(c.bpf_map__update_elem(local, &key, @sizeOf(abi.Address), &@as(u8, 1), 1, 0));
+        self.addresses.putAssumeCapacityNoClobber(key, {});
+    }
+}
+
+pub fn refreshAddresses(self: *Controller) !void {
+    try rtnl.drainAddresses(self.address_fd);
+    var first: [*c]c.struct_ifaddrs = null;
+    if (c.getifaddrs(&first) != 0) return errors.last();
+    defer c.freeifaddrs(first);
+    try self.syncAddresses(first);
+}
+
+pub fn init(gpa: std.mem.Allocator, net: *const Network, fallback: abi.Route) !Controller {
+    var self = try open(gpa);
+    errdefer self.deinit();
+
+    self.address_fd = try rtnl.subscribeAddresses();
+    var first: [*c]c.struct_ifaddrs = null;
+    if (c.getifaddrs(&first) != 0) return errors.last();
+    defer c.freeifaddrs(first);
+    const config: abi.Config = .{
+        .lan_index = net.lan_index,
+        .wan_index = net.wan_index,
+        .lan_l2 = try ethernet(first, net.lan_index),
+        .wan_l2 = try ethernet(first, net.wan_index),
+        .host_index = net.host_index,
+        .peer_index = net.peer_index,
+        .peer_nsid = net.peer_nsid,
+        .netkit = @intFromBool(net.netkit),
+        .proxy_mark = network.proxy_mark,
+        .bypass_mark = network.bypass_mark,
+        .fallback = fallback,
+    };
+    try errors.check(c.bpf_map__set_initial_value(try self.map(".rodata.cfg"), &config, @sizeOf(abi.Config)));
+    try errors.check(c.bpf_object__load(self.object));
+    try self.syncAddresses(first);
+    try self.update("engwiz_sockets", abi.Slot.tcp, @as(u64, @intCast(net.tcp)));
+    try self.update("engwiz_sockets", abi.Slot.udp, @as(u64, @intCast(net.udp)));
+
+    try net.ns.withNetns(Peer{ .controller = &self, .index = config.peer_index }, Peer.attachPeer);
+    try self.attach("host_ingress", config.host_index);
+    try self.attach("lan_ingress", config.wan_index);
+    try self.attach("wan_egress", config.lan_index);
+    try self.attach("lan_ingress", config.lan_index);
+    try self.attach("wan_egress", config.wan_index);
+    return self;
+}
+
+pub fn deinit(self: *Controller) void {
+    while (self.count != 0) {
+        self.count -= 1;
+        errors.check(c.bpf_link__destroy(self.links[self.count])) catch |err| std.log.warn("detach TCX: {t}", .{err});
+    }
+    if (self.address_fd >= 0) _ = linux.close(self.address_fd);
+    self.addresses.deinit(self.gpa);
+    c.bpf_object__close(self.object);
+}
+
+test "libbpf opens embedded BTF and recognizes TCX hooks and maps" {
+    var self = try open(std.testing.allocator);
+    defer self.deinit();
+    try std.testing.expect(c.bpf_object__btf(self.object) != null);
+    inline for (.{ "lan_ingress", "peer_ingress", "host_ingress", "wan_egress" }, 0..) |name, i| {
+        const prog = c.bpf_object__find_program_by_name(self.object, name) orelse return error.MissingProgram;
+        try std.testing.expect(c.bpf_program__expected_attach_type(prog) == if (i == 3) c.BPF_TCX_EGRESS else c.BPF_TCX_INGRESS);
+    }
+    inline for (.{
+        .{ "engwiz_sockets", c.BPF_MAP_TYPE_SOCKMAP, abi.Slot, u64 },
+        .{ "engwiz_routes", c.BPF_MAP_TYPE_LRU_HASH, abi.Flow, abi.Route },
+        .{ "engwiz_paths", c.BPF_MAP_TYPE_LRU_HASH, abi.Flow, abi.Path },
+        .{ "engwiz_udp", c.BPF_MAP_TYPE_LRU_HASH, abi.Flow, u64 },
+        .{ "engwiz_local", c.BPF_MAP_TYPE_HASH, abi.Address, u8 },
+        .{ "engwiz_v4", c.BPF_MAP_TYPE_LPM_TRIE, abi.Cidr4, abi.Route },
+        .{ "engwiz_v6", c.BPF_MAP_TYPE_LPM_TRIE, abi.Cidr6, abi.Route },
+        .{ "engwiz_services", c.BPF_MAP_TYPE_HASH, abi.Service, abi.Route },
+        .{ "engwiz_domains", c.BPF_MAP_TYPE_HASH, abi.Address, u64 },
+        .{ ".rodata.cfg", c.BPF_MAP_TYPE_ARRAY, u32, abi.Config },
+    }) |entry| {
+        const m = try self.map(entry[0]);
+        try std.testing.expect(c.bpf_map__type(m) == entry[1]);
+        if (entry[1] == c.BPF_MAP_TYPE_HASH)
+            try std.testing.expect(c.bpf_map__map_flags(m) & c.BPF_F_NO_PREALLOC != 0);
+        try std.testing.expectEqual(@sizeOf(entry[2]), c.bpf_map__key_size(m));
+        try std.testing.expectEqual(@sizeOf(entry[3]), c.bpf_map__value_size(m));
+    }
+}

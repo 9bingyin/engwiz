@@ -1,0 +1,182 @@
+const std = @import("std");
+const linux = std.os.linux;
+const c = @import("c");
+const abi = @import("abi.zig");
+const errors = @import("errors.zig");
+const rtnl = @import("rtnetlink.zig");
+const host = rtnl.host;
+const peer = rtnl.peer;
+
+pub const proxy_mark = 0x4557;
+pub const bypass_mark: u32 = 0x4558;
+
+pub fn markBypass(fd: i32) !void {
+    try std.posix.setsockopt(fd, linux.SOL.SOCKET, linux.SO.MARK, std.mem.asBytes(&bypass_mark));
+}
+
+pub const Namespace = struct {
+    fd: i32,
+
+    fn unshare() !Namespace {
+        try errors.check(linux.unshare(linux.CLONE.NEWNET));
+        return .{ .fd = try std.posix.openatZ(linux.AT.FDCWD, "/proc/thread-self/ns/net", .{ .CLOEXEC = true }, 0) };
+    }
+
+    fn create(result: *anyerror!Namespace) void {
+        result.* = unshare();
+    }
+
+    pub fn init() !Namespace {
+        var result: anyerror!Namespace = undefined;
+        const thread = try std.Thread.spawn(.{}, create, .{&result});
+        thread.join();
+        return result;
+    }
+
+    pub fn deinit(ns: Namespace) void {
+        _ = linux.close(ns.fd);
+    }
+
+    // Never return a thread with a changed namespace to an I/O pool.
+    pub fn withNetns(ns: Namespace, context: anytype, comptime callback: fn (@TypeOf(context)) anyerror!void) !void {
+        const Worker = struct {
+            fn run(fd: i32, ctx: @TypeOf(context), result: *anyerror!void) void {
+                errors.check(linux.setns(fd, linux.CLONE.NEWNET)) catch |err| {
+                    result.* = err;
+                    return;
+                };
+                result.* = callback(ctx);
+            }
+        };
+        var result: anyerror!void = undefined;
+        const thread = try std.Thread.spawn(.{}, Worker.run, .{ ns.fd, context, &result });
+        thread.join();
+        return result;
+    }
+};
+
+fn ip(io: std.Io, argv: []const []const u8) !void {
+    var child = try std.process.spawn(io, .{ .argv = argv });
+    defer child.kill(io);
+    const term = try child.wait(io);
+    if (!term.success()) {
+        std.log.err("ip {s}: {f}", .{ argv[1], term });
+        return error.IpCommandFailed;
+    }
+}
+
+fn index(name: [:0]const u8) !u32 {
+    const value = c.if_nametoindex(name.ptr);
+    if (value == 0) return errors.last();
+    return value;
+}
+
+fn listener(slot: abi.Slot) !i32 {
+    const kind: u32 = if (slot == .tcp) linux.SOCK.STREAM else linux.SOCK.DGRAM;
+    const fd = linux.socket(linux.AF.INET6, kind | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
+    try errors.check(fd);
+    const sock: i32 = @intCast(fd);
+    errdefer _ = linux.close(sock);
+    const yes = std.mem.asBytes(&@as(i32, 1));
+    try std.posix.setsockopt(sock, linux.SOL.IPV6, linux.IPV6.V6ONLY, std.mem.asBytes(&@as(i32, 0)));
+    try std.posix.setsockopt(sock, linux.SOL.IPV6, linux.IPV6.TRANSPARENT, yes);
+    try std.posix.setsockopt(sock, linux.SOL.IP, linux.IP.TRANSPARENT, yes);
+    if (slot == .udp) {
+        try std.posix.setsockopt(sock, linux.SOL.IP, linux.IP.RECVORIGDSTADDR, yes);
+        try std.posix.setsockopt(sock, linux.SOL.IPV6, linux.IPV6.RECVORIGDSTADDR, yes);
+    }
+    const addr: linux.sockaddr.in6 = .{ .port = 0, .addr = @splat(0), .scope_id = 0, .flowinfo = 0 };
+    try errors.check(linux.bind(sock, @ptrCast(&addr), @sizeOf(@TypeOf(addr))));
+    if (slot == .tcp) try errors.check(linux.listen(sock, std.math.maxInt(i32)));
+    return sock;
+}
+
+pub const LinkMode = enum { auto, veth };
+
+pub const Network = struct {
+    ns: Namespace,
+    lan_index: u32,
+    wan_index: u32,
+    host_index: u32,
+    peer_index: u32,
+    peer_nsid: u32,
+    netkit: bool,
+    tcp: i32,
+    udp: i32,
+
+    // ip must fork synchronously on the calling OS thread inside withNetns (std.Io.Threaded).
+    pub fn init(io: std.Io, lan: [:0]const u8, wan: [:0]const u8, mode: LinkMode) !Network {
+        const lan_index = try index(lan);
+        const wan_index = try index(wan);
+        if (lan_index == wan_index) return error.ConflictingInterfaces;
+        const ns = try Namespace.init();
+        errdefer ns.deinit();
+
+        var netkit = mode == .auto;
+        if (netkit) {
+            rtnl.createLink(ns.fd, true) catch |err| {
+                if (err != error.EOPNOTSUPP) return err;
+                netkit = false;
+            };
+        }
+        if (!netkit) try rtnl.createLink(ns.fd, false);
+        const host_index = try index(host);
+        errdefer removeLink(io, host_index);
+        try ip(io, &.{ "ip", "link", "set", host, "addrgenmode", "none" });
+        try ip(io, &.{ "ip", "link", "set", host, "up" });
+
+        var net: Network = .{
+            .ns = ns,
+            .lan_index = lan_index,
+            .wan_index = wan_index,
+            .host_index = host_index,
+            .peer_index = undefined,
+            .peer_nsid = try rtnl.peerNsid(host_index),
+            .netkit = netkit,
+            .tcp = undefined,
+            .udp = undefined,
+        };
+        try ns.withNetns(Setup{ .net = &net, .io = io }, Setup.run);
+        return net;
+    }
+
+    const Setup = struct {
+        net: *Network,
+        io: std.Io,
+
+        fn run(ctx: Setup) !void {
+            const io = ctx.io;
+            const net = ctx.net;
+            net.peer_index = try index(peer);
+            try ip(io, &.{ "ip", "link", "set", "lo", "up" });
+            try ip(io, &.{ "ip", "link", "set", peer, "up" });
+            try ip(io, &.{ "ip", "addr", "add", "169.254.79.2/30", "dev", peer });
+            try ip(io, &.{ "ip", "-6", "addr", "add", "fd45:775a::2/64", "dev", peer, "nodad" });
+            const mark = std.fmt.comptimePrint("{d}", .{proxy_mark});
+            for ([_][]const u8{ "-4", "-6" }, [_][]const u8{ "169.254.79.1", "fd45:775a::1" }) |family, gateway| {
+                try ip(io, &.{ "ip", family, "neigh", "add", gateway, "lladdr", rtnl.host_mac, "nud", "permanent", "dev", peer });
+                try ip(io, &.{ "ip", family, "route", "add", "default", "via", gateway, "dev", peer });
+                try ip(io, &.{ "ip", family, "route", "add", "local", "default", "dev", "lo", "table", "100" });
+                try ip(io, &.{ "ip", family, "rule", "add", "pref", "100", "fwmark", mark, "lookup", "100" });
+            }
+            net.tcp = try listener(.tcp);
+            errdefer _ = linux.close(net.tcp);
+            net.udp = try listener(.udp);
+        }
+    };
+
+    fn removeLink(io: std.Io, host_index: u32) void {
+        if (c.if_nametoindex(host) != host_index) return;
+        ip(io, &.{ "ip", "link", "del", host }) catch |err| {
+            std.log.warn("delete " ++ host ++ ": {t}", .{err});
+        };
+    }
+
+    pub fn deinit(net: Network, io: std.Io) void {
+        _ = linux.close(net.udp);
+        _ = linux.close(net.tcp);
+        // Namespace destruction is asynchronous; allow an immediate restart.
+        removeLink(io, net.host_index);
+        net.ns.deinit();
+    }
+};

@@ -1,0 +1,397 @@
+#include "abi.h"
+#include <linux/bpf.h>
+#include <linux/if_ether.h>
+#include <linux/if_packet.h>
+#include <linux/in.h>
+#include <linux/ip.h>
+#include <linux/ipv6.h>
+#include <linux/tcp.h>
+#include <linux/udp.h>
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_endian.h>
+
+char engwiz_license[] SEC("license") = "GPL";
+const volatile struct engwiz_config engwiz_cfg SEC(".rodata.cfg");
+
+#define ENGWIZ_MAP(kind, count, key_t, value_t) \
+    __uint(type, BPF_MAP_TYPE_##kind);          \
+    __uint(max_entries, count);                 \
+    __type(key, key_t);                         \
+    __type(value, value_t)
+
+#define ENGWIZ_LAZY_MAP(kind, count, key_t, value_t) \
+    ENGWIZ_MAP(kind, count, key_t, value_t);          \
+    __uint(map_flags, BPF_F_NO_PREALLOC)
+
+// Key/value budgets exclude kernel bookkeeping. 64K flows cost 10.75 MiB across the LRUs.
+#define ENGWIZ_FLOW_CAPACITY (64 * 1024)
+#define ENGWIZ_SERVICE_CAPACITY (2 * 65536)
+#define ENGWIZ_LOCAL_CAPACITY (32 * 1024 / (sizeof(struct engwiz_address) + sizeof(__u8)))
+#define ENGWIZ_DOMAIN_CAPACITY (2 * 1024 * 1024 / (sizeof(struct engwiz_address) + sizeof(__u64)))
+#define ENGWIZ_PREFIX_CAPACITY(key) (8 * 1024 * 1024 / (sizeof(key) + sizeof(struct engwiz_route)))
+#define ENGWIZ_UDP_IDLE_NS (30ULL * 1000000000) // Linux's default unreplied UDP timeout.
+
+struct { ENGWIZ_MAP(SOCKMAP, 2, __u32, __u64); } engwiz_sockets SEC(".maps");
+struct { ENGWIZ_MAP(LRU_HASH, ENGWIZ_FLOW_CAPACITY, struct engwiz_flow, struct engwiz_path); } engwiz_paths SEC(".maps");
+struct { ENGWIZ_MAP(LRU_HASH, ENGWIZ_FLOW_CAPACITY, struct engwiz_flow, struct engwiz_route); } engwiz_routes SEC(".maps");
+struct { ENGWIZ_MAP(LRU_HASH, ENGWIZ_FLOW_CAPACITY, struct engwiz_flow, __u64); } engwiz_udp SEC(".maps");
+struct {
+    ENGWIZ_LAZY_MAP(HASH, ENGWIZ_SERVICE_CAPACITY, struct engwiz_service, struct engwiz_route);
+} engwiz_services SEC(".maps");
+struct {
+    ENGWIZ_LAZY_MAP(HASH, ENGWIZ_LOCAL_CAPACITY, struct engwiz_address, __u8);
+} engwiz_local SEC(".maps");
+struct {
+    ENGWIZ_LAZY_MAP(HASH, ENGWIZ_DOMAIN_CAPACITY, struct engwiz_address, __u64);
+} engwiz_domains SEC(".maps");
+struct {
+    ENGWIZ_LAZY_MAP(LPM_TRIE, ENGWIZ_PREFIX_CAPACITY(struct engwiz_cidr4), struct engwiz_cidr4, struct engwiz_route);
+} engwiz_v4 SEC(".maps");
+struct {
+    ENGWIZ_LAZY_MAP(LPM_TRIE, ENGWIZ_PREFIX_CAPACITY(struct engwiz_cidr6), struct engwiz_cidr6, struct engwiz_route);
+} engwiz_v6 SEC(".maps");
+
+struct engwiz_packet {
+    struct engwiz_flow flow;
+    __u8 syn;
+};
+
+enum engwiz_parse_result {
+    ENGWIZ_PARSED,
+    ENGWIZ_UNRELATED,
+    ENGWIZ_UNSUPPORTED,
+    ENGWIZ_MALFORMED,
+};
+
+static __always_inline int engwiz_extension(__u8 next)
+{
+    return next == IPPROTO_HOPOPTS || next == IPPROTO_ROUTING ||
+           next == IPPROTO_DSTOPTS || next == IPPROTO_AH || next == IPPROTO_FRAGMENT;
+}
+
+// Only a GSO skb may omit a length that exceeds the 16-bit field.
+static __always_inline __u32 engwiz_length(struct __sk_buff *skb, __be16 field, __u32 available)
+{
+    return !field && skb->gso_size ? available : bpf_ntohs(field);
+}
+
+static __always_inline enum engwiz_parse_result
+engwiz_parse(struct __sk_buff *skb, int ethernet, struct engwiz_packet *pkt, int udp_only)
+{
+    __u32 offset = ethernet ? ETH_HLEN : 0;
+    __u32 end;
+    struct engwiz_flow *flow = &pkt->flow;
+    if (skb->protocol == bpf_htons(ETH_P_IP)) {
+        struct iphdr ip;
+        if (bpf_skb_load_bytes(skb, offset, &ip, sizeof(ip)) || ip.version != 4 || ip.ihl < 5)
+            return ENGWIZ_MALFORMED;
+        flow->version = 4;
+        flow->protocol = ip.protocol;
+        __builtin_memcpy(&flow->src, &ip.saddr, 4);
+        __builtin_memcpy(&flow->dst, &ip.daddr, 4);
+        end = offset + engwiz_length(skb, ip.tot_len, skb->len - offset);
+        offset += ip.ihl * 4;
+        if (ip.protocol != IPPROTO_TCP && ip.protocol != IPPROTO_UDP)
+            return ENGWIZ_UNRELATED;
+        if (ip.frag_off & bpf_htons(0x3fff))
+            return ENGWIZ_UNSUPPORTED;
+    } else if (skb->protocol == bpf_htons(ETH_P_IPV6)) {
+        struct ipv6hdr ip;
+        if (bpf_skb_load_bytes(skb, offset, &ip, sizeof(ip)) || ip.version != 6)
+            return ENGWIZ_MALFORMED;
+        flow->version = 6;
+        flow->protocol = ip.nexthdr;
+        __builtin_memcpy(&flow->src, &ip.saddr, 16);
+        __builtin_memcpy(&flow->dst, &ip.daddr, 16);
+        offset += sizeof(ip);
+        end = offset + engwiz_length(skb, ip.payload_len, skb->len - offset);
+        // Bound verifier work even for repeated headers outside the RFC 8200 order.
+        for (int i = 0; i < 8 && engwiz_extension(flow->protocol); i++) {
+            __u8 ext[4];
+            if (bpf_skb_load_bytes(skb, offset, ext, sizeof(ext)))
+                return ENGWIZ_MALFORMED;
+            if (flow->protocol == IPPROTO_FRAGMENT) {
+                if (offset + 8 > end || end > skb->len)
+                    return ENGWIZ_MALFORMED;
+                if (ext[2] || (ext[3] & 0xf9)) {
+                    if (ext[0] != IPPROTO_TCP && ext[0] != IPPROTO_UDP && !engwiz_extension(ext[0]))
+                        return ENGWIZ_UNRELATED;
+                    return ENGWIZ_UNSUPPORTED;
+                }
+                offset += 8;
+            } else if (flow->protocol == IPPROTO_AH) {
+                offset += (ext[1] + 2) * 4;
+            } else {
+                offset += (ext[1] + 1) * 8;
+            }
+            flow->protocol = ext[0];
+            if (offset > end)
+                return ENGWIZ_MALFORMED;
+        }
+        if (engwiz_extension(flow->protocol))
+            return ENGWIZ_UNSUPPORTED;
+    } else {
+        return ENGWIZ_UNRELATED;
+    }
+
+    if (end > skb->len || offset > end)
+        return ENGWIZ_MALFORMED;
+    if (!udp_only && flow->protocol == IPPROTO_TCP) {
+        struct tcphdr tcp;
+        if (bpf_skb_load_bytes(skb, offset, &tcp, sizeof(tcp)) ||
+            tcp.doff < 5 || offset + tcp.doff * 4 > end)
+            return ENGWIZ_MALFORMED;
+        pkt->syn = tcp.syn && !tcp.ack;
+        flow->sport = tcp.source;
+        flow->dport = tcp.dest;
+    } else if (flow->protocol == IPPROTO_UDP) {
+        struct udphdr udp;
+        if (bpf_skb_load_bytes(skb, offset, &udp, sizeof(udp)))
+            return ENGWIZ_MALFORMED;
+        __u32 length = engwiz_length(skb, udp.len, end - offset);
+        if (length < sizeof(udp) || length > end - offset)
+            return ENGWIZ_MALFORMED;
+        flow->sport = udp.source;
+        flow->dport = udp.dest;
+    } else {
+        return ENGWIZ_UNRELATED;
+    }
+    return ENGWIZ_PARSED;
+}
+
+static __always_inline struct engwiz_flow engwiz_reverse(const struct engwiz_flow *flow)
+{
+    return (struct engwiz_flow){
+        .src = flow->dst, .dst = flow->src,
+        .sport = flow->dport, .dport = flow->sport,
+        .version = flow->version, .protocol = flow->protocol,
+    };
+}
+
+static __always_inline int engwiz_special(const struct engwiz_flow *flow)
+{
+    const __u8 *ip = flow->dst.bytes;
+    if (flow->version == 4)
+        return !ip[0] || ip[0] == 10 || ip[0] == 127 || ip[0] >= 224 ||
+               (ip[0] == 169 && ip[1] == 254) || (ip[0] == 172 && (ip[1] & 0xf0) == 16) ||
+               (ip[0] == 192 && ip[1] == 168);
+    __u8 high = 0;
+#pragma unroll
+    for (int i = 0; i < 15; i++)
+        high |= ip[i];
+    return ip[0] == 0xff || (ip[0] & 0xfe) == 0xfc ||
+           (ip[0] == 0xfe && (ip[1] & 0xc0) == 0x80) ||
+           !high;
+}
+
+static __always_inline struct engwiz_route engwiz_classify(const struct engwiz_flow *flow)
+{
+    struct engwiz_service key = { .port = bpf_ntohs(flow->dport), .protocol = flow->protocol };
+    struct engwiz_route *route = bpf_map_lookup_elem(&engwiz_services, &key);
+    if (!route) {
+        key.port = 0;
+        route = bpf_map_lookup_elem(&engwiz_services, &key);
+    }
+    if (!route && flow->version == 4) {
+        struct engwiz_cidr4 cidr = { .prefix = 32 };
+        __builtin_memcpy(cidr.bytes, &flow->dst, 4);
+        route = bpf_map_lookup_elem(&engwiz_v4, &cidr);
+    } else if (!route) {
+        struct engwiz_cidr6 cidr = { .prefix = 128 };
+        __builtin_memcpy(cidr.bytes, &flow->dst, 16);
+        route = bpf_map_lookup_elem(&engwiz_v6, &cidr);
+    }
+    if (route)
+        return *route;
+    return engwiz_cfg.fallback;
+}
+
+static __always_inline int engwiz_udp_reply(const struct engwiz_flow *flow, int observing)
+{
+    struct engwiz_flow reverse = engwiz_reverse(flow);
+    // A late direct or redirected reply must not become a new inbound initiator.
+    if (observing && (bpf_map_lookup_elem(&engwiz_routes, &reverse) ||
+                      bpf_map_lookup_elem(&engwiz_paths, &reverse)))
+        return 1;
+    __u64 now = bpf_ktime_get_ns();
+    __u64 *seen = bpf_map_lookup_elem(&engwiz_udp, &reverse);
+    if (seen && now - *seen < ENGWIZ_UDP_IDLE_NS)
+        return 1;
+    bpf_map_update_elem(&engwiz_udp, flow, &now, BPF_ANY);
+    return 0;
+}
+
+static __always_inline int engwiz_observe(struct __sk_buff *skb, int ethernet)
+{
+    struct engwiz_packet pkt = {};
+    if (engwiz_parse(skb, ethernet, &pkt, 1) == ENGWIZ_PARSED)
+        engwiz_udp_reply(&pkt.flow, 1);
+    return TCX_NEXT;
+}
+
+// A live peer socket, not an evictable userspace result, owns an established flow.
+static __always_inline int engwiz_peer_tcp(struct __sk_buff *skb, const struct engwiz_flow *flow)
+{
+    struct bpf_sock_tuple tuple = {};
+    struct bpf_sock *sk;
+    if (flow->version == 4) {
+        __builtin_memcpy(&tuple.ipv4.saddr, &flow->src, 4);
+        __builtin_memcpy(&tuple.ipv4.daddr, &flow->dst, 4);
+        tuple.ipv4.sport = flow->sport;
+        tuple.ipv4.dport = flow->dport;
+        sk = bpf_skc_lookup_tcp(skb, &tuple, sizeof(tuple.ipv4), engwiz_cfg.peer_nsid, 0);
+    } else {
+        __builtin_memcpy(tuple.ipv6.saddr, &flow->src, 16);
+        __builtin_memcpy(tuple.ipv6.daddr, &flow->dst, 16);
+        tuple.ipv6.sport = flow->sport;
+        tuple.ipv6.dport = flow->dport;
+        sk = bpf_skc_lookup_tcp(skb, &tuple, sizeof(tuple.ipv6), engwiz_cfg.peer_nsid, 0);
+    }
+    if (!sk)
+        return 0;
+    int connected = sk->state != BPF_TCP_LISTEN;
+    bpf_sk_release(sk);
+    return connected;
+}
+
+static __always_inline int engwiz_route_packet(struct __sk_buff *skb, int local, int ethernet)
+{
+    struct engwiz_packet pkt = {};
+    struct engwiz_flow *flow = &pkt.flow;
+    if (skb->pkt_type == PACKET_BROADCAST || skb->pkt_type == PACKET_MULTICAST)
+        return TCX_NEXT;
+    enum engwiz_parse_result result = engwiz_parse(skb, ethernet, &pkt, 0);
+    if (result == ENGWIZ_UNRELATED)
+        return TCX_NEXT;
+    if (result == ENGWIZ_MALFORMED)
+        return TCX_DROP;
+    struct engwiz_address dst = { .ip = flow->dst, .version = flow->version };
+    if (engwiz_special(flow) || bpf_map_lookup_elem(&engwiz_local, &dst))
+        return TCX_NEXT;
+    // TCX precedes reassembly. Do not forward an unclassifiable fragment as direct.
+    if (result == ENGWIZ_UNSUPPORTED)
+        return TCX_DROP;
+
+    struct engwiz_route route;
+    if (flow->protocol == IPPROTO_TCP && !pkt.syn) {
+        struct engwiz_route *cached = bpf_map_lookup_elem(&engwiz_routes, flow);
+        if (cached) {
+            route = *cached;
+        } else {
+            if (!engwiz_peer_tcp(skb, flow))
+                return TCX_NEXT;
+            const struct engwiz_path *path = bpf_map_lookup_elem(&engwiz_paths, flow);
+            // The peer owns this connection even if both LRUs lost its original decision.
+            route = path ? path->route : (struct engwiz_route){ .action = ENGWIZ_PROXY };
+            if (bpf_map_update_elem(&engwiz_routes, flow, &route, BPF_ANY))
+                return TCX_DROP;
+        }
+    } else {
+        if (flow->protocol == IPPROTO_UDP && engwiz_udp_reply(flow, 0))
+            return TCX_NEXT;
+        route = engwiz_classify(flow);
+        if (bpf_map_update_elem(&engwiz_routes, flow, &route, BPF_ANY) && route.action == ENGWIZ_PROXY)
+            return TCX_DROP;
+    }
+    if (route.action == ENGWIZ_DIRECT) {
+        if (route.mark)
+            skb->mark = route.mark;
+        return TCX_NEXT;
+    }
+    if (route.action != ENGWIZ_PROXY)
+        return TCX_DROP;
+
+    struct engwiz_path path = {
+        .route = route, .ifindex = skb->ifindex, .local = local, .ethernet = ethernet,
+    };
+    if (ethernet) {
+        struct ethhdr eth;
+        if (bpf_skb_load_bytes(skb, 0, &eth, sizeof(eth)))
+            return TCX_DROP;
+        __builtin_memcpy(path.src, eth.h_source, ETH_ALEN);
+        __builtin_memcpy(path.dst, eth.h_dest, ETH_ALEN);
+    } else if (bpf_skb_change_head(skb, ETH_HLEN, 0)) {
+        return TCX_DROP;
+    }
+    struct ethhdr internal = { .h_proto = skb->protocol };
+    __builtin_memcpy(internal.h_dest, engwiz_peer_mac, ETH_ALEN);
+    __builtin_memcpy(internal.h_source, engwiz_host_mac, ETH_ALEN);
+    if (bpf_skb_store_bytes(skb, 0, &internal, sizeof(internal), 0) ||
+        bpf_map_update_elem(&engwiz_paths, flow, &path, BPF_ANY))
+        return TCX_DROP;
+    skb->mark = engwiz_cfg.proxy_mark;
+    return bpf_redirect(engwiz_cfg.host_index, 0);
+}
+
+SEC("tcx/ingress")
+int lan_ingress(struct __sk_buff *skb)
+{
+    if (skb->ifindex == engwiz_cfg.wan_index)
+        return engwiz_observe(skb, engwiz_cfg.wan_l2);
+    return engwiz_route_packet(skb, 0, engwiz_cfg.lan_l2);
+}
+
+SEC("tcx/egress")
+int wan_egress(struct __sk_buff *skb)
+{
+    if (skb->ifindex == engwiz_cfg.lan_index)
+        return engwiz_observe(skb, engwiz_cfg.lan_l2);
+    if (skb->ingress_ifindex || skb->mark == engwiz_cfg.bypass_mark)
+        return TCX_NEXT;
+    return engwiz_route_packet(skb, 1, engwiz_cfg.wan_l2);
+}
+
+static __always_inline int engwiz_mac(const __u8 *mac, const __u8 *expected)
+{
+    __u8 diff = 0;
+#pragma unroll
+    for (int i = 0; i < ETH_ALEN; i++)
+        diff |= mac[i] ^ expected[i];
+    return !diff;
+}
+
+SEC("tcx/ingress")
+int peer_ingress(struct __sk_buff *skb)
+{
+    // veth scrubs marks across namespaces; validate the private L2 tag and flow too.
+    struct ethhdr eth;
+    struct engwiz_packet pkt = {};
+    if (skb->ifindex != engwiz_cfg.peer_index ||
+        (engwiz_cfg.netkit && skb->mark != engwiz_cfg.proxy_mark) ||
+        bpf_skb_load_bytes(skb, 0, &eth, sizeof(eth)) ||
+        !engwiz_mac(eth.h_source, engwiz_host_mac) || !engwiz_mac(eth.h_dest, engwiz_peer_mac) ||
+        engwiz_parse(skb, 1, &pkt, 0) != ENGWIZ_PARSED || !bpf_map_lookup_elem(&engwiz_paths, &pkt.flow))
+        return TCX_DROP;
+    skb->mark = engwiz_cfg.proxy_mark;
+    if (pkt.flow.protocol == IPPROTO_TCP && !pkt.syn)
+        return TCX_PASS;
+    __u32 slot = pkt.syn ? ENGWIZ_TCP : ENGWIZ_UDP;
+    struct bpf_sock *sk = bpf_map_lookup_elem(&engwiz_sockets, &slot);
+    if (!sk)
+        return TCX_DROP;
+    long result = bpf_sk_assign(skb, sk, 0);
+    bpf_sk_release(sk);
+    return result ? TCX_DROP : TCX_PASS;
+}
+
+SEC("tcx/ingress")
+int host_ingress(struct __sk_buff *skb)
+{
+    struct engwiz_packet pkt = {};
+    if (engwiz_parse(skb, 1, &pkt, 0) != ENGWIZ_PARSED)
+        return TCX_DROP;
+    struct engwiz_flow key = engwiz_reverse(&pkt.flow);
+    struct engwiz_path *path = bpf_map_lookup_elem(&engwiz_paths, &key);
+    if (!path)
+        return TCX_DROP;
+    // bpf_redirect strips Ethernet for devices without a MAC header.
+    if (path->ethernet) {
+        __u8 macs[12];
+        __builtin_memcpy(macs, path->src, ETH_ALEN);
+        __builtin_memcpy(macs + ETH_ALEN, path->dst, ETH_ALEN);
+        if (bpf_skb_store_bytes(skb, 0, macs, sizeof(macs), 0))
+            return TCX_DROP;
+    }
+    skb->mark = 0;
+    return bpf_redirect(path->ifindex, path->local ? BPF_F_INGRESS : 0);
+}
