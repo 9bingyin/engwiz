@@ -53,22 +53,28 @@ pub fn main(init: std.process.Init) !u8 {
     const linux = std.os.linux;
     const signal_fd = try std.posix.signalfd(-1, &signals, linux.SFD.CLOEXEC);
     defer _ = linux.close(signal_fd);
+    // Bootstrap the system resolver before installing WAN interception.
+    var dns = try engwiz.dns.Service.init(init.io, init.gpa, &config);
     const net = try engwiz.network.Network.init(init.io, g.lan, g.wan, config.link_mode);
     defer net.deinit(init.io);
     var controller = try engwiz.Controller.init(init.gpa, &net, &config.policy);
     defer controller.deinit();
+    try dns.start(&controller);
+    defer dns.stop();
     std.log.info("TCX active: LAN={s} WAN={s} link={s} fallback={t}", .{
         g.lan orelse "-", g.wan orelse "-", if (net.netkit) "netkit" else "veth", config.policy.fallback.action,
     });
     var fds = [_]linux.pollfd{
         .{ .fd = signal_fd, .events = linux.POLL.IN },
         .{ .fd = controller.address_fd, .events = linux.POLL.IN },
+        .{ .fd = dns.server.failureFd(), .events = linux.POLL.IN },
     };
     var retry = false;
     while (true) {
         // A failed refresh may have already drained the only address notification.
         _ = try std.posix.poll(&fds, if (retry) std.time.ms_per_s else -1);
         if (fds[0].revents != 0) return 0;
+        if (fds[2].revents != 0) return 1;
         controller.refreshAddresses() catch |err| {
             if (!retry) std.log.warn("refresh local addresses: {t}; retrying", .{err});
             retry = true;

@@ -55,21 +55,24 @@ fn install(self: *const Controller, policy: *const Policy) !void {
     const v4 = try self.map("engwiz_v4");
     const v6 = try self.map("engwiz_v6");
     for (policy.prefixes.items) |p| {
-        if (!p.needsInstall(policy.prefixes.items)) continue;
+        if (!p.needsInstall(policy)) continue;
+        const value: abi.Projection = .{ .bits = p.hits.bits, .skip = @intFromBool(p.hits.skip) };
         if (p.base.version == 4) {
             const key: abi.Cidr4 = .{ .prefix = p.len, .bytes = p.base.ip.bytes[0..4].* };
-            try updateMap(v4, key, p.hits.bits);
+            try updateMap(v4, key, value);
         } else {
             const key: abi.Cidr6 = .{ .prefix = p.len, .bytes = p.base.ip.bytes };
-            try updateMap(v6, key, p.hits.bits);
+            try updateMap(v6, key, value);
         }
     }
 }
 
-pub fn putDomain(self: *const Controller, address: abi.Address, bitmap: abi.Bitmap) !void {
-    const domains = try self.map("engwiz_domains");
-    if (bitmap.first() == null) return deleteAddress(domains, address);
-    try updateMap(domains, address, bitmap);
+pub fn putDomain(self: *const Controller, address: abi.Address, projection: abi.Projection) !void {
+    try self.update("engwiz_domains", address, projection);
+}
+
+pub fn deleteDomain(self: *const Controller, address: abi.Address) !void {
+    try deleteAddress(try self.map("engwiz_domains"), address);
 }
 
 pub fn lookup(self: *const Controller, flow: abi.Flow) !?abi.Route {
@@ -185,7 +188,7 @@ pub fn init(gpa: std.mem.Allocator, net: *const Network, policy: *const Policy) 
     var v4: u32 = 0;
     var v6: u32 = 0;
     for (policy.prefixes.items) |p| {
-        if (!p.needsInstall(policy.prefixes.items)) continue;
+        if (!p.needsInstall(policy)) continue;
         if (p.base.version == 4) v4 += 1 else v6 += 1;
     }
     try errors.check(c.bpf_map__set_max_entries(try self.map("engwiz_v4"), @max(1, v4)));
@@ -229,10 +232,10 @@ test "libbpf opens embedded BTF and recognizes TCX hooks and maps" {
         .{ "engwiz_paths", c.BPF_MAP_TYPE_LRU_HASH, abi.Flow, abi.Path },
         .{ "engwiz_udp", c.BPF_MAP_TYPE_LRU_HASH, abi.Flow, u64 },
         .{ "engwiz_local", c.BPF_MAP_TYPE_HASH, abi.Address, u8 },
-        .{ "engwiz_v4", c.BPF_MAP_TYPE_LPM_TRIE, abi.Cidr4, abi.Bitmap },
-        .{ "engwiz_v6", c.BPF_MAP_TYPE_LPM_TRIE, abi.Cidr6, abi.Bitmap },
-        .{ "engwiz_services", c.BPF_MAP_TYPE_HASH, abi.Service, abi.Bitmap },
-        .{ "engwiz_domains", c.BPF_MAP_TYPE_HASH, abi.Address, abi.Bitmap },
+        .{ "engwiz_v4", c.BPF_MAP_TYPE_LPM_TRIE, abi.Cidr4, abi.Projection },
+        .{ "engwiz_v6", c.BPF_MAP_TYPE_LPM_TRIE, abi.Cidr6, abi.Projection },
+        .{ "engwiz_services", c.BPF_MAP_TYPE_HASH, abi.Service, abi.ServiceRules },
+        .{ "engwiz_domains", c.BPF_MAP_TYPE_HASH, abi.Address, abi.Projection },
         .{ "engwiz_actions", c.BPF_MAP_TYPE_ARRAY, u32, abi.Route },
         .{ ".rodata.cfg", c.BPF_MAP_TYPE_ARRAY, u32, abi.Config },
     }) |entry| {

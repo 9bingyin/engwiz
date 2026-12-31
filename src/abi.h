@@ -29,6 +29,19 @@ struct engwiz_bitmap {
     __u64 words[ENGWIZ_WORDS];
 };
 
+#define ENGWIZ_NO_CONFLICT (ENGWIZ_WORDS * 64)
+struct engwiz_projection {
+    struct engwiz_bitmap bits;
+    __u32 conflict_slot, skip;
+};
+
+struct engwiz_service_rules {
+    struct engwiz_bitmap bits;
+    __u32 protocol_slot, domain_slot;
+};
+
+#define ENGWIZ_DOMAIN_CAPACITY (2 * 1024 * 1024 / (sizeof(struct engwiz_address) + sizeof(struct engwiz_projection)))
+
 struct engwiz_route {
     __u32 action, outbound, mark;
 };

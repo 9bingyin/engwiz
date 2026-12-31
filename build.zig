@@ -50,8 +50,12 @@ pub fn build(b: *std.Build) void {
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.addPassthruArgs();
     b.step("run", "Run Engwiz").dependOn(&run_cmd.step);
-    const tests = b.addTest(.{ .root_module = mod });
-    b.step("test", "Run data plane tests").dependOn(&b.addRunArtifact(tests).step);
+    const filters = b.option([]const []const u8, "test-filter", "Select tests by name") orelse &.{};
+    const tests = b.addTest(.{ .root_module = mod, .filters = filters });
+    b.step("test", "Run unit tests").dependOn(&b.addRunArtifact(tests).step);
+    // Zig 0.17.1's native x86 backend emits no coverage PCs for --fuzz.
+    const fuzz = b.addTest(.{ .root_module = mod, .filters = filters, .use_llvm = true });
+    b.step("fuzz", "Run instrumented tests with --fuzz").dependOn(&b.addRunArtifact(fuzz).step);
 
     const suite = b.addExecutable(.{
         .name = "engwiz-integration",

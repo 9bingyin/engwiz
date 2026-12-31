@@ -49,6 +49,30 @@ pub const Bitmap = extern struct {
     }
 };
 
+pub const Projection = extern struct {
+    bits: Bitmap = .{},
+    conflict_slot: u32 = c.ENGWIZ_NO_CONFLICT,
+    skip: u32 = 0,
+
+    pub fn pending(self: Projection) bool {
+        return self.conflict_slot < Bitmap.capacity;
+    }
+};
+
+pub const domain_capacity = c.ENGWIZ_DOMAIN_CAPACITY;
+
+pub const ServiceRules = extern struct {
+    bits: Bitmap = .{},
+    protocol_slot: u32 = Bitmap.capacity,
+    domain_slot: u32 = Bitmap.capacity,
+
+    pub fn merge(self: *ServiceRules, other: ServiceRules) void {
+        self.bits.merge(other.bits);
+        self.protocol_slot = @min(self.protocol_slot, other.protocol_slot);
+        self.domain_slot = @min(self.domain_slot, other.domain_slot);
+    }
+};
+
 pub const Route = extern struct {
     action: Action = .direct,
     outbound: u32 = 0,
@@ -90,6 +114,8 @@ test "C and Zig map and rodata layouts" {
     try checkLayout(Flow, c.struct_engwiz_flow);
     try checkLayout(Path, c.struct_engwiz_path);
     try checkLayout(Bitmap, c.struct_engwiz_bitmap);
+    try checkLayout(Projection, c.struct_engwiz_projection);
+    try checkLayout(ServiceRules, c.struct_engwiz_service_rules);
     try checkLayout(Route, c.struct_engwiz_route);
     try checkLayout(Cidr4, c.struct_engwiz_cidr4);
     try checkLayout(Cidr6, c.struct_engwiz_cidr6);

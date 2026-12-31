@@ -15,6 +15,16 @@ pub fn fromErrno(code: linux.E) anyerror {
     return error.UnknownErrno;
 }
 
+pub const Warning = struct {
+    next: std.atomic.Value(i64) = .init(0),
+
+    pub fn log(self: *Warning, now_ms: i64, comptime operation: []const u8, err: anyerror) void {
+        const next = self.next.load(.monotonic);
+        if (now_ms < next or self.next.cmpxchgStrong(next, now_ms + std.time.ms_per_s, .monotonic, .monotonic) != null) return;
+        std.log.warn(operation ++ ": {t}", .{err});
+    }
+};
+
 pub fn last() anyerror {
     return fromErrno(std.c.errno(@as(c_int, -1)));
 }

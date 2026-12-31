@@ -3,6 +3,8 @@ const c = @import("c");
 const abi = @import("abi.zig");
 const Allocator = std.mem.Allocator;
 const Bitmap = abi.Bitmap;
+const sniff = @import("sniff.zig");
+pub const Protocol = sniff.Protocol;
 const Address = abi.Address;
 const Map = std.array_hash_map;
 
@@ -13,6 +15,35 @@ pub const Match = struct {
     pub fn merge(self: *Match, other: Match) void {
         self.bits.merge(other.bits);
         self.skip = self.skip or other.skip;
+    }
+};
+
+pub const DomainSet = struct {
+    hits: Match = .{},
+    earliest: usize = Bitmap.capacity,
+    latest: usize = 0,
+    route: ?abi.Route = null,
+    conflict: bool = false,
+
+    pub fn add(self: *DomainSet, policy: *const Policy, hits: Match) void {
+        const slot = hits.bits.first() orelse policy.actions.items.len;
+        const route = if (slot == policy.actions.items.len) policy.fallback else policy.actions.items[slot];
+        if (self.route) |prev| {
+            if (!std.meta.eql(prev, route)) self.conflict = true;
+        } else self.route = route;
+        self.earliest = @min(self.earliest, slot);
+        self.latest = @max(self.latest, slot);
+        self.hits.merge(hits);
+    }
+
+    pub fn projection(self: DomainSet, policy: *const Policy) abi.Projection {
+        var result: abi.Projection = .{ .bits = self.hits.bits };
+        if (policy.sniffers.len == 0) return result;
+        result.skip = @intFromBool(self.hits.skip);
+        if (!self.hits.skip and policy.domain_slot < Bitmap.capacity and
+            (self.conflict or policy.separatesDomains(self.earliest, self.latest)))
+            result.conflict_slot = @intCast(self.earliest);
+        return result;
     }
 };
 
@@ -34,10 +65,10 @@ const Prefix = struct {
         };
     }
 
-    pub fn needsInstall(self: Prefix, prefixes: []const Prefix) bool {
-        if (self.hits.bits.first() == null) return false;
-        const parent = self.parent orelse return true;
-        return !std.meta.eql(self.hits.bits, prefixes[parent].hits.bits);
+    pub fn needsInstall(self: Prefix, policy: *const Policy) bool {
+        const parent = if (self.parent) |i| policy.prefixes.items[i].hits else Match{};
+        return !std.meta.eql(self.hits.bits, parent.bits) or
+            (policy.sniffers.len != 0 and self.hits.skip != parent.skip);
     }
 
     fn contains(self: Prefix, ip: Address) bool {
@@ -49,7 +80,7 @@ const Prefix = struct {
 
 pub const DomainKind = enum { exact, suffix, keyword, regex };
 
-fn domainName(kind: DomainKind, raw: []const u8) ![]const u8 {
+pub fn domainName(kind: DomainKind, raw: []const u8) ![]const u8 {
     var name = raw;
     if (kind == .suffix and std.mem.startsWith(u8, name, ".")) name = name[1..];
     if (std.mem.endsWith(u8, name, ".")) name = name[0 .. name.len - 1];
@@ -109,7 +140,12 @@ pub const Policy = struct {
     actions: std.ArrayList(abi.Route) = .empty,
     fallback: abi.Route,
     prefixes: std.ArrayList(Prefix) = .empty,
-    services: Map.Auto(abi.Service, Bitmap) = .empty,
+    services: Map.Auto(abi.Service, abi.ServiceRules) = .empty,
+    domain_slot: u32 = Bitmap.capacity,
+    sniffers: []const sniff.Entry = &.{},
+    protocols: std.EnumArray(Protocol, Bitmap) = .initFill(.{}),
+    domains: Bitmap = .{},
+    non_domain: Bitmap = .{},
     exact: Map.String(Match) = .empty,
     suffix: Map.String(Match) = .empty,
     edges: Map.Auto(u64, u32) = .empty,
@@ -124,8 +160,27 @@ pub const Policy = struct {
         self.regexes = .empty;
     }
 
+    fn unknownDomainSlot(self: *const Policy) u32 {
+        const first = self.domains.first() orelse return Bitmap.capacity;
+        for (self.actions.items[first..]) |route| {
+            if (!std.meta.eql(route, self.fallback)) return @intCast(first);
+        }
+        return Bitmap.capacity;
+    }
+
+    // Equal domain actions can straddle a higher-priority IP, service or protocol rule.
+    fn separatesDomains(self: *const Policy, first: usize, last: usize) bool {
+        if (first >= last) return false;
+        for (first + 1..last) |i| {
+            if (self.non_domain.words[i / 64] & (@as(u64, 1) << @intCast(i % 64)) == 0) continue;
+            if (!std.meta.eql(self.actions.items[i], self.actions.items[first])) return true;
+        }
+        return false;
+    }
+
     pub fn usesProxy(self: *const Policy) bool {
-        if (self.fallback.action == .proxy) return true;
+        if (self.fallback.action == .proxy or self.domain_slot < Bitmap.capacity) return true;
+        for (self.sniffers) |entry| if (self.protocols.get(entry.protocol).first() != null) return true;
         for (self.actions.items) |route| if (route.action == .proxy) return true;
         return false;
     }
@@ -139,8 +194,33 @@ pub const Policy = struct {
     }
 
     pub fn addService(self: *Policy, arena: Allocator, protocol: u8, port: u16, bits: Bitmap) !void {
-        const entry = try self.services.getOrPutValue(arena, .{ .protocol = protocol, .port = port }, .{});
-        entry.value_ptr.merge(bits);
+        self.non_domain.merge(bits);
+        (try self.service(arena, protocol, port)).bits.merge(bits);
+    }
+
+    fn service(self: *Policy, arena: Allocator, l4: u8, port: u16) !*abi.ServiceRules {
+        return (try self.services.getOrPutValue(arena, .{ .protocol = l4, .port = port }, .{})).value_ptr;
+    }
+
+    pub fn compileProtocols(self: *Policy, arena: Allocator) !void {
+        const unknown = self.unknownDomainSlot();
+        for (self.sniffers) |entry| {
+            const protocol: u32 = @intCast(self.protocols.get(entry.protocol).first() orelse Bitmap.capacity);
+            const domain = if (entry.protocol.hasDomain()) unknown else Bitmap.capacity;
+            if (protocol == Bitmap.capacity and domain == Bitmap.capacity) continue;
+            if (protocol < Bitmap.capacity) self.non_domain.merge(Bitmap.single(protocol));
+            self.domain_slot = @min(self.domain_slot, domain);
+            for ([_]u8{ std.os.linux.IPPROTO.TCP, std.os.linux.IPPROTO.UDP }) |l4| {
+                if (!entry.protocol.supports(l4)) continue;
+                const ranges = if (entry.ports.len == 0) &[_]sniff.PortRange{.{ .first = 0, .last = 0 }} else entry.ports;
+                for (ranges) |range| {
+                    for (range.first..@as(usize, range.last) + 1) |port| {
+                        const value = try self.service(arena, l4, @intCast(port));
+                        value.merge(.{ .protocol_slot = protocol, .domain_slot = domain });
+                    }
+                }
+            }
+        }
     }
 
     pub fn addPrefix(self: *Policy, arena: Allocator, bytes: []const u8, len: u64, hits: Match) !void {
@@ -149,6 +229,7 @@ pub const Policy = struct {
         const whole = len / 8;
         @memcpy(base.ip.bytes[0..whole], bytes[0..whole]);
         if (len % 8 != 0) base.ip.bytes[whole] = bytes[whole] & (@as(u8, 0xff) << @intCast(8 - len % 8));
+        self.non_domain.merge(hits.bits);
         try self.prefixes.append(arena, .{ .base = base, .len = @intCast(len), .hits = hits });
     }
 
@@ -193,6 +274,7 @@ pub const Policy = struct {
     }
 
     pub fn addDomain(self: *Policy, arena: Allocator, kind: DomainKind, raw: []const u8, hits: Match) !void {
+        self.domains.merge(hits.bits);
         if (kind == .regex) {
             if (self.regexes.getPtr(raw)) |re| return re.hits.merge(hits);
             if (self.scratch == null) self.scratch = try RegexScratch.init(arena);
@@ -221,9 +303,10 @@ pub const Policy = struct {
         }
     }
 
-    fn domainHits(self: *const Policy, host: []const u8) !Match {
-        var buf: [std.Io.net.HostName.max_len]u8 = undefined;
-        if (host.len > buf.len) return .{};
+    pub fn domainHits(self: *const Policy, host: []const u8) !Match {
+        if (host.len > std.Io.net.HostName.max_len) return .{};
+        // PCRE2 JIT may read a full SIMD lane past a short subject.
+        var buf: [256]u8 align(32) = @splat(0);
         const name = std.ascii.lowerString(&buf, std.mem.trimEnd(u8, host, "."));
         var result = self.exact.get(name) orelse Match{};
         for (name, 0..) |_, i| {
@@ -269,12 +352,42 @@ pub const Policy = struct {
         return self.matchIp(ip).skip or (if (host) |name| (try self.domainHits(name)).skip else false);
     }
 
-    pub fn matchRoute(self: *const Policy, host: ?[]const u8, ip: Address, protocol: u8, port: u16) !abi.Route {
-        var bits = self.matchIp(ip).bits;
-        if (host) |name| bits.merge(try self.matchDomain(name));
+    fn serviceRules(self: *const Policy, l4: u8, port: u16) abi.ServiceRules {
+        var rules: abi.ServiceRules = .{};
         for ([_]u16{ port, 0 }) |p| {
-            if (self.services.get(.{ .protocol = protocol, .port = p })) |service| bits.merge(service);
+            if (self.services.get(.{ .protocol = l4, .port = p })) |value| rules.merge(value);
         }
+        return rules;
+    }
+
+    pub fn shouldSniff(self: *const Policy, host: ?[]const u8, projection: ?abi.Projection, ip: Address, l4: u8, port: u16) !bool {
+        const rules = self.serviceRules(l4, port);
+        var pending = rules.protocol_slot;
+        if (host == null and rules.domain_slot < Bitmap.capacity) {
+            pending = @min(pending, if (projection) |p| p.conflict_slot else rules.domain_slot);
+        }
+        if (pending == Bitmap.capacity) return false;
+        var known = self.matchIp(ip);
+        known.bits.merge(rules.bits);
+        if (known.skip or (known.bits.first() orelse Bitmap.capacity) <= pending) return false;
+        if (host) |name| {
+            known.merge(try self.domainHits(name));
+        } else if (projection) |p| {
+            if (p.skip != 0) return false;
+            if (!p.pending() or rules.domain_slot == Bitmap.capacity) known.bits.merge(p.bits);
+        }
+        return !known.skip and pending < (known.bits.first() orelse Bitmap.capacity);
+    }
+
+    pub fn decision(self: *const Policy, bits: Bitmap) abi.Route {
         return if (bits.first()) |i| self.actions.items[i] else self.fallback;
+    }
+
+    pub fn matchRoute(self: *const Policy, host: ?[]const u8, ip: Address, l4: u8, port: u16, detected_protocol: ?Protocol) !abi.Route {
+        var bits = self.matchIp(ip).bits;
+        bits.merge(self.serviceRules(l4, port).bits);
+        if (host) |name| bits.merge(try self.matchDomain(name));
+        if (detected_protocol) |protocol| bits.merge(self.protocols.get(protocol));
+        return self.decision(bits);
     }
 };

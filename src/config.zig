@@ -1,6 +1,8 @@
 const std = @import("std");
 const abi = @import("abi.zig");
 const routing = @import("routing.zig");
+const sniff = @import("sniff.zig");
+const wire = @import("dns_wire.zig");
 const geo = @import("geodata.zig");
 const Text = []const u8;
 const Arena = std.heap.ArenaAllocator;
@@ -50,6 +52,7 @@ const RawSettings = struct {
     sniffing: struct {
         enable: bool = false,
         timeout_ms: Scalar(u32) = .{ .value = 30 },
+        protocols: []const String = &.{},
         skip: []const String = &.{},
     } = .{},
     route: struct { rules: []const String },
@@ -73,11 +76,16 @@ const RawSettings = struct {
             .dns = if (raw.dns) |dns| .{
                 .listen = try strings(a, dns.listen),
                 .upstream = dns.upstream.value,
-                .reject_qtypes = try strings(a, dns.reject_qtypes),
+                .reject_qtypes = blk: {
+                    const codes = try a.alloc(u16, dns.reject_qtypes.len);
+                    for (codes, dns.reject_qtypes) |*code, q| code.* = wire.qtype(q.value) orelse return error.InvalidQueryType;
+                    break :blk codes;
+                },
             } else null,
             .sniffing = .{
                 .enable = raw.sniffing.enable,
                 .timeout_ms = raw.sniffing.timeout_ms.value,
+                .protocols = try parseProtocols(a, raw.sniffing.protocols),
                 .skip = try strings(a, raw.sniffing.skip),
             },
             .route = .{ .rules = try strings(a, raw.route.rules) },
@@ -111,9 +119,9 @@ pub const Outbound = struct {
 
 pub const Settings = struct {
     gateway: Gateway,
-    dns: ?struct { listen: []const Text, upstream: Text, reject_qtypes: []const Text },
+    dns: ?struct { listen: []const Text, upstream: Text, reject_qtypes: []const u16 },
     outbounds: std.array_hash_map.String(Outbound) = .empty,
-    sniffing: struct { enable: bool, timeout_ms: u32, skip: []const Text },
+    sniffing: struct { enable: bool, timeout_ms: u32, protocols: []const sniff.Entry, skip: []const Text },
     route: struct { rules: []const Text },
 
     fn target(self: *const Settings, name: Text) !abi.Route {
@@ -148,11 +156,8 @@ pub const Settings = struct {
             if (dns.listen.len == 0) return error.MissingDnsListener;
             for (dns.listen) |addr| _ = try DnsEndpoint.parse(addr, .listen);
             _ = try DnsEndpoint.parse(dns.upstream, .upstream);
-            for (dns.reject_qtypes) |q| {
-                const Type = enum { A, NS, CNAME, SOA, PTR, MX, TXT, AAAA, SRV, NAPTR, DNAME, DS, RRSIG, DNSKEY, TLSA, SVCB, HTTPS, ANY, CAA };
-                if (std.meta.stringToEnum(Type, q) == null) return error.InvalidQueryType;
-            }
         }
+        if (self.sniffing.enable and self.sniffing.protocols.len == 0) return error.MissingSniffProtocols;
         if (self.sniffing.timeout_ms == 0) return error.InvalidTimeout;
     }
 };
@@ -161,6 +166,16 @@ pub const Config = struct {
     settings: Settings,
     link_mode: @import("network.zig").LinkMode,
     policy: routing.Policy,
+
+    pub fn beginSniff(self: *const Config, host: ?Text, projection: ?abi.Projection, ip: abi.Address, l4: u8, port: u16, now_ms: i64) !?sniff.Session {
+        if (!try self.policy.shouldSniff(host, projection, ip, l4, port)) return null;
+        return .{
+            .entries = self.policy.sniffers,
+            .l4 = l4,
+            .port = port,
+            .deadline_ms = now_ms +| self.settings.sniffing.timeout_ms,
+        };
+    }
 
     pub fn deinit(self: *Config) void {
         self.policy.deinit();
@@ -238,12 +253,35 @@ fn stripJsonc(data: []u8) !void {
     }
 }
 
-const Condition = enum { DOMAIN, @"DOMAIN-SUFFIX", @"DOMAIN-KEYWORD", @"DOMAIN-REGEX", GEOSITE, @"IP-CIDR", @"IP-CIDR6", GEOIP, @"DST-PORT", NETWORK, MATCH };
+const Condition = enum { DOMAIN, @"DOMAIN-SUFFIX", @"DOMAIN-KEYWORD", @"DOMAIN-REGEX", GEOSITE, @"IP-CIDR", @"IP-CIDR6", GEOIP, @"DST-PORT", NETWORK, PROTOCOL, MATCH };
 
 fn column(raw: Text) !Text {
     const value = std.mem.trim(u8, raw, " \t");
     if (value.len == 0 or std.mem.findAny(u8, value, "\r\n\x00") != null) return error.InvalidColumn;
     return value;
+}
+
+fn portRange(value: Text) !sniff.PortRange {
+    const pair = std.mem.cutScalar(u8, value, '-');
+    const first = try number(if (pair) |r| r[0] else value);
+    const last = if (pair) |r| try number(r[1]) else first;
+    if (first == 0 or first > last) return error.InvalidPort;
+    return .{ .first = first, .last = last };
+}
+
+fn parseProtocols(a: std.mem.Allocator, lines: []const String) ![]const sniff.Entry {
+    var seen: std.EnumSet(sniff.Protocol) = .empty;
+    const entries = try a.alloc(sniff.Entry, lines.len);
+    for (lines, entries) |line, *entry| {
+        var columns = std.mem.splitScalar(u8, line.value, ',');
+        const protocol = std.meta.stringToEnum(sniff.Protocol, try column(columns.next().?)) orelse return error.InvalidProtocol;
+        if (seen.contains(protocol)) return error.DuplicateProtocol;
+        seen.insert(protocol);
+        const ranges = try a.alloc(sniff.PortRange, std.mem.countScalar(u8, line.value, ','));
+        for (ranges) |*range| range.* = portRange(try column(columns.next().?)) catch return error.InvalidPort;
+        entry.* = .{ .protocol = protocol, .ports = ranges };
+    }
+    return entries;
 }
 
 const RuleState = enum { route, matched, skip };
@@ -285,14 +323,19 @@ fn rule(arena: std.mem.Allocator, settings: *const Settings, policy: *routing.Po
         },
         .@"DST-PORT" => {
             if (skip) return error.InvalidSkip;
-            const range = std.mem.cutScalar(u8, value, '-');
-            const first = try number(if (range) |r| r[0] else value);
-            const last = if (range) |r| try number(r[1]) else first;
-            if (first == 0 or first > last) return error.InvalidPort;
-            for (first..@as(usize, last) + 1) |port| {
+            const range = try portRange(value);
+            for (range.first..@as(usize, range.last) + 1) |port| {
                 try policy.addService(arena, tcp, @intCast(port), hits.bits);
                 try policy.addService(arena, udp, @intCast(port), hits.bits);
             }
+        },
+        .PROTOCOL => {
+            if (skip) return error.InvalidSkip;
+            const protocol = std.meta.stringToEnum(sniff.Protocol, value) orelse return error.InvalidProtocol;
+            for (policy.sniffers) |entry| {
+                if (entry.protocol == protocol) break;
+            } else return error.ProtocolNotEnabled;
+            policy.protocols.getPtr(protocol).merge(hits.bits);
         },
         .NETWORK => {
             if (skip) return error.InvalidSkip;
@@ -326,7 +369,10 @@ fn parseBuffer(arena: *Arena, io: std.Io, path: Text, data: []u8) !Config {
     const settings = try raw.decode(a);
     try settings.validate();
     const link_mode = std.meta.stringToEnum(@import("network.zig").LinkMode, settings.gateway.link) orelse return error.InvalidLinkMode;
-    var policy: routing.Policy = .{ .fallback = undefined };
+    var policy: routing.Policy = .{
+        .fallback = undefined,
+        .sniffers = if (settings.sniffing.enable) settings.sniffing.protocols else &.{},
+    };
     errdefer policy.deinit();
     var sources: geo.Sources = .{};
     for ([_][]const Text{ settings.route.rules, settings.sniffing.skip }, [_]RuleState{ .route, .skip }) |lines, initial| {
@@ -340,6 +386,7 @@ fn parseBuffer(arena: *Arena, io: std.Io, path: Text, data: []u8) !Config {
     const dir = std.fs.path.dirname(path) orelse ".";
     try sources.ip.load(arena, io, dir, settings.gateway.geoip, &policy);
     try sources.site.load(arena, io, dir, settings.gateway.geosite, &policy);
+    try policy.compileProtocols(a);
     policy.finish();
     return .{ .settings = settings, .link_mode = link_mode, .policy = policy };
 }

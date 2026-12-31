@@ -167,7 +167,7 @@ const Gateway = struct {
         const service = self.rules.services.get(.{ .protocol = key.protocol, .port = std.mem.bigToNative(u16, key.dport) }) orelse return error.MissingService;
         // Evict the result alone after a rule change, then both LRUs.
         for ([_]abi.Action{ .direct, .direct, .block }, 0..) |action, i| {
-            try setAction(self.controller, service, .{ .action = action });
+            try setAction(self.controller, service.bits, .{ .action = action });
             try evict(self.controller, "engwiz_routes", key);
             if (i != 0) try evict(self.controller, "engwiz_paths", key);
             try send(tcp);
@@ -177,7 +177,7 @@ const Gateway = struct {
             try expect((try self.controller.lookup(key)).?.action == .proxy);
         }
 
-        try setAction(self.controller, service, proxy);
+        try setAction(self.controller, service.bits, proxy);
         try bulkTcp(tcp, server);
         try bulkTcp(server, tcp);
 
@@ -350,10 +350,10 @@ fn ordered(controller: *Controller, rules: *const Policy) !void {
     }) |case| {
         const dst: linux.sockaddr.in = .{ .addr = be(u32, case[0]), .port = be(u16, case[2]) };
         const addr: abi.Address = .{ .version = 4, .ip = address(dst) };
-        try controller.putDomain(addr, if (case[1]) |host| try rules.matchDomain(host) else .{});
+        try controller.putDomain(addr, .{ .bits = if (case[1]) |host| try rules.matchDomain(host) else .{} });
         frame[30..34].* = @bitCast(dst.addr);
         frame[36..38].* = @bitCast(dst.port);
-        const expected = try rules.matchRoute(case[1], addr, linux.IPPROTO.UDP, case[2]);
+        const expected = try rules.matchRoute(case[1], addr, linux.IPPROTO.UDP, case[2], null);
         try std.testing.expectEqual(case[3], expected.action);
         try verdict(controller, &frame, switch (expected.action) {
             .direct => c.TCX_NEXT,
@@ -370,15 +370,283 @@ fn ordered(controller: *Controller, rules: *const Policy) !void {
     v6[20] = linux.IPPROTO.UDP;
     v6[38..54].* = dst6.ip.bytes;
     v6[54..62].* = .{ 128, 1, 0, 53, 0, 8, 0, 0 };
-    try std.testing.expectEqual(.block, (try rules.matchRoute(null, dst6, linux.IPPROTO.UDP, 53)).action);
+    try std.testing.expectEqual(.block, (try rules.matchRoute(null, dst6, linux.IPPROTO.UDP, 53, null)).action);
     try verdict(controller, &v6, c.TCX_DROP, .{});
-    try controller.putDomain(dst6, try rules.matchDomain("later.test"));
+    try controller.putDomain(dst6, .{ .bits = try rules.matchDomain("later.test") });
     try verdict(controller, &v6, c.TCX_REDIRECT, .{});
-    try controller.putDomain(dst6, .{});
-    try controller.putDomain(dst6, .{});
+    try controller.deleteDomain(dst6);
+    try controller.deleteDomain(dst6);
     const domains = c.bpf_object__find_map_by_name(controller.object, "engwiz_domains") orelse return error.MissingMap;
-    var bits: abi.Bitmap = undefined;
-    try std.testing.expectError(error.ENOENT, check(c.bpf_map__lookup_elem(domains, &dst6, @sizeOf(abi.Address), &bits, @sizeOf(abi.Bitmap), 0)));
+    var bits: abi.Projection = undefined;
+    try std.testing.expectError(error.ENOENT, check(c.bpf_map__lookup_elem(domains, &dst6, @sizeOf(abi.Address), &bits, @sizeOf(abi.Projection), 0)));
+}
+
+fn dnsRead(fd: i32, tcp: bool, expected: []const u8, peer: ?*linux.sockaddr.in) !void {
+    var buf: [512]u8 = undefined;
+    var len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    var pos: usize = 0;
+    while (pos < expected.len) {
+        try readable(fd);
+        const n = linux.recvfrom(fd, buf[pos..].ptr, buf.len - pos, 0, @ptrCast(peer), if (peer != null) &len else null);
+        try check(n);
+        try expect(n != 0);
+        pos += n;
+        if (!tcp) break;
+    }
+    try std.testing.expectEqualSlices(u8, expected, buf[0..pos]);
+}
+
+fn dnsUpstream(tcp: bool) !i32 {
+    const kind: u32 = if (tcp) linux.SOCK.STREAM else linux.SOCK.DGRAM;
+    const upstream = try socket(linux.AF.INET, kind);
+    errdefer _ = linux.close(upstream);
+    const addr: linux.sockaddr.in = .{ .addr = be(u32, 0x7f000001), .port = be(u16, 5354) };
+    try std.posix.setsockopt(upstream, linux.SOL.SOCKET, linux.SO.REUSEADDR, std.mem.asBytes(&@as(i32, 1)));
+    try check(linux.bind(upstream, @ptrCast(&addr), @sizeOf(@TypeOf(addr))));
+    if (tcp) try check(linux.listen(upstream, 1));
+    return upstream;
+}
+
+fn dnsClient(tcp: bool) !i32 {
+    const client = try socket(if (tcp) linux.AF.INET6 else linux.AF.INET, if (tcp) linux.SOCK.STREAM else linux.SOCK.DGRAM);
+    errdefer _ = linux.close(client);
+    if (tcp) {
+        const v6: linux.sockaddr.in6 = .{ .port = be(u16, 5353), .addr = @as([15]u8, @splat(0)) ++ .{1}, .scope_id = 0, .flowinfo = 0 };
+        try check(linux.connect(client, &v6, @sizeOf(@TypeOf(v6))));
+    } else {
+        const v4: linux.sockaddr.in = .{ .addr = be(u32, 0x7f000001), .port = be(u16, 5353) };
+        try check(linux.connect(client, &v4, @sizeOf(@TypeOf(v4))));
+    }
+
+    return client;
+}
+
+const dns_request = "\x00\x18\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01a\x04test\x00\x00\x01\x00\x01";
+
+fn dnsQuery(tcp: bool, name: u8, last: u8, ttl: u8) !void {
+    const upstream = try dnsUpstream(tcp);
+    defer _ = linux.close(upstream);
+    const client = try dnsClient(tcp);
+    defer _ = linux.close(client);
+    var query = dns_request.*;
+    query[23] = 65;
+    query[15] = name;
+    const start: usize = if (tcp) 0 else 2;
+    const request = query[start..];
+    try std.testing.expectEqual(request.len, linux.write(client, request.ptr, request.len));
+    var empty = query;
+    empty[4..6].* = .{ 0x81, 0x80 };
+    try dnsRead(client, tcp, empty[start..], null);
+    query[23] = 1;
+    try std.testing.expectEqual(request.len, linux.write(client, request.ptr, request.len));
+    try readable(upstream);
+    const connection = if (tcp) linux.accept(upstream, null, null) else @as(usize, @intCast(upstream));
+    try check(connection);
+    const server: i32 = @intCast(connection);
+    defer if (tcp) {
+        _ = linux.close(server);
+    };
+    var peer: linux.sockaddr.in = undefined;
+    try dnsRead(server, tcp, request, if (tcp) null else &peer);
+    var reply: [42]u8 = undefined;
+    reply[0..26].* = query;
+    reply[1] = 40;
+    reply[4..6].* = .{ 0x81, 0x80 };
+    reply[9] = 1;
+    reply[26..].* = .{ 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, ttl, 0, 4, 192, 0, 2, last };
+    const response = reply[start..];
+    const sent = linux.sendto(server, response.ptr, response.len, 0, if (tcp) null else @ptrCast(&peer), if (tcp) 0 else @sizeOf(@TypeOf(peer)));
+    try std.testing.expectEqual(response.len, sent);
+    try dnsRead(client, tcp, response, null);
+}
+
+fn dnsVerdict(controller: *Controller, last: u8, port: u16, expected: abi.Route) !void {
+    var frame = [_]u8{
+        2,    0, 0,   0,  0, 1,    2,    0, 0,  0,  0, 2, 8,   0,
+        0x45, 0, 0,   28, 0, 0,    0,    0, 64, 17, 0, 0, 192, 168,
+        7,    2, 192, 0,  2, last, 0x80, 1, 0,  0,  0, 8, 0,   0,
+    };
+    const src: linux.sockaddr.in = .{ .addr = be(u32, 0xc0a80702), .port = be(u16, 32769) };
+    const dst: linux.sockaddr.in = .{ .addr = @bitCast(frame[30..34].*), .port = be(u16, port) };
+    frame[36..38].* = @bitCast(dst.port);
+    try verdict(controller, &frame, switch (expected.action) {
+        .direct => c.TCX_NEXT,
+        .block => c.TCX_DROP,
+        .proxy => c.TCX_REDIRECT,
+    }, .{});
+    try std.testing.expectEqual(expected, (try controller.lookup(flow(src, dst, linux.IPPROTO.UDP))).?);
+}
+
+fn unknownDomain(init: std.process.Init) !void {
+    var cfg = try @import("config.zig").parse(init.arena, init.io, "unknown",
+        \\{"gateway":{"lan":"lan"},"sniffing":{"enable":true,"protocols":["quic,443,444","stun,3478"],
+        \\ "skip":["IP-CIDR,192.0.2.99/32"]},
+        \\ "route":{"rules":["DST-PORT,444,block","DOMAIN,a.test,block","MATCH,direct"]}}
+    );
+    defer cfg.deinit();
+    const net = try network.Network.init(init.io, "lan", null, .auto);
+    defer net.deinit(init.io);
+    var controller = try Controller.init(init.gpa, &net, &cfg.policy);
+    defer controller.deinit();
+    try dnsVerdict(&controller, 101, 443, .{ .action = .proxy });
+    try dnsVerdict(&controller, 101, 444, .{ .action = .block });
+    try dnsVerdict(&controller, 101, 445, .{});
+    try dnsVerdict(&controller, 99, 443, .{});
+}
+
+fn dnsTransports(init: std.process.Init, cfg: *@import("config.zig").Config, controller: *Controller) !void {
+    const original = cfg.settings.dns.?.upstream;
+    defer cfg.settings.dns.?.upstream = original;
+    for ([_]bool{ true, false }) |tcp| {
+        cfg.settings.dns.?.upstream = if (tcp) "127.0.0.1:5354" else "tcp://127.0.0.1:5354";
+        var dns = try @import("dns.zig").Service.init(init.io, init.gpa, cfg);
+        try dns.start(controller);
+        defer dns.stop();
+        // Leave more partial prefixes and bodies than workers, then resume both.
+        var idle: [20]i32 = undefined;
+        var opened: usize = 0;
+        defer for (idle[0..opened]) |fd| {
+            _ = linux.close(fd);
+        };
+        if (tcp) for (&idle, 0..) |*fd, i| {
+            fd.* = try dnsClient(true);
+            opened += 1;
+            const n: usize = if (i % 2 == 0) 1 else 12;
+            try std.testing.expectEqual(n, linux.write(fd.*, dns_request, n));
+        };
+        const client = try dnsClient(tcp);
+        defer _ = linux.close(client);
+        var truncated = dns_request.*;
+        truncated[4..6].* = .{ 0x83, 0x80 };
+        const udp_request = dns_request[2..];
+        if (!tcp) {
+            try std.testing.expectEqual(udp_request.len, linux.write(client, udp_request.ptr, udp_request.len));
+            var failed = dns_request.*;
+            failed[4..6].* = .{ 0x81, 0x82 };
+            try dnsRead(client, false, failed[2..], null);
+        }
+        const listener = try dnsUpstream(true);
+        defer _ = linux.close(listener);
+        if (tcp) {
+            const udp = try dnsUpstream(false);
+            defer _ = linux.close(udp);
+            try std.testing.expectEqual(dns_request.len, linux.write(client, dns_request, dns_request.len));
+            var peer: linux.sockaddr.in = undefined;
+            try dnsRead(udp, false, udp_request, &peer);
+            try std.testing.expectEqual(udp_request.len, linux.sendto(udp, truncated[2..].ptr, udp_request.len, 0, @ptrCast(&peer), @sizeOf(@TypeOf(peer))));
+        } else {
+            try std.testing.expectEqual(udp_request.len, linux.write(client, udp_request.ptr, udp_request.len));
+        }
+        try readable(listener);
+        const connection = linux.accept(listener, null, null);
+        try check(connection);
+        const server: i32 = @intCast(connection);
+        defer _ = linux.close(server);
+        try dnsRead(server, true, dns_request, null);
+        var response: [dns_request.len + 32 * 16]u8 = undefined;
+        response[0..dns_request.len].* = dns_request.*;
+        response[4..6].* = .{ 0x81, 0x80 };
+        const count: u8 = if (tcp) 1 else 32;
+        response[9] = count;
+        const len = dns_request.len + 16 * @as(usize, count);
+        std.mem.writeInt(u16, response[0..2], @intCast(len - 2), .big);
+        for (0..count) |i| {
+            response[dns_request.len + 16 * i ..][0..16].* = .{ 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, @intCast(120 + i) };
+        }
+        try std.testing.expectEqual(len, linux.write(server, &response, len));
+        try dnsRead(client, tcp, if (tcp) response[0..len] else truncated[2..], null);
+        if (tcp) {
+            var rejected = dns_request.*;
+            rejected[23] = 65;
+            for ([_]usize{ 1, 12 }, idle[0..2]) |n, fd| {
+                const rest = rejected[n..];
+                try std.testing.expectEqual(rest.len, linux.write(fd, rest.ptr, rest.len));
+                var empty = rejected;
+                empty[4..6].* = .{ 0x81, 0x80 };
+                try dnsRead(fd, true, &empty, null);
+            }
+
+            const udp = try dnsUpstream(false);
+            defer _ = linux.close(udp);
+            const refused = "\x00\x0c\x12\x34\x81\x85" ++ @as([8]u8, @splat(0));
+            const cycle = "\x00\x26\x12\x34\x81\x80\x00\x01\x00\x01" ++ dns_request[10..] ++
+                "\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x01\x00\x02\xc0\x0c";
+            for ([_][]const u8{ refused, cycle }) |answer| {
+                try std.testing.expectEqual(dns_request.len, linux.write(client, dns_request, dns_request.len));
+                var peer: linux.sockaddr.in = undefined;
+                try dnsRead(udp, false, udp_request, &peer);
+                const body = answer[2..];
+                try std.testing.expectEqual(body.len, linux.sendto(udp, body.ptr, body.len, 0, @ptrCast(&peer), @sizeOf(@TypeOf(peer))));
+                try dnsRead(client, true, answer, null);
+            }
+        }
+    }
+    std.log.info("DNS TCP partial frames, retry, UDP truncation, SERVFAIL and reply passthrough passed", .{});
+}
+
+fn dnsProjection(init: std.process.Init) !void {
+    var cfg = try @import("config.zig").parse(init.arena, init.io, "dns",
+        \\{"gateway":{"lan":"lan"},"outbounds":{"edge":{"address":"127.0.0.1:1080"}},
+        \\ "dns":{"listen":["127.0.0.1:5353","[::1]:5353"],"upstream":"tcp+udp://127.0.0.1:5354","reject_qtypes":["HTTPS"]},
+        \\ "sniffing":{"enable":true,"protocols":["quic,443","stun,3478"],"skip":["DOMAIN,s.test"]},
+        \\ "route":{"rules":["IP-CIDR,192.0.2.99/32,direct","DST-PORT,444,block","PROTOCOL,stun,direct",
+        \\ "DOMAIN,a.test,direct","DOMAIN,b.test,block","DOMAIN,c.test,edge","DST-PORT,443,direct","MATCH,block"]}}
+    );
+    defer cfg.deinit();
+    const net = try network.Network.init(init.io, "lan", null, .auto);
+    defer net.deinit(init.io);
+    var controller = try Controller.init(init.gpa, &net, &cfg.policy);
+    defer controller.deinit();
+    try dnsTransports(init, &cfg, &controller);
+    var dns = try @import("dns.zig").Service.init(init.io, init.gpa, &cfg);
+    try dns.start(&controller);
+    defer dns.stop();
+
+    const table = &dns.handler.table;
+    table.mutex.lockUncancelable(init.io);
+    table.capacity = 2;
+    table.mutex.unlock(init.io);
+    try dnsQuery(false, 'b', 107, 60);
+    try dnsQuery(false, 'b', 107, 60);
+    try dnsQuery(false, 'a', 107, 60);
+    try dnsVerdict(&controller, 107, 445, .{});
+    try dnsQuery(false, 's', 106, 60);
+    try dnsVerdict(&controller, 107, 445, .{ .action = .block });
+    table.mutex.lockUncancelable(init.io);
+    table.capacity = abi.domain_capacity;
+    table.mutex.unlock(init.io);
+    try dnsVerdict(&controller, 106, 443, .{});
+    try dnsVerdict(&controller, 106, 3478, .{ .action = .block });
+    try dnsQuery(false, 'a', 101, 60);
+    try dnsVerdict(&controller, 101, 443, .{});
+    try dnsQuery(true, 'c', 102, 60);
+    try dnsVerdict(&controller, 102, 443, .{ .action = .proxy, .outbound = 1 });
+    try dnsQuery(false, 'b', 103, 60);
+    try dnsVerdict(&controller, 103, 443, .{ .action = .block });
+    try dnsQuery(true, 'd', 103, 60);
+    try dnsVerdict(&controller, 103, 443, .{ .action = .proxy });
+    try dnsQuery(true, 'b', 101, 60);
+    try dnsVerdict(&controller, 101, 443, .{ .action = .proxy });
+    try dnsVerdict(&controller, 101, 444, .{ .action = .block });
+    try dnsVerdict(&controller, 101, 445, .{});
+    try dnsVerdict(&controller, 103, 3478, .{ .action = .proxy });
+    const addr: abi.Address = .{ .version = 4, .ip = .{ .bytes = .{ 192, 0, 2, 101 } ++ @as([12]u8, @splat(0)) } };
+    const snapshot = try dns.handler.table.lookup(init.arena.allocator(), addr);
+    try expect(snapshot.names.len == 2 and snapshot.projection.?.pending());
+    try dnsQuery(false, 'b', 99, 60);
+    try dnsQuery(true, 'c', 99, 60);
+    try dnsVerdict(&controller, 99, 443, .{});
+    try dnsVerdict(&controller, 105, 443, .{ .action = .proxy });
+    try dnsQuery(false, 'd', 105, 1);
+    try dnsVerdict(&controller, 105, 443, .{});
+    try dnsQuery(false, 'a', 104, 1);
+    try dnsVerdict(&controller, 104, 445, .{});
+    try dnsQuery(true, 'b', 101, 1);
+    try std.Io.sleep(init.io, .fromMilliseconds(2200), .boot);
+    try dnsVerdict(&controller, 105, 443, .{ .action = .proxy });
+    try dnsVerdict(&controller, 104, 445, .{ .action = .block });
+    try dnsVerdict(&controller, 101, 443, .{});
+    std.log.info("DNS UDP/TCP NODATA, forwarding, projection, conflicts and TTL passed", .{});
 }
 
 fn partialRefresh(controller: *Controller, io: std.Io) !void {
@@ -407,6 +675,8 @@ pub fn main(init: std.process.Init) !void {
     const client = try network.Namespace.init();
     defer client.deinit();
     try topology(io, client);
+    try unknownDomain(init);
+    try dnsProjection(init);
     var cfg = try @import("config.zig").parse(init.arena, io, "integration",
         \\{"gateway":{"lan":"lan","wan":"wan"},"outbounds":{"a":{"address":"127.0.0.1:1080"},"b":{"address":"127.0.0.1:1081"}},
         \\ "route":{"rules":["DOMAIN-REGEX,^(?:first|host\\d{2,4})\\.test$,a","IP-CIDR,198.51.100.0/24,direct",

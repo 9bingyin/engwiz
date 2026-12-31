@@ -26,7 +26,6 @@ const volatile struct engwiz_config engwiz_cfg SEC(".rodata.cfg");
 // Key/value budgets exclude kernel bookkeeping. 64K flows cost 10.75 MiB across the LRUs.
 #define ENGWIZ_FLOW_CAPACITY (64 * 1024)
 #define ENGWIZ_LOCAL_CAPACITY (32 * 1024 / (sizeof(struct engwiz_address) + sizeof(__u8)))
-#define ENGWIZ_DOMAIN_CAPACITY (2 * 1024 * 1024 / (sizeof(struct engwiz_address) + sizeof(struct engwiz_bitmap)))
 #define ENGWIZ_UDP_IDLE_NS (30ULL * 1000000000) // Linux's default unreplied UDP timeout.
 
 struct { ENGWIZ_MAP(SOCKMAP, 2, __u32, __u64); } engwiz_sockets SEC(".maps");
@@ -35,19 +34,19 @@ struct { ENGWIZ_MAP(LRU_HASH, ENGWIZ_FLOW_CAPACITY, struct engwiz_flow, struct e
 struct { ENGWIZ_MAP(LRU_HASH, ENGWIZ_FLOW_CAPACITY, struct engwiz_flow, __u64); } engwiz_udp SEC(".maps");
 struct { ENGWIZ_MAP(ARRAY, ENGWIZ_WORDS * 64, __u32, struct engwiz_route); } engwiz_actions SEC(".maps");
 struct {
-    ENGWIZ_LAZY_MAP(HASH, 1, struct engwiz_service, struct engwiz_bitmap);
+    ENGWIZ_LAZY_MAP(HASH, 1, struct engwiz_service, struct engwiz_service_rules);
 } engwiz_services SEC(".maps");
 struct {
     ENGWIZ_LAZY_MAP(HASH, ENGWIZ_LOCAL_CAPACITY, struct engwiz_address, __u8);
 } engwiz_local SEC(".maps");
 struct {
-    ENGWIZ_LAZY_MAP(HASH, ENGWIZ_DOMAIN_CAPACITY, struct engwiz_address, struct engwiz_bitmap);
+    ENGWIZ_LAZY_MAP(HASH, ENGWIZ_DOMAIN_CAPACITY, struct engwiz_address, struct engwiz_projection);
 } engwiz_domains SEC(".maps");
 struct {
-    ENGWIZ_LAZY_MAP(LPM_TRIE, 1, struct engwiz_cidr4, struct engwiz_bitmap);
+    ENGWIZ_LAZY_MAP(LPM_TRIE, 1, struct engwiz_cidr4, struct engwiz_projection);
 } engwiz_v4 SEC(".maps");
 struct {
-    ENGWIZ_LAZY_MAP(LPM_TRIE, 1, struct engwiz_cidr6, struct engwiz_bitmap);
+    ENGWIZ_LAZY_MAP(LPM_TRIE, 1, struct engwiz_cidr6, struct engwiz_projection);
 } engwiz_v6 SEC(".maps");
 
 struct engwiz_packet {
@@ -184,41 +183,73 @@ static __always_inline int engwiz_special(const struct engwiz_flow *flow)
 
 static __always_inline void engwiz_merge(struct engwiz_bitmap *bits, const struct engwiz_bitmap *other)
 {
-    if (!other)
-        return;
 #pragma unroll
     for (int i = 0; i < ENGWIZ_WORDS; i++)
         bits->words[i] |= other->words[i];
 }
 
+static __always_inline void engwiz_service_hits(struct engwiz_service_rules *rules,
+                                                const struct engwiz_service *key)
+{
+    const struct engwiz_service_rules *service = bpf_map_lookup_elem(&engwiz_services, key);
+    if (!service)
+        return;
+    engwiz_merge(&rules->bits, &service->bits);
+    if (service->protocol_slot < rules->protocol_slot)
+        rules->protocol_slot = service->protocol_slot;
+    if (service->domain_slot < rules->domain_slot)
+        rules->domain_slot = service->domain_slot;
+}
+
 static __always_inline struct engwiz_route engwiz_classify(const struct engwiz_flow *flow,
                                                            const struct engwiz_address *dst)
 {
-    struct engwiz_bitmap bits = {};
+    struct engwiz_service_rules rules = {
+        .protocol_slot = ENGWIZ_NO_CONFLICT, .domain_slot = ENGWIZ_NO_CONFLICT,
+    };
+    struct engwiz_service key = { .port = bpf_ntohs(flow->dport), .protocol = flow->protocol };
+    engwiz_service_hits(&rules, &key);
+    key.port = 0;
+    engwiz_service_hits(&rules, &key);
+
+    const struct engwiz_projection *ip;
     if (flow->version == 4) {
         struct engwiz_cidr4 cidr = { .prefix = 32 };
         __builtin_memcpy(cidr.bytes, &flow->dst, 4);
-        engwiz_merge(&bits, bpf_map_lookup_elem(&engwiz_v4, &cidr));
+        ip = bpf_map_lookup_elem(&engwiz_v4, &cidr);
     } else {
         struct engwiz_cidr6 cidr = { .prefix = 128 };
         __builtin_memcpy(cidr.bytes, &flow->dst, 16);
-        engwiz_merge(&bits, bpf_map_lookup_elem(&engwiz_v6, &cidr));
+        ip = bpf_map_lookup_elem(&engwiz_v6, &cidr);
     }
-    engwiz_merge(&bits, bpf_map_lookup_elem(&engwiz_domains, dst));
-    struct engwiz_service key = { .port = bpf_ntohs(flow->dport), .protocol = flow->protocol };
-    engwiz_merge(&bits, bpf_map_lookup_elem(&engwiz_services, &key));
-    key.port = 0;
-    engwiz_merge(&bits, bpf_map_lookup_elem(&engwiz_services, &key));
+    if (ip)
+        engwiz_merge(&rules.bits, &ip->bits);
+    const struct engwiz_projection *domain = bpf_map_lookup_elem(&engwiz_domains, dst);
+    int skip = (ip && ip->skip) || (domain && domain->skip);
+    __u32 pending = skip ? ENGWIZ_NO_CONFLICT : rules.protocol_slot;
+    int resolve = !skip && rules.domain_slot < ENGWIZ_NO_CONFLICT;
+    if (domain && (!resolve || domain->conflict_slot == ENGWIZ_NO_CONFLICT)) {
+        engwiz_merge(&rules.bits, &domain->bits);
+    } else if (resolve) {
+        __u32 slot = domain ? domain->conflict_slot : rules.domain_slot;
+        if (slot < pending)
+            pending = slot;
+    }
 
 #pragma unroll
     for (int i = 0; i < ENGWIZ_WORDS; i++) {
-        if (!bits.words[i])
+        if (!rules.bits.words[i])
             continue;
-        __u32 index = 64 * i + __builtin_ctzll(bits.words[i]);
+        __u32 index = 64 * i + __builtin_ctzll(rules.bits.words[i]);
+        // A definite hit at the same coalesced slot already has the same action.
+        if (pending < index)
+            return (struct engwiz_route){ .action = ENGWIZ_PROXY };
         const struct engwiz_route *route = bpf_map_lookup_elem(&engwiz_actions, &index);
         if (route)
             return *route;
     }
+    if (pending < ENGWIZ_NO_CONFLICT)
+        return (struct engwiz_route){ .action = ENGWIZ_PROXY };
     return engwiz_cfg.fallback;
 }
 
