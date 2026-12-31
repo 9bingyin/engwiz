@@ -12,6 +12,10 @@ const Datagram = [std.math.maxInt(u16)]u8;
 // During reload the old WAN hooks are live. Use the relay's marked DNS
 // transport rather than letting the system resolver route through the proxy.
 pub fn resolve(io: Io, gpa: Allocator, address: []const u8, conf: anyerror!Io.net.HostName.ResolvConf) !IpAddress {
+    return resolveUntil(io, gpa, address, conf, std.math.maxInt(i64), -1);
+}
+
+pub fn resolveUntil(io: Io, gpa: Allocator, address: []const u8, conf: anyerror!Io.net.HostName.ResolvConf, deadline: i64, cancel: i32) !IpAddress {
     if (IpAddress.parseLiteral(address)) |literal| return literal else |_| {}
     const parts = std.mem.cutScalarLast(u8, address, ':').?;
     const host = parts[0];
@@ -25,13 +29,13 @@ pub fn resolve(io: Io, gpa: Allocator, address: []const u8, conf: anyerror!Io.ne
             var buf: [Io.net.HostName.max_len]u8 = undefined;
             const name = std.mem.print(&buf, "{s}.{s}", .{ host, suffix }) catch continue;
             Io.net.HostName.validate(name) catch continue;
-            return query(io, gpa, &rc, name, port) catch |err| switch (err) {
+            return query(io, gpa, &rc, name, port, deadline, cancel) catch |err| switch (err) {
                 error.NameNotFound, error.NoAddressReturned => continue,
                 else => return err,
             };
         }
     }
-    return query(io, gpa, &rc, host, port);
+    return query(io, gpa, &rc, host, port, deadline, cancel);
 }
 
 fn hosts(io: Io, gpa: Allocator, host: []const u8, port: u16) !?IpAddress {
@@ -173,12 +177,28 @@ const Probe = struct {
     }
 };
 
-fn query(io: Io, gpa: Allocator, rc: *const Io.net.HostName.ResolvConf, host: []const u8, port: u16) !IpAddress {
+fn pollUntil(io: Io, pollers: []linux.pollfd, deadline: i64) !bool {
+    while (true) {
+        const remaining = deadline - Io.Clock.boot.now(io).toMilliseconds();
+        if (remaining <= 0) return false;
+        const rc = linux.poll(pollers.ptr, pollers.len, @intCast(@min(remaining, std.math.maxInt(i32))));
+        if (linux.errno(rc) == .INTR) continue;
+        try errors.check(rc);
+        if (pollers[0].revents != 0) return error.Canceled;
+        if (rc != 0) return true;
+    }
+}
+
+fn query(io: Io, gpa: Allocator, rc: *const Io.net.HostName.ResolvConf, host: []const u8, port: u16, until: i64, cancel: i32) !IpAddress {
     const max = 2 * Io.net.HostName.ResolvConf.max_nameservers;
     var failure: anyerror = error.NoNameServer;
     for (0..rc.attempts) |_| {
-        var deadline = Io.Clock.boot.now(io).toMilliseconds() + rc.timeout_seconds * std.time.ms_per_s;
-        var fds: [max]linux.pollfd = @splat(.{ .fd = -1, .events = linux.POLL.IN });
+        const now = Io.Clock.boot.now(io).toMilliseconds();
+        if (now >= until) return error.ETIMEDOUT;
+        var deadline = @min(until, now + @as(i64, rc.timeout_seconds) * std.time.ms_per_s);
+        var pollers: [max + 1]linux.pollfd = @splat(.{ .fd = -1, .events = linux.POLL.IN });
+        pollers[0].fd = cancel;
+        const fds = pollers[1..];
         var probes: [max]Probe = undefined;
         var count: usize = 0;
         defer for (fds[0..count], probes[0..count]) |item, probe| {
@@ -206,15 +226,11 @@ fn query(io: Io, gpa: Allocator, rc: *const Io.net.HostName.ResolvConf, host: []
                 first += 1;
                 continue;
             }
-            const remaining = deadline - Io.Clock.boot.now(io).toMilliseconds();
-            if (remaining <= 0) {
+            if (!try pollUntil(io, pollers[0 .. end + 1], deadline)) {
                 failure = error.ETIMEDOUT;
                 break;
             }
             const active = fds[first..end];
-            const ready = linux.poll(active.ptr, active.len, @intCast(remaining));
-            if (linux.errno(ready) == .INTR) continue;
-            try errors.check(ready);
             var packet: Datagram = undefined;
             for (active, probes[first..end], first..) |*item, *probe, i| {
                 if (item.revents == 0) continue;
@@ -289,6 +305,21 @@ pub const Lookup = struct {
         };
     }
 };
+
+test "DNS poll honors the deadline and prioritizes cancellation over ready probes" {
+    const t = std.testing;
+    const stop = try network.descriptor(linux.eventfd(0, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC));
+    defer _ = linux.close(stop);
+    var pollers = [_]linux.pollfd{
+        .{ .fd = stop, .events = linux.POLL.IN },
+        .{ .fd = stop, .events = linux.POLL.OUT },
+    };
+    try t.expect(!try pollUntil(t.io, &pollers, 0));
+    const deadline = Io.Clock.boot.now(t.io).toMilliseconds() + 2000;
+    try t.expect(try pollUntil(t.io, &pollers, deadline));
+    network.signal(stop);
+    try t.expectError(error.Canceled, pollUntil(t.io, &pollers, deadline));
+}
 
 test "TC precedes partial records but never bypasses question validation" {
     const t = std.testing;

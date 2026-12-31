@@ -78,7 +78,7 @@ const Prefix = struct {
     }
 };
 
-pub const DomainKind = enum { exact, suffix, keyword, regex };
+pub const DomainKind = enum { exact, suffix, keyword, regex, subdomain };
 
 pub fn domainName(kind: DomainKind, raw: []const u8) ![]const u8 {
     var name = raw;
@@ -95,23 +95,32 @@ pub fn domainName(kind: DomainKind, raw: []const u8) ![]const u8 {
     return name;
 }
 
+fn validateKeyword(raw: []const u8) !void {
+    if (raw.len == 0 or std.mem.findAny(u8, raw, " \t\r\n\x00") != null) return error.InvalidDomain;
+}
+
+pub fn validateDomain(kind: DomainKind, raw: []const u8) !void {
+    switch (kind) {
+        .regex => c.pcre2_code_free_8(try Regex.compile(raw)),
+        .keyword => try validateKeyword(raw),
+        .exact, .suffix, .subdomain => _ = try domainName(kind, raw),
+    }
+}
+
 const Regex = struct {
     code: *c.pcre2_code_8,
     hits: Match,
 
-    fn compile(pattern: []const u8, hits: Match) !Regex {
+    fn compile(pattern: []const u8) !*c.pcre2_code_8 {
         if (pattern.len == 0) return error.InvalidRegex;
         var err: c_int = undefined;
         var offset: usize = undefined;
-        const code = c.pcre2_compile_8(pattern.ptr, pattern.len, c.PCRE2_UTF | c.PCRE2_UCP | c.PCRE2_CASELESS, &err, &offset, null) orelse {
+        return c.pcre2_compile_8(pattern.ptr, pattern.len, c.PCRE2_UTF | c.PCRE2_UCP | c.PCRE2_CASELESS, &err, &offset, null) orelse {
             var buf: [256]u8 = undefined;
             const n = c.pcre2_get_error_message_8(err, &buf, buf.len);
             std.log.warn("regex '{s}' at byte {d}: {s}", .{ pattern, offset, if (n > 0) buf[0..@intCast(n)] else "compile failed" });
             return error.InvalidRegex;
         };
-        // pcre2_match uses the interpreter when JIT is unavailable.
-        _ = c.pcre2_jit_compile_8(code, c.PCRE2_JIT_COMPLETE);
-        return .{ .code = code, .hits = hits };
     }
 };
 
@@ -149,6 +158,7 @@ pub const Policy = struct {
     non_domain: Bitmap = .{},
     exact: Map.String(Match) = .empty,
     suffix: Map.String(Match) = .empty,
+    subdomain: Map.String(Match) = .empty,
     edges: Map.Auto(u64, u32) = .empty,
     keywords: Map.Auto(u32, Match) = .empty,
     regexes: Map.String(Regex) = .empty,
@@ -294,14 +304,16 @@ pub const Policy = struct {
             if (self.scratch == null) self.scratch = try RegexScratch.init(arena);
             try self.regexes.ensureUnusedCapacity(arena, 1);
             const pattern = try arena.dupe(u8, raw);
-            self.regexes.putAssumeCapacityNoClobber(pattern, try Regex.compile(pattern, hits));
+            const code = try Regex.compile(pattern);
+            // pcre2_match uses the interpreter when JIT is unavailable.
+            _ = c.pcre2_jit_compile_8(code, c.PCRE2_JIT_COMPLETE);
+            self.regexes.putAssumeCapacityNoClobber(pattern, .{ .code = code, .hits = hits });
             return;
         }
         if (kind == .keyword) {
-            const name = raw;
-            if (name.len == 0 or std.mem.findAny(u8, name, " \t\r\n\x00") != null) return error.InvalidDomain;
+            try validateKeyword(raw);
             var node: u32 = 0;
-            for (name) |ch| {
+            for (raw) |ch| {
                 const entry = try self.edges.getOrPut(arena, edge(node, ch));
                 if (!entry.found_existing) entry.value_ptr.* = @intCast(self.edges.count());
                 node = entry.value_ptr.*;
@@ -309,7 +321,12 @@ pub const Policy = struct {
             (try self.keywords.getOrPutValue(arena, node, .{})).value_ptr.merge(hits);
         } else {
             const name = try domainName(kind, raw);
-            const map = if (kind == .exact) &self.exact else &self.suffix;
+            const map = switch (kind) {
+                .exact => &self.exact,
+                .suffix => &self.suffix,
+                .subdomain => &self.subdomain,
+                else => unreachable,
+            };
             const key = try std.ascii.allocLowerString(arena, name);
             const entry = try map.getOrPutValue(arena, key, .{});
             if (entry.found_existing) arena.free(key);
@@ -326,6 +343,9 @@ pub const Policy = struct {
         for (name, 0..) |_, i| {
             if (i == 0 or name[i - 1] == '.') {
                 if (self.suffix.get(name[i..])) |hits| result.merge(hits);
+                if (i != 0) {
+                    if (self.subdomain.get(name[i..])) |hits| result.merge(hits);
+                }
             }
             if (self.edges.count() == 0) continue;
             var node: u32 = 0;

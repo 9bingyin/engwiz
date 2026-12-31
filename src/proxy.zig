@@ -38,20 +38,25 @@ pub const Generation = struct {
     table: ?*DomainTable = null,
     controller: *const Controller = undefined,
 
-    pub fn load(io: Io, gpa: Allocator, id: u64, path: []const u8, data: ?[]const u8) !*Generation {
+    pub fn create(gpa: Allocator, id: u64) !*Generation {
         const gen = try gpa.create(Generation);
-        errdefer gpa.destroy(gen);
         gen.* = .{ .gpa = gpa, .id = id, .arena = .init(gpa), .cfg = undefined };
+        return gen;
+    }
+
+    pub fn load(io: Io, gpa: Allocator, id: u64, path: []const u8, data: ?[]const u8) !*Generation {
+        const gen = try Generation.create(gpa, id);
+        errdefer gpa.destroy(gen);
         errdefer gen.arena.deinit();
         gen.cfg = if (data) |json| try config.parse(&gen.arena, io, path, json) else try config.load(&gen.arena, io, path);
         gen.enabled = gen.cfg.policy.usesProxy();
         return gen;
     }
 
-    pub fn resolve(self: *Generation, io: Io, bootstrap: anyerror!Io.net.HostName.ResolvConf) !void {
+    pub fn resolve(self: *Generation, io: Io, bootstrap: anyerror!Io.net.HostName.ResolvConf, stop_fd: i32) !void {
         self.nodes = try self.arena.allocator().alloc(IpAddress, self.cfg.settings.outbounds.count());
         for (self.cfg.settings.outbounds.values(), self.nodes) |out, *node|
-            node.* = try resolver.resolve(io, self.gpa, out.address, bootstrap);
+            node.* = try resolver.resolveUntil(io, self.gpa, out.address, bootstrap, std.math.maxInt(i64), stop_fd);
     }
 
     fn retain(self: *Generation) *Generation {
@@ -594,7 +599,7 @@ fn testSession(l4: u8, port: u16, outbound: u32) Session {
 fn testGeneration(id: u64, text: []const u8) !*Generation {
     const gen = try Generation.load(std.testing.io, std.testing.allocator, id, "reload", text);
     errdefer gen.release();
-    try gen.resolve(std.testing.io, gen.resolver);
+    try gen.resolve(std.testing.io, gen.resolver, -1);
     return gen;
 }
 

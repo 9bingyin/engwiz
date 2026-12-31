@@ -1255,14 +1255,14 @@ fn queuedReload(init: std.process.Init) !void {
     const target = "\x01\xcb\x00\x71\x01\x20\xfb";
     const old = try Proxy.Generation.load(init.io, init.gpa, 1, "old", rules);
     defer old.release();
-    try old.resolve(init.io, old.resolver);
+    try old.resolve(init.io, old.resolver, -1);
     var first = try Controller.init(init.gpa, &net, &old.cfg.policy);
     defer first.deinit();
     old.controller = &first;
 
     const next = try Proxy.Generation.load(init.io, init.gpa, 2, "next", rules);
     defer next.release();
-    try next.resolve(init.io, next.resolver);
+    try next.resolve(init.io, next.resolver, -1);
     var second = try Controller.prepare(init.gpa, &net, &net.ifaces, &next.cfg.policy, &first);
     defer second.deinit();
     next.controller = &second;
@@ -1380,10 +1380,10 @@ fn proxyIntegration(init: std.process.Init, client: network.Namespace, mode: Pro
     const gen = try Proxy.Generation.load(init.io, init.gpa, 1, "proxy", data);
     defer gen.release();
     gen.resolver = std.Io.net.HostName.ResolvConf.init(init.io);
-    try gen.resolve(init.io, gen.resolver);
+    try gen.resolve(init.io, gen.resolver, -1);
     const cfg = &gen.cfg;
     const gateway = cfg.settings.gateway;
-    var net = try network.Network.init(init.io, init.gpa, gateway.lan, gateway.wan, cfg.link_mode);
+    var net = try network.Network.init(init.io, init.gpa, gateway.lan, gateway.wan, gateway.link_mode);
     defer net.deinit(init.io);
     if (mode == .lan) try replyPool(init, net.ns);
     var proxy = Proxy.init(init.io, init.gpa, &net, gen);
@@ -1927,6 +1927,7 @@ fn argvCapture(init: std.process.Init, controller: *const Controller) !void {
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--update")) return @import("update_test.zig").run(init);
     if (args.len == 3 and std.mem.eql(u8, args[1], "--argv-tag")) {
         var result: anyerror!void = undefined;
         const thread = try std.Thread.spawn(.{}, argvWorker, .{ args[2], &result });

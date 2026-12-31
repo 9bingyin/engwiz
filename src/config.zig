@@ -31,13 +31,143 @@ const String = Scalar(Text);
 const network = @import("network.zig");
 const Interface = network.Interface;
 
+const sets = @import("rule_set.zig");
+const download = @import("download.zig");
+const Allocator = std.mem.Allocator;
+const Headers = std.json.ArrayHashMap(String);
+const default_limit = 64 * 1024 * 1024;
+
+const SizeLimit = struct {
+    specified: bool = false,
+    value: u32 = default_limit,
+
+    pub fn jsonParse(a: Allocator, source: anytype, options: std.json.ParseOptions) !SizeLimit {
+        const limit = try std.json.innerParse(?Scalar(u32), a, source, options);
+        return .{ .specified = true, .value = if (limit) |v| v.value else default_limit };
+    }
+};
+
+const GeoFile = struct {
+    path: String,
+    url: ?String = null,
+    interval_sec: ?Scalar(u32) = null,
+    outbound: ?String = null,
+    size_limit: SizeLimit = .{},
+    headers: ?Headers = null,
+};
+
+const Geo = struct {
+    file: GeoFile,
+
+    pub fn jsonParse(a: Allocator, source: anytype, options: std.json.ParseOptions) !Geo {
+        return .{ .file = if (try source.peekNextTokenType() == .string)
+            .{ .path = try std.json.innerParse(String, a, source, options) }
+        else
+            try std.json.innerParse(GeoFile, a, source, options) };
+    }
+};
+
+const RawSet = struct {
+    type: String,
+    behavior: String,
+    format: ?String = null,
+    path: ?String = null,
+    url: ?String = null,
+    interval_sec: ?Scalar(u32) = null,
+    outbound: ?String = null,
+    size_limit: SizeLimit = .{},
+    headers: ?Headers = null,
+    payload: ?[]const String = null,
+};
+
+const RuleSet = struct {
+    behavior: sets.Behavior,
+    format: sets.Format,
+    path: ?Text,
+    limit: usize,
+    payload: []const String,
+};
+
+pub const Remote = struct {
+    path: Text,
+    url: Text,
+    interval_sec: u32,
+    outbound: u32,
+    limit: usize,
+    headers: []const download.Header,
+};
+
+const Paths = struct {
+    arena: Allocator,
+    io: std.Io,
+    dir: Text,
+    used: std.array_hash_map.String(enum { file, directory }) = .empty,
+
+    fn reserve(self: *Paths, name: Text) !void {
+        var parent: Text = name;
+        const key = while (true) {
+            const real = std.Io.Dir.cwd().realPathFileAlloc(self.io, parent, self.arena) catch |err| switch (err) {
+                error.FileNotFound => {
+                    parent = std.fs.path.dirname(parent) orelse return err;
+                    continue;
+                },
+                else => return err,
+            };
+            break try std.fs.path.join(self.arena, &.{ real, name[parent.len..] });
+        };
+        const entry = try self.used.getOrPut(self.arena, key);
+        if (entry.found_existing) return error.DuplicateDataPath;
+        entry.value_ptr.* = .file;
+        parent = key;
+        while (std.fs.path.dirname(parent)) |dir| {
+            const ancestor = try self.used.getOrPut(self.arena, dir);
+            if (ancestor.found_existing) {
+                if (ancestor.value_ptr.* == .file) return error.DuplicateDataPath;
+                break;
+            }
+            ancestor.value_ptr.* = .directory;
+            parent = dir;
+        }
+    }
+
+    fn add(self: *Paths, settings: *Settings, file: GeoFile) !Text {
+        const path = file.path.value;
+        if (path.len == 0 or std.mem.findScalar(u8, path, 0) != null or path[path.len - 1] == '/') return error.InvalidGeoPath;
+        const name = try std.fs.path.resolveAlloc(self.arena, &.{ self.dir, path });
+        try self.reserve(name);
+        if (file.url) |url| {
+            const limit = file.size_limit.value;
+            if (limit == 0) return error.InvalidSizeLimit;
+            const interval = if (file.interval_sec) |v| v.value else 86400;
+            if (interval == 0) return error.InvalidInterval;
+            const out = try settings.target(if (file.outbound) |v| v.value else "direct");
+            if (out.action == .block) return error.UnknownOutbound;
+            const raw = file.headers orelse Headers{};
+            const headers = try self.arena.alloc(download.Header, raw.map.count());
+            for (headers, raw.map.keys(), raw.map.values()) |*h, k, v| h.* = .{ .name = k, .value = v.value };
+            try download.validate(url.value, headers);
+            try settings.remotes.putNoClobber(self.arena, name, .{
+                .path = name,
+                .url = url.value,
+                .interval_sec = interval,
+                .limit = limit,
+                .outbound = out.outbound,
+                .headers = headers,
+            });
+        } else if (file.interval_sec != null or file.outbound != null or file.headers != null or file.size_limit.specified) return error.InvalidLocalOptions;
+        return name;
+    }
+};
+
 const RawSettings = struct {
+    rule_sets: std.json.ArrayHashMap(RawSet) = .{},
     gateway: struct {
         lan: []const Scalar(Interface) = &.{},
         wan: []const Scalar(Interface) = &.{},
         link: String = .{ .value = "auto" },
-        geoip: ?String = null,
-        geosite: ?String = null,
+        data_dir: ?String = null,
+        geoip: ?Geo = null,
+        geosite: ?Geo = null,
     },
     dns: ?struct {
         listen: []const String,
@@ -77,15 +207,15 @@ const RawSettings = struct {
         return names;
     }
 
-    fn decode(raw: *const RawSettings, a: std.mem.Allocator) !Settings {
+    fn decode(raw: *const RawSettings, a: Allocator, io: std.Io, path: Text) !Settings {
         const g = raw.gateway;
         var settings: Settings = .{
             .gateway = .{
                 .lan = try interfaces(a, g.lan),
                 .wan = try interfaces(a, g.wan),
-                .link = g.link.value,
-                .geoip = if (g.geoip) |v| v.value else null,
-                .geosite = if (g.geosite) |v| v.value else null,
+                .link_mode = std.meta.stringToEnum(network.LinkMode, g.link.value) orelse return error.InvalidLinkMode,
+                .geoip = null,
+                .geosite = null,
             },
             .dns = if (raw.dns) |dns| .{
                 .listen = try strings(a, dns.listen),
@@ -113,6 +243,39 @@ const RawSettings = struct {
                 .udp = out.udp,
             });
         }
+        if (g.geoip == null and g.geosite == null and g.data_dir == null and raw.rule_sets.map.count() == 0) return settings;
+        const cwd = try std.process.currentPathAlloc(io, a);
+        const config_path = try std.fs.path.resolveAlloc(a, &.{ cwd, path });
+        const dir = std.fs.path.dirname(config_path) orelse return error.InvalidPath;
+        const data_dir = if (g.data_dir) |v| v.value else ".";
+        if (data_dir.len == 0 or std.mem.findScalar(u8, data_dir, 0) != null) return error.InvalidDataDir;
+        var paths: Paths = .{ .arena = a, .io = io, .dir = try std.fs.path.resolveAlloc(a, &.{ dir, data_dir }) };
+        try paths.reserve(config_path);
+        if (g.geoip) |v| settings.gateway.geoip = try paths.add(&settings, v.file);
+        if (g.geosite) |v| settings.gateway.geosite = try paths.add(&settings, v.file);
+        for (raw.rule_sets.map.keys(), raw.rule_sets.map.values()) |name, set| {
+            if (name.len == 0 or std.mem.findAny(u8, name, ",\x00\r\n") != null or !eql(u8, name, std.mem.trim(u8, name, " \t"))) return error.InvalidRuleSetName;
+            const kind = std.meta.stringToEnum(enum { file, http, @"inline" }, set.type.value) orelse return error.InvalidRuleSetType;
+            const behavior = std.meta.stringToEnum(sets.Behavior, set.behavior.value) orelse return error.InvalidBehavior;
+            const format = if (set.format) |v| std.meta.stringToEnum(sets.Format, v.value) orelse return error.InvalidFormat else if (kind == .@"inline") sets.Format.text else return error.MissingFormat;
+            if (format == .mrs and behavior == .classical) return error.InvalidFormat;
+            if ((kind == .http) != (set.url != null) or (kind == .@"inline") != (set.payload != null)) return error.InvalidRuleSet;
+            const limit = set.size_limit.value;
+            if (kind == .file and limit == 0) return error.InvalidSizeLimit;
+            const file = if (kind == .@"inline") blk: {
+                if (set.payload.?.len == 0 or set.size_limit.specified) return error.InvalidRuleSet;
+                if (set.path != null or set.headers != null or set.interval_sec != null or set.outbound != null or format != .text) return error.InvalidRuleSet;
+                break :blk null;
+            } else try paths.add(&settings, .{
+                .path = set.path orelse return error.MissingRuleSetPath,
+                .url = set.url,
+                .headers = set.headers,
+                .interval_sec = set.interval_sec,
+                .outbound = set.outbound,
+                .size_limit = if (kind == .http) set.size_limit else .{},
+            });
+            try settings.rule_sets.putNoClobber(a, name, .{ .behavior = behavior, .format = format, .path = file, .limit = limit, .payload = set.payload orelse &.{} });
+        }
         return settings;
     }
 };
@@ -120,7 +283,7 @@ const RawSettings = struct {
 pub const Gateway = struct {
     lan: []const Interface = &.{},
     wan: []const Interface = &.{},
-    link: Text,
+    link_mode: network.LinkMode,
     geoip: ?Text,
     geosite: ?Text,
 };
@@ -133,6 +296,8 @@ pub const Outbound = struct {
 };
 
 pub const Settings = struct {
+    remotes: std.array_hash_map.String(Remote) = .empty,
+    rule_sets: std.array_hash_map.String(RuleSet) = .empty,
     gateway: Gateway,
     dns: ?struct { listen: []const Text, upstream: Text, reject_qtypes: []const u16 },
     outbounds: std.array_hash_map.String(Outbound) = .empty,
@@ -160,10 +325,6 @@ pub const Settings = struct {
     fn validate(self: *const Settings) !void {
         const g = self.gateway;
         if (g.lan.len == 0 and g.wan.len == 0) return error.MissingInterface;
-        for ([_]?Text{ g.geoip, g.geosite }) |value| {
-            const path = value orelse continue;
-            if (path.len == 0 or std.mem.findScalar(u8, path, 0) != null) return error.InvalidGeoPath;
-        }
         for (self.outbounds.keys(), self.outbounds.values()) |name, out| {
             if (eql(u8, name, "direct") or eql(u8, name, "block")) return error.ReservedOutbound;
             if (name.len == 0 or std.mem.findAny(u8, name, ",:\x00 \r\n\t") != null) return error.InvalidOutbound;
@@ -185,7 +346,6 @@ pub const Settings = struct {
 
 pub const Config = struct {
     settings: Settings,
-    link_mode: network.LinkMode,
     policy: routing.Policy,
     destination_sniffers: []const sniff.Entry,
 
@@ -291,7 +451,7 @@ fn stripJsonc(data: []u8) !void {
     }
 }
 
-const Condition = enum { DOMAIN, @"DOMAIN-SUFFIX", @"DOMAIN-KEYWORD", @"DOMAIN-REGEX", GEOSITE, @"IP-CIDR", @"IP-CIDR6", GEOIP, @"DST-PORT", NETWORK, PROTOCOL, @"PROCESS-NAME", MATCH };
+const Condition = enum { DOMAIN, @"DOMAIN-SUFFIX", @"DOMAIN-KEYWORD", @"DOMAIN-REGEX", GEOSITE, @"IP-CIDR", @"IP-CIDR6", GEOIP, @"DST-PORT", NETWORK, PROTOCOL, @"PROCESS-NAME", @"RULE-SET", MATCH };
 
 fn column(raw: Text) !Text {
     const value = std.mem.trim(u8, raw, " \t");
@@ -324,7 +484,87 @@ fn parseProtocols(a: std.mem.Allocator, lines: []const String) ![]const sniff.En
 
 const RuleState = enum { route, matched, skip };
 
-fn rule(arena: std.mem.Allocator, settings: *const Settings, policy: *routing.Policy, sources: *geo.Sources, line: Text, state: RuleState) !RuleState {
+fn argument(kind: Condition, raw: Text) !Text {
+    if (kind == .@"PROCESS-NAME") return raw;
+    const value = try column(raw);
+    if (kind != .@"DOMAIN-REGEX" and std.mem.findScalar(u8, value, ',') != null) return error.ExtraColumn;
+    return value;
+}
+
+const Sink = struct {
+    arena: Allocator,
+    policy: *routing.Policy,
+    sources: *geo.Sources,
+    hits: routing.Match,
+    validate_only: bool = false,
+
+    pub fn domain(self: *Sink, kind: routing.DomainKind, value: Text) !void {
+        if (!self.validate_only or kind == .regex) try self.policy.addDomain(self.arena, kind, value, self.hits);
+    }
+
+    pub fn prefix(self: *Sink, bytes: Text, len: u64) !void {
+        if (!self.validate_only) try self.policy.addPrefix(self.arena, bytes, len, self.hits);
+    }
+
+    pub fn classical(self: *Sink, line: Text) !void {
+        const parts = std.mem.cutScalar(u8, line, ',') orelse return error.MissingColumn;
+        const kind = std.meta.stringToEnum(Condition, try column(parts[0])) orelse return error.InvalidCondition;
+        try self.condition(kind, try argument(kind, parts[1]));
+    }
+
+    fn condition(self: *Sink, kind: Condition, value: Text) !void {
+        const arena = self.arena;
+        const policy = self.policy;
+        const hits = self.hits;
+        const skip = hits.skip;
+        switch (kind) {
+            .MATCH, .@"RULE-SET" => return error.InvalidClassicalRule,
+            .@"PROCESS-NAME" => try policy.addProcess(arena, value, hits),
+            .DOMAIN, .@"DOMAIN-SUFFIX", .@"DOMAIN-KEYWORD" => {
+                try policy.addDomain(arena, switch (kind) {
+                    .DOMAIN => .exact,
+                    .@"DOMAIN-SUFFIX" => .suffix,
+                    else => .keyword,
+                }, value, hits);
+            },
+            .@"DOMAIN-REGEX" => try policy.addDomain(arena, .regex, value, hits),
+            .GEOIP => try self.sources.ip.add(arena, try arena.dupe(u8, value), hits),
+            .GEOSITE => try self.sources.site.add(arena, try arena.dupe(u8, value), hits),
+            .@"IP-CIDR", .@"IP-CIDR6" => {
+                const cidr = std.mem.cutScalar(u8, value, '/') orelse return error.InvalidCidr;
+                const ip = try std.Io.net.IpAddress.parse(cidr[0], 0);
+                if (kind == .@"IP-CIDR6" and ip != .ip6) return error.InvalidCidr;
+                switch (ip) {
+                    inline else => |addr| try policy.addPrefix(arena, &addr.bytes, try number(cidr[1]), hits),
+                }
+            },
+            .@"DST-PORT" => {
+                if (skip) return error.InvalidSkip;
+                const range = try portRange(value);
+                if (self.validate_only) return;
+                for (range.first..@as(usize, range.last) + 1) |port| {
+                    try policy.addService(arena, tcp, @intCast(port), hits.bits);
+                    try policy.addService(arena, udp, @intCast(port), hits.bits);
+                }
+            },
+            .PROTOCOL => {
+                if (skip) return error.InvalidSkip;
+                const protocol = std.meta.stringToEnum(sniff.Protocol, value) orelse return error.InvalidProtocol;
+                for (policy.sniffers) |entry| {
+                    if (entry.protocol == protocol) break;
+                } else return error.ProtocolNotEnabled;
+                policy.protocols.getPtr(protocol).merge(hits.bits);
+            },
+            .NETWORK => {
+                if (skip) return error.InvalidSkip;
+                const protocol: u8 = if (eql(u8, value, "tcp")) tcp else if (eql(u8, value, "udp")) udp else return error.InvalidNetwork;
+                try policy.addService(arena, protocol, 0, hits.bits);
+            },
+        }
+    }
+};
+
+fn rule(arena: Allocator, settings: *const Settings, policy: *routing.Policy, sources: *geo.Sources, matches: []routing.Match, line: Text, state: RuleState) !RuleState {
     const parts = std.mem.cutScalar(u8, line, ',') orelse return error.MissingColumn;
     const kind = std.meta.stringToEnum(Condition, try column(parts[0])) orelse return error.InvalidCondition;
     if (state == .matched) return if (kind == .MATCH) error.DuplicateMatch else error.MatchNotLast;
@@ -335,66 +575,75 @@ fn rule(arena: std.mem.Allocator, settings: *const Settings, policy: *routing.Po
         return .matched;
     }
     const pair = if (skip) null else std.mem.cutScalarLast(u8, parts[1], ',') orelse return error.MissingColumn;
-    const raw = if (pair) |p| p[0] else parts[1];
-    const value = if (kind == .@"PROCESS-NAME") raw else try column(raw);
-    if (kind != .@"DOMAIN-REGEX" and kind != .@"PROCESS-NAME" and std.mem.findScalar(u8, value, ',') != null) return error.ExtraColumn;
+    const value = try argument(kind, if (pair) |p| p[0] else parts[1]);
     const hits: routing.Match = if (pair) |p| try policy.slot(arena, try settings.target(try column(p[1]))) else .{ .skip = true };
-    switch (kind) {
-        .MATCH => unreachable,
-        .@"PROCESS-NAME" => try policy.addProcess(arena, value, hits),
-        .DOMAIN, .@"DOMAIN-SUFFIX", .@"DOMAIN-KEYWORD" => {
-            try policy.addDomain(arena, switch (kind) {
-                .DOMAIN => .exact,
-                .@"DOMAIN-SUFFIX" => .suffix,
-                else => .keyword,
-            }, value, hits);
-        },
-        .@"DOMAIN-REGEX" => try policy.addDomain(arena, .regex, value, hits),
-        .GEOIP => try sources.ip.add(arena, value, hits),
-        .GEOSITE => try sources.site.add(arena, value, hits),
-        .@"IP-CIDR", .@"IP-CIDR6" => {
-            const cidr = std.mem.cutScalar(u8, value, '/') orelse return error.InvalidCidr;
-            const ip = try std.Io.net.IpAddress.parse(cidr[0], 0);
-            if (kind == .@"IP-CIDR6" and ip != .ip6) return error.InvalidCidr;
-            switch (ip) {
-                inline else => |addr| try policy.addPrefix(arena, &addr.bytes, try number(cidr[1]), hits),
-            }
-        },
-        .@"DST-PORT" => {
-            if (skip) return error.InvalidSkip;
-            const range = try portRange(value);
-            for (range.first..@as(usize, range.last) + 1) |port| {
-                try policy.addService(arena, tcp, @intCast(port), hits.bits);
-                try policy.addService(arena, udp, @intCast(port), hits.bits);
-            }
-        },
-        .PROTOCOL => {
-            if (skip) return error.InvalidSkip;
-            const protocol = std.meta.stringToEnum(sniff.Protocol, value) orelse return error.InvalidProtocol;
-            for (policy.sniffers) |entry| {
-                if (entry.protocol == protocol) break;
-            } else return error.ProtocolNotEnabled;
-            policy.protocols.getPtr(protocol).merge(hits.bits);
-        },
-        .NETWORK => {
-            if (skip) return error.InvalidSkip;
-            const protocol: u8 = if (eql(u8, value, "tcp")) tcp else if (eql(u8, value, "udp")) udp else return error.InvalidNetwork;
-            try policy.addService(arena, protocol, 0, hits.bits);
-        },
+    if (kind == .@"RULE-SET") {
+        const index = settings.rule_sets.getIndex(value) orelse return error.UnknownRuleSet;
+        matches[index].merge(hits);
+    } else {
+        var sink: Sink = .{ .arena = arena, .policy = policy, .sources = sources, .hits = hits };
+        try sink.condition(kind, value);
     }
     return state;
 }
 
-pub fn load(arena: *Arena, io: std.Io, path: Text) !Config {
+// Pending downloads shadow disk files until the entire candidate policy compiles.
+pub const Inputs = struct {
+    pending: std.array_hash_map.String(Text) = .empty,
+    check: bool = false,
+
+    const Data = struct {
+        bytes: Text,
+        owned: bool,
+        fn deinit(self: Data, gpa: Allocator) void {
+            if (self.owned) gpa.free(self.bytes);
+        }
+    };
+
+    fn read(self: Inputs, io: std.Io, gpa: Allocator, path: Text, limit: usize, remote: bool) !?Data {
+        if (self.pending.get(path)) |bytes| return .{ .bytes = bytes, .owned = false };
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(limit + 1)) catch |err| {
+            if (err == error.FileNotFound and self.check and remote) return null;
+            return err;
+        };
+        return .{ .bytes = bytes, .owned = true };
+    }
+
+    fn loadGeo(self: Inputs, arena: *Arena, io: std.Io, settings: *const Settings, policy: *routing.Policy, sources: geo.Sources) !void {
+        const g = settings.gateway;
+        for ([_]?Text{ g.geoip, g.geosite }, [_]@TypeOf(sources.ip){ sources.ip, sources.site }) |name, source| {
+            const remote = if (name) |file| settings.remotes.get(file) else null;
+            if (remote) |r| {
+                if (self.pending.get(r.path)) |bytes| {
+                    if (bytes.len > r.limit) return error.StreamTooLong;
+                    try source.loadBytes(arena, bytes, policy);
+                    continue;
+                }
+            }
+            source.load(arena, io, name, if (remote) |r| r.limit else null, policy) catch |err| {
+                if (err == error.FileNotFound and self.check and remote != null) continue;
+                return err;
+            };
+        }
+    }
+};
+
+pub fn readSettings(arena: *Arena, io: std.Io, path: Text) !Settings {
     const data = try std.Io.Dir.cwd().readFileAlloc(io, path, arena.allocator(), .unlimited);
-    return parseBuffer(arena, io, path, data);
+    return decode(arena, io, path, data);
+}
+
+pub fn load(arena: *Arena, io: std.Io, path: Text) !Config {
+    const settings = try readSettings(arena, io, path);
+    return compile(arena, io, path, &settings, .{ .check = true });
 }
 
 pub fn parse(arena: *Arena, io: std.Io, path: Text, data: Text) !Config {
-    return parseBuffer(arena, io, path, try arena.allocator().dupe(u8, data));
+    const settings = try decode(arena, io, path, try arena.allocator().dupe(u8, data));
+    return compile(arena, io, path, &settings, .{ .check = true });
 }
 
-fn parseBuffer(arena: *Arena, io: std.Io, path: Text, data: []u8) !Config {
+fn decode(arena: *Arena, io: std.Io, path: Text, data: []u8) !Settings {
     try stripJsonc(data);
     const a = arena.allocator();
     var scanner = std.json.Scanner.initCompleteInput(a, data);
@@ -405,34 +654,104 @@ fn parseBuffer(arena: *Arena, io: std.Io, path: Text, data: []u8) !Config {
         std.log.warn("{s}:{d}:{d}: {t}", .{ path, diag.getLine(), diag.getColumn(), err });
         return err;
     };
-    const settings = try raw.decode(a);
+    const settings = try raw.decode(a, io, path);
     try settings.validate();
-    const link_mode = std.meta.stringToEnum(network.LinkMode, settings.gateway.link) orelse return error.InvalidLinkMode;
-    var policy: routing.Policy = .{
-        .fallback = undefined,
-        .sniffers = if (settings.sniffing.enable) settings.sniffing.protocols else &.{},
-    };
-    errdefer policy.deinit();
-    var sources: geo.Sources = .{};
-    for ([_][]const Text{ settings.route.rules, settings.sniffing.skip }, [_]RuleState{ .route, .skip }) |lines, initial| {
-        var state = initial;
-        for (lines, 0..) |line, i| {
-            errdefer std.log.warn("{s}: {s}[{d}]: {s}", .{ path, if (initial == .skip) "sniffing.skip" else "route.rules", i, line });
-            state = try rule(a, &settings, &policy, &sources, line, state);
-        }
-        if (state == .route) return error.MissingMatch;
-    }
-    const dir = std.fs.path.dirname(path) orelse ".";
-    try sources.ip.load(arena, io, dir, settings.gateway.geoip, &policy);
-    try sources.site.load(arena, io, dir, settings.gateway.geosite, &policy);
-    try policy.compileProtocols(a);
-    policy.finish();
-    var destination: std.ArrayList(sniff.Entry) = .empty;
-    if (settings.sniffing.override_destination) {
-        for (policy.sniffers) |entry| switch (entry.protocol) {
-            .tls, .http, .quic => try destination.append(a, entry),
-            else => {},
+    return settings;
+}
+
+// Compile static conditions once, before resolving outbounds or fetching missing inputs.
+pub const Plan = struct {
+    arena: *Arena,
+    settings: *const Settings,
+    matches: []routing.Match,
+    sources: geo.Sources = .{},
+    policy: routing.Policy,
+
+    pub fn init(arena: *Arena, path: Text, settings: *const Settings) !Plan {
+        var plan: Plan = .{
+            .arena = arena,
+            .settings = settings,
+            .matches = try arena.child_allocator.alloc(routing.Match, settings.rule_sets.count()),
+            .policy = .{ .fallback = undefined, .sniffers = if (settings.sniffing.enable) settings.sniffing.protocols else &.{} },
         };
+        errdefer plan.deinit();
+        @memset(plan.matches, .{});
+        for ([_][]const Text{ settings.route.rules, settings.sniffing.skip }, [_]RuleState{ .route, .skip }) |lines, initial| {
+            var state = initial;
+            for (lines, 0..) |line, i| {
+                errdefer std.log.warn("{s}: {s}[{d}]: {s}", .{ path, if (initial == .skip) "sniffing.skip" else "route.rules", i, line });
+                state = try rule(arena.allocator(), settings, &plan.policy, &plan.sources, plan.matches, line, state);
+            }
+            if (state == .route) return error.MissingMatch;
+        }
+
+        for (settings.rule_sets.keys(), settings.rule_sets.values(), plan.matches) |name, set, hits| {
+            if (set.path != null) continue;
+            errdefer std.log.warn("invalid rule set: {s}", .{name});
+            try plan.addSet(set, hits, null);
+        }
+        if (plan.sources.ip.requests.items.len != 0 and settings.gateway.geoip == null) return error.MissingGeoIpPath;
+        if (plan.sources.site.requests.items.len != 0 and settings.gateway.geosite == null) return error.MissingGeoSitePath;
+        return plan;
     }
-    return .{ .settings = settings, .link_mode = link_mode, .policy = policy, .destination_sniffers = destination.items };
+
+    pub fn deinit(self: *Plan) void {
+        self.arena.child_allocator.free(self.matches);
+        self.policy.deinit();
+    }
+
+    fn addSet(self: *Plan, set: RuleSet, hits: routing.Match, data: ?Text) !void {
+        const arena = self.arena;
+        const policy = &self.policy;
+        const sources = &self.sources;
+        const a = arena.allocator();
+        // Validate unreferenced providers without installing their conditions.
+        var tmp = Arena.init(arena.child_allocator);
+        defer tmp.deinit();
+        var unused_sources: geo.Sources = .{};
+        var unused: routing.Policy = .{ .fallback = .{}, .sniffers = policy.sniffers };
+        defer unused.deinit();
+        const used = hits.skip or hits.bits.first() != null;
+        var sink: Sink = .{ .arena = if (used) a else tmp.allocator(), .policy = if (used) policy else &unused, .sources = if (used) sources else &unused_sources, .hits = hits, .validate_only = !used };
+
+        if (data) |bytes| {
+            try sets.parse(arena.child_allocator, set.behavior, set.format, bytes, set.limit, &sink);
+        } else {
+            for (set.payload) |line| try sets.item(set.behavior, line.value, &sink);
+        }
+    }
+
+    pub fn finish(self: *Plan, io: std.Io, inputs: Inputs) !Config {
+        const settings = self.settings;
+        const policy = &self.policy;
+        const gpa = self.arena.child_allocator;
+        const a = self.arena.allocator();
+        for (settings.rule_sets.keys(), settings.rule_sets.values(), self.matches) |name, set, hits| {
+            const path = set.path orelse continue;
+            errdefer std.log.warn("invalid rule set: {s}", .{name});
+            const data = try inputs.read(io, gpa, path, set.limit, settings.remotes.contains(path)) orelse continue;
+            defer data.deinit(gpa);
+            try self.addSet(set, hits, data.bytes);
+        }
+        try inputs.loadGeo(self.arena, io, settings, policy, self.sources);
+        try policy.compileProtocols(a);
+        policy.finish();
+        var destination: std.ArrayList(sniff.Entry) = .empty;
+        if (settings.sniffing.override_destination) {
+            for (policy.sniffers) |entry| switch (entry.protocol) {
+                .tls, .http, .quic => try destination.append(a, entry),
+                else => {},
+            };
+        }
+
+        const result: Config = .{ .settings = settings.*, .policy = policy.*, .destination_sniffers = destination.items };
+        self.policy = .{ .fallback = undefined };
+        return result;
+    }
+};
+
+pub fn compile(arena: *Arena, io: std.Io, path: Text, settings: *const Settings, inputs: Inputs) !Config {
+    var plan = try Plan.init(arena, path, settings);
+    defer plan.deinit();
+    return plan.finish(io, inputs);
 }

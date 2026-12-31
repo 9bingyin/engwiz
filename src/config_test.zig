@@ -481,3 +481,156 @@ test "stream selected GeoIP and GeoSite groups, filter attributes and match Rege
     try tmp.dir.deleteFile(t.io, "extra.dat");
     try t.expectError(error.FileNotFound, fixture(tmp, &arena, "a.json", data));
 }
+
+test "RULE-SET shares slots across repeated references, classical conditions and skip" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const data =
+        \\{"gateway":{"wan":["eth"]},"outbounds":{"p":{"address":"127.0.0.1:1080"}},
+        \\ "sniffing":{"enable":true,"protocols":["tls"],"skip":["RULE-SET,skip"]},
+        \\ "rule_sets":{
+        \\ "skip":{"type":"inline","behavior":"classical","payload":["DOMAIN-SUFFIX,ex.test","PROCESS-NAME, app ","IP-CIDR,203.0.113.0/24"]},
+        \\ "mix":{"type":"inline","behavior":"classical","payload":["DOMAIN-REGEX,^a{1,3}\\.test$","DST-PORT,9000","NETWORK,udp","PROTOCOL,tls","IP-CIDR6,2001:db8::/32"]}},
+        \\ "route":{"rules":["DOMAIN,one.ex.test,direct","RULE-SET,mix,p","RULE-SET,skip,block","RULE-SET,mix,direct","MATCH,block"]}}
+    ;
+    var cfg = try config.parse(&arena, t.io, "rules.json", data);
+    defer cfg.deinit();
+    const p = &cfg.policy;
+    try t.expectEqual(4, p.actions.items.len);
+    try t.expectEqual(.direct, (try p.matchFlow("one.ex.test", null, ip, udp, 9000, null, null)).action);
+    try t.expectEqual(.proxy, (try p.matchFlow("aa.test", null, ip, tcp, 443, null, null)).action);
+    try t.expectEqual(.proxy, (try p.matchFlow(null, null, ip, tcp, 9000, null, null)).action);
+    try t.expectEqual(.proxy, (try p.matchFlow(null, null, ip, tcp, 443, .tls, null)).action);
+    try t.expectEqual(.proxy, (try p.matchFlow(null, null, ip, udp, 443, null, null)).action);
+    try t.expect((try p.domainHits("a.ex.test")).skip);
+    try t.expect(p.matchIp(ip).skip);
+    var proc: abi.ProcessName = .{ .bytes = @splat(0) };
+    @memcpy(proc.bytes[0..5], " app ");
+    try t.expect(p.matchProcess(proc).skip);
+}
+
+test "RULE-SET validation rejects missing names, nesting, skip violations and conflicting files" {
+    t.log_level = .err;
+    defer t.log_level = .warn;
+    const start = "{\"gateway\":{\"lan\":[\"eth\"]},\"rule_sets\":{\"s\":{";
+    const end = "}},\"route\":{\"rules\":[\"RULE-SET,s,direct\",\"MATCH,block\"]}}";
+    const file = "\"type\":\"file\",\"behavior\":\"domain\",\"format\":\"text\",\"path\":\"rules.txt\"";
+    const remote = "\"type\":\"http\",\"behavior\":\"domain\",\"format\":\"text\",\"path\":\"rules.txt\",\"url\":\"https://rules.test/list\"";
+    const inline_set = "\"type\":\"inline\",\"behavior\":\"classical\",\"payload\":";
+    const skip = "}},\"sniffing\":{\"skip\":[\"RULE-SET,s\"]},\"route\":{\"rules\":[\"MATCH,block\"]}}";
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    for ([_]struct { anyerror, []const u8 }{
+        .{ error.UnknownRuleSet, "{\"gateway\":{\"lan\":[\"eth\"]},\"route\":{\"rules\":[\"RULE-SET,x,direct\",\"MATCH,block\"]}}" },
+        .{ error.InvalidClassicalRule, start ++ inline_set ++ "[\"MATCH,block\"]" ++ end },
+        .{ error.InvalidClassicalRule, start ++ inline_set ++ "[\"RULE-SET,s\"]" ++ end },
+        .{ error.InvalidSkip, start ++ inline_set ++ "[\"NETWORK,tcp\"]" ++ skip },
+        .{ error.InvalidSkip, start ++ inline_set ++ "[\"DST-PORT,22\"]" ++ skip },
+        .{ error.InvalidSkip, start ++ inline_set ++ "[\"PROTOCOL,tls\"]" ++ skip },
+        .{ error.InvalidRuleSet, start ++ inline_set ++ "[]" ++ end },
+        .{ error.InvalidRuleSet, start ++ inline_set ++ "[\"NETWORK,tcp\"],\"headers\":{}" ++ end },
+        .{ error.InvalidRuleSet, start ++ inline_set ++ "[\"NETWORK,tcp\"],\"size_limit\":64" ++ end },
+        .{ error.InvalidRuleSet, start ++ inline_set ++ "[\"NETWORK,tcp\"],\"size_limit\":null" ++ end },
+        .{ error.InvalidSizeLimit, start ++ file ++ ",\"size_limit\":0" ++ end },
+        .{ error.InvalidLocalOptions, "{\"gateway\":{\"lan\":[\"eth\"],\"geoip\":{\"path\":\"ip.dat\",\"size_limit\":64}},\"route\":{\"rules\":[\"MATCH,direct\"]}}" },
+        .{ error.InvalidRuleSet, start ++ "\"type\":\"inline\",\"behavior\":\"domain\"" ++ end },
+        .{ error.InvalidLocalOptions, start ++ file ++ ",\"interval_sec\":60" ++ end },
+        .{ error.InvalidRuleSet, start ++ remote ++ ",\"payload\":[]" ++ end },
+        .{ error.InvalidFormat, start ++ "\"type\":\"file\",\"behavior\":\"classical\",\"format\":\"mrs\",\"path\":\"a\"" ++ end },
+        .{ error.InvalidInterval, start ++ remote ++ ",\"interval_sec\":0" ++ end },
+        .{ error.InvalidSizeLimit, start ++ remote ++ ",\"size_limit\":0" ++ end },
+        .{ error.UnknownOutbound, start ++ remote ++ ",\"outbound\":\"absent\"" ++ end },
+        .{ error.DuplicateDataPath, start ++ remote ++ "},\"other\":{" ++ file ++ end },
+        .{ error.DuplicateDataPath, "{\"gateway\":{\"lan\":[\"eth\"],\"geoip\":\"a/../rules.txt\"},\"rule_sets\":{\"s\":{" ++ remote ++ end },
+    }) |case| try t.expectError(case[0], config.parse(&arena, t.io, "config.json", case[1]));
+}
+
+test "normalized file and parent paths conflict in either order, including the config" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const start = "{\"gateway\":{\"lan\":[\"eth\"],\"geoip\":";
+    const end = "},\"route\":{\"rules\":[\"MATCH,direct\"]}}";
+    for ([_][]const u8{
+        start ++ "\"data\",\"geosite\":\"x/../data/site.dat\"" ++ end,
+        start ++ "\"data/ip.dat\",\"geosite\":\"./data\"" ++ end,
+        start ++ "\"./config.json/ip.dat\"" ++ end,
+        start ++ "\".\"" ++ end,
+    }) |data| try t.expectError(error.DuplicateDataPath, config.parse(&arena, t.io, "config.json", data));
+}
+
+test "local file rule set enforces size_limit" {
+    t.log_level = .err;
+    defer t.log_level = .warn;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const data =
+        \\{"gateway":{"lan":["eth"]},"rule_sets":{"s":{"type":"file","behavior":"domain","format":"text","path":"rules","size_limit":6}},
+        \\ "route":{"rules":["RULE-SET,s,direct","MATCH,block"]}}
+    ;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "rules", .data = "a.test" });
+    var cfg = try fixture(tmp, &arena, "config.json", data);
+    defer cfg.deinit();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "rules", .data = "aa.test" });
+    try t.expectError(error.StreamTooLong, fixture(tmp, &arena, "config.json", data));
+}
+
+test "file YAML, HTTP text and missing remote GeoSite compile offline relative to data_dir" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    try tmp.dir.createDirPath(t.io, "data");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "data/sites.yaml", .data = "payload:\n  - '+.a.test'\n  - \".b.test\"\n" });
+    const data =
+        \\{"gateway":{"lan":["eth"],"data_dir":"data","geosite":{"path":"site.dat","url":"https://rules.test/geo"}},
+        \\ "outbounds":{"p":{"address":"proxy.test:1080"}},
+        \\ "rule_sets":{"a":{"type":"file","format":"yaml","behavior":"domain","path":"sites.yaml"},
+        \\ "b":{"type":"http","format":"text","behavior":"ipcidr","path":"ip.txt","url":"https://rules.test/ip","headers":{"User-Agent":"engwiz"},"outbound":"p"}},
+        \\ "route":{"rules":["RULE-SET,a,block","RULE-SET,b,block","GEOSITE,CN,block","MATCH,direct"]}}
+    ;
+    var cfg = try fixture(tmp, &arena, "test", data);
+    defer cfg.deinit();
+    try t.expectEqual(2, cfg.settings.remotes.count());
+    const remote = cfg.settings.remotes.values()[1];
+    try t.expectEqual(86400, remote.interval_sec);
+    try t.expectEqual(1, remote.outbound);
+    try t.expectEqualStrings("engwiz", remote.headers[0].value);
+    try t.expectEqual(.block, (try cfg.policy.matchFlow("a.test", null, ip, tcp, 80, null, null)).action);
+    try t.expectEqual(.direct, (try cfg.policy.matchFlow("b.test", null, ip, tcp, 80, null, null)).action);
+    try t.expectEqual(.block, (try cfg.policy.matchFlow("c.b.test", null, ip, tcp, 80, null, null)).action);
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "data/ip.txt", .{}));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "data/ip.txt", .data = "# a\n203.0.113.0/24\n" });
+    var cached = try fixture(tmp, &arena, "test", data);
+    defer cached.deinit();
+    try t.expectEqual(.block, (try cached.policy.matchFlow(null, null, ip, tcp, 80, null, null)).action);
+}
+
+test "cached remote GeoSite streams selected records but pending downloads validate every group" {
+    t.log_level = .err;
+    defer t.log_level = .warn;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const data =
+        \\{"gateway":{"lan":["eth"],"geosite":{"path":"site","url":"https://rules.test/site","size_limit":25}},
+        \\ "route":{"rules":["GEOSITE,A,block","MATCH,direct"]}}
+    ;
+    const sites = comptime field(1, field(1, "A") ++ field(2, "\x08\x03" ++ field(2, "ok"))) ++
+        field(1, field(1, "B") ++ field(2, "\x08\x01" ++ field(2, "(")));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "site", .data = sites });
+    var cfg = try fixture(tmp, &arena, "config", data);
+    defer cfg.deinit();
+    try t.expectEqual(0, (try cfg.policy.matchDomain("ok")).first().?);
+    var inputs: config.Inputs = .{};
+    try inputs.pending.put(arena.allocator(), cfg.settings.gateway.geosite.?, sites);
+    try t.expectError(error.InvalidRegex, config.compile(&arena, t.io, "config", &cfg.settings, inputs));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "site", .data = sites ++ "x" });
+    try t.expectError(error.StreamTooLong, fixture(tmp, &arena, "config", data));
+    try tmp.dir.deleteFile(t.io, "site");
+    try t.expectError(error.FileNotFound, config.compile(&arena, t.io, "config", &cfg.settings, .{}));
+    var offline = try fixture(tmp, &arena, "config", data);
+    defer offline.deinit();
+}
