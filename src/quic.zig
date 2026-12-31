@@ -236,7 +236,7 @@ pub fn feed(self: *State, datagram: []const u8) Result {
     }
 }
 
-pub const testing = if (@import("builtin").is_test) struct {
+pub const testing = if (@import("builtin").is_test or @hasDecl(@import("root"), "engwiz_integration")) struct {
     pub const original = "\x83\x94\xc8\xf0\x3e\x51\x57\x08";
     dcid: []const u8 = original,
     scid: []const u8 = "",

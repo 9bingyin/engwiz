@@ -6,6 +6,8 @@ const config = @import("config.zig");
 const Handler = @import("dns.zig").Handler;
 const wire = @import("dns_wire.zig");
 const network = @import("network.zig");
+const descriptor = network.descriptor;
+const retry = network.retry;
 const errors = @import("errors.zig");
 const Server = @This();
 const Transport = enum { udp, tcp };
@@ -42,7 +44,7 @@ pub fn init(io: Io, gpa: std.mem.Allocator, settings: *const config.Settings) !S
     return .{
         .io = io,
         .gpa = gpa,
-        .upstream = try resolve(io, upstream.address),
+        .upstream = try network.resolve(io, upstream.address),
         .transport = switch (upstream.transport) {
             .udp => .udp,
             .tcp => .tcp,
@@ -80,45 +82,14 @@ pub fn failureFd(self: *const Server) i32 {
     return self.wake;
 }
 
-fn signal(self: *Server) void {
-    // Leave eventfd readable until every epoll and socket waiter has exited.
-    const one = std.mem.asBytes(&@as(u64, 1));
-    while (linux.errno(linux.write(self.wake, one, one.len)) == .INTR) {}
-}
-
 pub fn stop(self: *Server) void {
     if (self.wake < 0) return;
-    self.signal();
+    network.signal(self.wake);
     for (self.threads[0..self.count]) |thread| thread.join();
     for (self.listeners.items) |listener| _ = linux.close(listener.fd);
     self.listeners.deinit(self.gpa);
     _ = linux.close(self.wake);
     self.* = .{};
-}
-
-fn resolve(io: Io, address: []const u8) !IpAddress {
-    if (IpAddress.parseLiteral(address)) |ip| return ip else |_| {}
-    const parts = std.mem.cutScalarLast(u8, address, ':').?;
-    const host = try Io.net.HostName.init(parts[0]);
-    const port = try std.fmt.parseInt(u16, parts[1], 10);
-    var results: [16]Io.net.HostName.LookupResult = undefined;
-    var queue: Io.Queue(Io.net.HostName.LookupResult) = .init(&results);
-    var lookup = try io.concurrent(Io.net.HostName.lookup, .{ host, io, &queue, .{ .port = port } });
-    defer lookup.cancel(io) catch {};
-    while (queue.getOne(io)) |result| {
-        if (result == .address) return result.address;
-    } else |err| switch (err) {
-        error.Closed => {
-            try lookup.await(io);
-            return error.NoAddressReturned;
-        },
-        else => return err,
-    }
-}
-
-fn descriptor(rc: usize) !i32 {
-    try errors.check(rc);
-    return @intCast(rc);
 }
 
 fn socket(address: IpAddress, transport: Transport) !i32 {
@@ -158,7 +129,7 @@ fn spawn(self: *Server, transport: Transport, clients: usize) !void {
 fn run(self: *Server, epoll: i32, transport: Transport, capacity: usize) void {
     defer _ = linux.close(epoll);
     self.serve(epoll, transport, capacity) catch |err| {
-        self.signal();
+        network.signal(self.wake);
         self.epoll_warning.log(self.now(), "DNS epoll", err);
     };
 }
@@ -247,13 +218,6 @@ fn datagram(self: *Server, fd: i32, request: *Buffer, reply: *Buffer) !void {
         if (!retry(sent)) return errors.check(sent);
         try channel.wait(linux.POLL.OUT);
     }
-}
-
-fn retry(rc: usize) bool {
-    return switch (linux.errno(rc)) {
-        .AGAIN, .INTR => true,
-        else => false,
-    };
 }
 
 const Session = struct {
@@ -440,10 +404,7 @@ const Channel = struct {
         const rc = linux.connect(ch.fd, &addr.any, len);
         if (linux.errno(rc) != .INPROGRESS) return errors.check(rc);
         try ch.wait(linux.POLL.OUT);
-        var code: i32 = undefined;
-        var size: linux.socklen_t = @sizeOf(i32);
-        try errors.check(linux.getsockopt(ch.fd, linux.SOL.SOCKET, linux.SO.ERROR, std.mem.asBytes(&code), &size));
-        if (code != 0) return errors.fromErrno(@fromBackingInt(@intCast(code)));
+        try network.checkConnect(ch.fd);
     }
 
     fn readFrame(ch: Channel, buffer: *Buffer) ![]u8 {

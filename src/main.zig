@@ -2,22 +2,18 @@ const std = @import("std");
 const engwiz = @import("engwiz");
 
 fn usage() u8 {
-    std.debug.print("Usage: engwiz [--check | --dataplane-only] [-c] <config.json|config.jsonc>\n", .{});
+    std.debug.print("Usage: engwiz [--check] [-c] <config.json|config.jsonc>\n", .{});
     return 2;
 }
 
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    var mode: enum { run, check, dataplane_only } = .run;
+    var check = false;
     var path: ?[]const u8 = null;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
-        if (mode == .run and std.mem.eql(u8, args[i], "--check")) {
-            mode = .check;
-            continue;
-        }
-        if (mode == .run and std.mem.eql(u8, args[i], "--dataplane-only")) {
-            mode = .dataplane_only;
+        if (!check and std.mem.eql(u8, args[i], "--check")) {
+            check = true;
             continue;
         }
         if (path != null) return usage();
@@ -33,16 +29,9 @@ pub fn main(init: std.process.Init) !u8 {
         return 2;
     };
     defer config.deinit();
-    if (mode == .check) {
+    if (check) {
         std.log.info("configuration valid: {d} slots, {d} prefixes", .{ config.policy.actions.items.len, config.policy.prefixes.items.len });
         return 0;
-    }
-    if (config.policy.usesProxy()) {
-        if (mode != .dataplane_only) {
-            std.log.err("proxy forwarding is not implemented; use --check or --dataplane-only for isolated tests", .{});
-            return 2;
-        }
-        std.log.warn("dataplane only: redirected proxy traffic will not be forwarded", .{});
     }
     const g = config.settings.gateway;
     var signals = std.posix.sigemptyset();
@@ -55,12 +44,16 @@ pub fn main(init: std.process.Init) !u8 {
     defer _ = linux.close(signal_fd);
     // Bootstrap the system resolver before installing WAN interception.
     var dns = try engwiz.dns.Service.init(init.io, init.gpa, &config);
+    var proxy = try engwiz.Proxy.init(init.io, init.gpa, &config);
+    defer proxy.deinit();
     const net = try engwiz.network.Network.init(init.io, g.lan, g.wan, config.link_mode);
     defer net.deinit(init.io);
     var controller = try engwiz.Controller.init(init.gpa, &net, &config.policy);
     defer controller.deinit();
     try dns.start(&controller);
     defer dns.stop();
+    try proxy.start(&net, &controller, if (config.settings.dns != null) &dns.handler.table else null);
+    defer proxy.stop();
     std.log.info("TCX active: LAN={s} WAN={s} link={s} fallback={t}", .{
         g.lan orelse "-", g.wan orelse "-", if (net.netkit) "netkit" else "veth", config.policy.fallback.action,
     });
@@ -68,13 +61,14 @@ pub fn main(init: std.process.Init) !u8 {
         .{ .fd = signal_fd, .events = linux.POLL.IN },
         .{ .fd = controller.address_fd, .events = linux.POLL.IN },
         .{ .fd = dns.server.failureFd(), .events = linux.POLL.IN },
+        .{ .fd = proxy.failureFd(), .events = linux.POLL.IN },
     };
     var retry = false;
     while (true) {
         // A failed refresh may have already drained the only address notification.
         _ = try std.posix.poll(&fds, if (retry) std.time.ms_per_s else -1);
         if (fds[0].revents != 0) return 0;
-        if (fds[2].revents != 0) return 1;
+        if (fds[2].revents != 0 or fds[3].revents != 0) return 1;
         controller.refreshAddresses() catch |err| {
             if (!retry) std.log.warn("refresh local addresses: {t}; retrying", .{err});
             retry = true;

@@ -360,6 +360,11 @@ pub const Policy = struct {
         return rules;
     }
 
+    fn mergeProjection(known: *Match, projection: abi.Projection, rules: abi.ServiceRules) void {
+        if (known.skip or projection.skip != 0 or !projection.pending() or rules.domain_slot == Bitmap.capacity)
+            known.bits.merge(projection.bits);
+    }
+
     pub fn shouldSniff(self: *const Policy, host: ?[]const u8, projection: ?abi.Projection, ip: Address, l4: u8, port: u16) !bool {
         const rules = self.serviceRules(l4, port);
         var pending = rules.protocol_slot;
@@ -374,7 +379,7 @@ pub const Policy = struct {
             known.merge(try self.domainHits(name));
         } else if (projection) |p| {
             if (p.skip != 0) return false;
-            if (!p.pending() or rules.domain_slot == Bitmap.capacity) known.bits.merge(p.bits);
+            mergeProjection(&known, p, rules);
         }
         return !known.skip and pending < (known.bits.first() orelse Bitmap.capacity);
     }
@@ -384,10 +389,17 @@ pub const Policy = struct {
     }
 
     pub fn matchRoute(self: *const Policy, host: ?[]const u8, ip: Address, l4: u8, port: u16, detected_protocol: ?Protocol) !abi.Route {
-        var bits = self.matchIp(ip).bits;
-        bits.merge(self.serviceRules(l4, port).bits);
-        if (host) |name| bits.merge(try self.matchDomain(name));
-        if (detected_protocol) |protocol| bits.merge(self.protocols.get(protocol));
-        return self.decision(bits);
+        return self.matchProjected(host, null, ip, l4, port, detected_protocol);
+    }
+
+    pub fn matchProjected(self: *const Policy, host: ?[]const u8, projection: ?abi.Projection, ip: Address, l4: u8, port: u16, detected_protocol: ?Protocol) !abi.Route {
+        var known = self.matchIp(ip);
+        const rules = self.serviceRules(l4, port);
+        known.bits.merge(rules.bits);
+        if (host) |name| {
+            known.bits.merge(try self.matchDomain(name));
+        } else if (projection) |p| mergeProjection(&known, p, rules);
+        if (detected_protocol) |protocol| known.bits.merge(self.protocols.get(protocol));
+        return self.decision(known.bits);
     }
 };

@@ -7,11 +7,83 @@ const rtnl = @import("rtnetlink.zig");
 const host = rtnl.host;
 const peer = rtnl.peer;
 
+const Io = std.Io;
+const IpAddress = Io.net.IpAddress;
+
 pub const proxy_mark = 0x4557;
 pub const bypass_mark: u32 = 0x4558;
 
 pub fn markBypass(fd: i32) !void {
     try std.posix.setsockopt(fd, linux.SOL.SOCKET, linux.SO.MARK, std.mem.asBytes(&bypass_mark));
+}
+
+pub fn descriptor(rc: usize) !i32 {
+    try errors.check(rc);
+    return @intCast(rc);
+}
+
+pub fn retry(rc: usize) bool {
+    return switch (linux.errno(rc)) {
+        .AGAIN, .INTR => true,
+        else => false,
+    };
+}
+
+// Keep the eventfd readable until every epoll and socket waiter has exited.
+pub fn signal(fd: i32) void {
+    const one = std.mem.asBytes(&@as(u64, 1));
+    while (linux.errno(linux.write(fd, one, one.len)) == .INTR) {}
+}
+
+pub fn sendDatagram(fd: i32, msg: *const linux.msghdr_const, expected: usize) !void {
+    while (true) {
+        const n = linux.sendmsg(fd, msg, 0);
+        if (linux.errno(n) == .INTR) continue;
+        try errors.check(n);
+        if (n != expected) return error.ShortWrite;
+        return;
+    }
+}
+
+test "datagram backpressure preserves errno and the same socket can resume" {
+    var fds: [2]i32 = undefined;
+    try errors.check(linux.socketpair(linux.AF.UNIX, linux.SOCK.DGRAM | linux.SOCK.NONBLOCK, 0, &fds));
+    defer for (fds) |fd| {
+        _ = linux.close(fd);
+    };
+    const vec = [_]std.posix.iovec_const{.{ .base = "x", .len = 1 }};
+    const msg: linux.msghdr_const = .{ .name = null, .namelen = 0, .iov = &vec, .iovlen = 1, .control = null, .controllen = 0, .flags = 0 };
+    while (sendDatagram(fds[0], &msg, 1)) {} else |err| try std.testing.expectEqual(error.EAGAIN, err);
+    var byte: [1]u8 = undefined;
+    try std.testing.expectEqual(1, linux.read(fds[1], &byte, 1));
+    try sendDatagram(fds[0], &msg, 1);
+}
+
+pub fn checkConnect(fd: i32) !void {
+    var code: i32 = undefined;
+    var len: linux.socklen_t = @sizeOf(i32);
+    try errors.check(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, std.mem.asBytes(&code), &len));
+    if (code != 0) return errors.fromErrno(@fromBackingInt(@intCast(code)));
+}
+
+pub fn resolve(io: Io, address: []const u8) !IpAddress {
+    if (IpAddress.parseLiteral(address)) |literal| return literal else |_| {}
+    const parts = std.mem.cutScalarLast(u8, address, ':').?;
+    const hostname = try Io.net.HostName.init(parts[0]);
+    const port = try std.fmt.parseInt(u16, parts[1], 10);
+    var results: [16]Io.net.HostName.LookupResult = undefined;
+    var queue: Io.Queue(Io.net.HostName.LookupResult) = .init(&results);
+    var lookup = try io.concurrent(Io.net.HostName.lookup, .{ hostname, io, &queue, .{ .port = port } });
+    defer lookup.cancel(io) catch {};
+    while (queue.getOne(io)) |result| {
+        if (result == .address) return result.address;
+    } else |err| switch (err) {
+        error.Closed => {
+            try lookup.await(io);
+            return error.NoAddressReturned;
+        },
+        else => return err,
+    }
 }
 
 pub const Namespace = struct {
@@ -73,15 +145,14 @@ fn index(name: [:0]const u8) !u32 {
 
 fn listener(slot: abi.Slot) !i32 {
     const kind: u32 = if (slot == .tcp) linux.SOCK.STREAM else linux.SOCK.DGRAM;
-    const fd = linux.socket(linux.AF.INET6, kind | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
-    try errors.check(fd);
-    const sock: i32 = @intCast(fd);
+    const sock = try descriptor(linux.socket(linux.AF.INET6, kind | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0));
     errdefer _ = linux.close(sock);
     const yes = std.mem.asBytes(&@as(i32, 1));
     try std.posix.setsockopt(sock, linux.SOL.IPV6, linux.IPV6.V6ONLY, std.mem.asBytes(&@as(i32, 0)));
     try std.posix.setsockopt(sock, linux.SOL.IPV6, linux.IPV6.TRANSPARENT, yes);
     try std.posix.setsockopt(sock, linux.SOL.IP, linux.IP.TRANSPARENT, yes);
     if (slot == .udp) {
+        try std.posix.setsockopt(sock, linux.SOL.SOCKET, linux.SO.REUSEADDR, yes);
         try std.posix.setsockopt(sock, linux.SOL.IP, linux.IP.RECVORIGDSTADDR, yes);
         try std.posix.setsockopt(sock, linux.SOL.IPV6, linux.IPV6.RECVORIGDSTADDR, yes);
     }

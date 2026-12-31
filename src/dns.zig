@@ -92,7 +92,11 @@ pub const DomainTable = struct {
     bindings: usize = 0,
     victim: usize = 0,
 
-    pub const Snapshot = struct { names: []const []const u8 = &.{}, projection: ?abi.Projection = null };
+    pub const Snapshot = struct {
+        count: usize = 0,
+        host: ?[]const u8 = null,
+        projection: ?abi.Projection = null,
+    };
 
     fn deinit(self: *DomainTable) void {
         for (self.entries.values()) |*bucket| bucket.deinit(self.gpa);
@@ -100,15 +104,17 @@ pub const DomainTable = struct {
     }
 
     // Caller owns the snapshot; no table pointers escape the lock.
-    pub fn lookup(self: *DomainTable, arena: Allocator, address: abi.Address) !Snapshot {
+    pub fn lookup(self: *DomainTable, buf: *[std.Io.net.HostName.max_len]u8, address: abi.Address) Snapshot {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const bucket = self.entries.getPtr(address) orelse return .{};
         const now = std.Io.Clock.boot.now(self.io).toMilliseconds();
         const projection = if (bucket.next_expiry <= now or bucket.retry) self.sync(address, bucket, now) else bucket.projected;
-        const names = try arena.alloc([]const u8, bucket.names.count());
-        for (names, bucket.names.keys()) |*dest, name| dest.* = try arena.dupe(u8, name);
-        return .{ .names = names, .projection = projection };
+        const count = bucket.names.count();
+        if (count != 1) return .{ .count = count, .projection = projection };
+        const name = bucket.names.keys()[0];
+        @memcpy(buf[0..name.len], name);
+        return .{ .count = count, .host = buf[0..name.len], .projection = projection };
     }
 
     fn sync(self: *DomainTable, address: abi.Address, bucket: *Bucket, now: i64) ?abi.Projection {

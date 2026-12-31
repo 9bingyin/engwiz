@@ -75,12 +75,25 @@ pub fn deleteDomain(self: *const Controller, address: abi.Address) !void {
     try deleteAddress(try self.map("engwiz_domains"), address);
 }
 
-pub fn lookup(self: *const Controller, flow: abi.Flow) !?abi.Route {
-    var route: abi.Route = undefined;
-    errors.check(c.bpf_map__lookup_elem(self.routes, &flow, @sizeOf(abi.Flow), &route, @sizeOf(abi.Route), 0)) catch |err| {
+fn lookupFlow(comptime T: type, m: *c.struct_bpf_map, flow: abi.Flow) !?T {
+    var value: T = undefined;
+    errors.check(c.bpf_map__lookup_elem(m, &flow, @sizeOf(abi.Flow), &value, @sizeOf(T), 0)) catch |err| {
         if (err == error.ENOENT) return null;
         return err;
     };
+    return value;
+}
+
+pub fn lookup(self: *const Controller, flow: abi.Flow) !?abi.Route {
+    return lookupFlow(abi.Route, self.routes, flow);
+}
+
+pub fn interceptedRoute(self: *const Controller, flow: abi.Flow) !abi.Route {
+    const route = try self.lookup(flow) orelse blk: {
+        const path = try lookupFlow(abi.Path, try self.map("engwiz_paths"), flow) orelse return error.MissingRoute;
+        break :blk path.route;
+    };
+    if (route.action != .proxy) return error.UnexpectedRoute;
     return route;
 }
 

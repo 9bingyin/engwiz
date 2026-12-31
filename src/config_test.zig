@@ -197,6 +197,26 @@ test "unknown domain and conflicting names only defer on domain-capable services
     try t.expect(!try stun.policy.shouldSniff(null, conflict, ip, tcp, 3478));
 }
 
+test "protocol miss retains unambiguous domain decisions unless sniffing supplies a name" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var cfg = try config.parse(&arena, t.io, "projection",
+        \\{"gateway":{"lan":"a"},"outbounds":{"p":{"address":"host:1080"},"q":{"address":"host:1081"}},
+        \\ "sniffing":{"enable":true,"protocols":["http"]},
+        \\ "route":{"rules":["PROTOCOL,http,p","DOMAIN-SUFFIX,deny.test,block","DOMAIN-SUFFIX,pass.test,direct","DOMAIN-SUFFIX,via.test,q","MATCH,p"]}}
+    );
+    defer cfg.deinit();
+    const p = &cfg.policy;
+    for ([_][]const u8{ "deny.test", "pass.test", "via.test" }) |name| {
+        const projection: abi.Projection = .{ .bits = try p.matchDomain(name) };
+        try t.expect(try p.shouldSniff(null, projection, ip, tcp, 80));
+        try t.expectEqual(try p.matchRoute(name, ip, tcp, 80, null), try p.matchProjected(null, projection, ip, tcp, 80, null));
+        try t.expectEqual(p.fallback, try p.matchProjected("other.test", projection, ip, tcp, 80, null));
+    }
+    const conflict: abi.Projection = .{ .bits = try p.matchDomain("deny.test"), .conflict_slot = 1 };
+    try t.expectEqual(p.fallback, try p.matchProjected(null, conflict, ip, tcp, 80, null));
+}
+
 test "disabled sniffing does not install redundant skip prefixes" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
