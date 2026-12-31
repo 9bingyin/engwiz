@@ -39,6 +39,7 @@
               zls
               pkg-config
               libbpf
+              pcre2
               bpftools
               iproute2
             ];

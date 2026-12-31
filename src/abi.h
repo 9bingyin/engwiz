@@ -24,6 +24,11 @@ struct engwiz_flow {
     __u16 reserved;
 };
 
+#define ENGWIZ_WORDS 4
+struct engwiz_bitmap {
+    __u64 words[ENGWIZ_WORDS];
+};
+
 struct engwiz_route {
     __u32 action, outbound, mark;
 };

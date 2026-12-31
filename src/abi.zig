@@ -27,6 +27,28 @@ pub const Path = extern struct {
     reserved: u16 = 0,
 };
 
+pub const Bitmap = extern struct {
+    words: [c.ENGWIZ_WORDS]u64 = @splat(0),
+    pub const capacity = c.ENGWIZ_WORDS * 64;
+
+    pub fn single(index: usize) Bitmap {
+        var bits: Bitmap = .{};
+        bits.words[index / 64] = @as(u64, 1) << @intCast(index % 64);
+        return bits;
+    }
+
+    pub fn merge(self: *Bitmap, other: Bitmap) void {
+        for (&self.words, other.words) |*word, value| word.* |= value;
+    }
+
+    pub fn first(self: Bitmap) ?usize {
+        for (self.words, 0..) |word, i| {
+            if (word != 0) return i * 64 + @ctz(word);
+        }
+        return null;
+    }
+};
+
 pub const Route = extern struct {
     action: Action = .direct,
     outbound: u32 = 0,
@@ -67,6 +89,7 @@ test "C and Zig map and rodata layouts" {
     try checkLayout(Address, c.struct_engwiz_address);
     try checkLayout(Flow, c.struct_engwiz_flow);
     try checkLayout(Path, c.struct_engwiz_path);
+    try checkLayout(Bitmap, c.struct_engwiz_bitmap);
     try checkLayout(Route, c.struct_engwiz_route);
     try checkLayout(Cidr4, c.struct_engwiz_cidr4);
     try checkLayout(Cidr6, c.struct_engwiz_cidr6);

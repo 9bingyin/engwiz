@@ -105,9 +105,10 @@ pub const Network = struct {
     udp: i32,
 
     // ip must fork synchronously on the calling OS thread inside withNetns (std.Io.Threaded).
-    pub fn init(io: std.Io, lan: [:0]const u8, wan: [:0]const u8, mode: LinkMode) !Network {
-        const lan_index = try index(lan);
-        const wan_index = try index(wan);
+    pub fn init(io: std.Io, lan: ?[:0]const u8, wan: ?[:0]const u8, mode: LinkMode) !Network {
+        if (lan == null and wan == null) return error.MissingInterface;
+        const lan_index = if (lan) |name| try index(name) else 0;
+        const wan_index = if (wan) |name| try index(name) else 0;
         if (lan_index == wan_index) return error.ConflictingInterfaces;
         const ns = try Namespace.init();
         errdefer ns.deinit();

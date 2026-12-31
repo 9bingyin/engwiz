@@ -25,30 +25,29 @@ const volatile struct engwiz_config engwiz_cfg SEC(".rodata.cfg");
 
 // Key/value budgets exclude kernel bookkeeping. 64K flows cost 10.75 MiB across the LRUs.
 #define ENGWIZ_FLOW_CAPACITY (64 * 1024)
-#define ENGWIZ_SERVICE_CAPACITY (2 * 65536)
 #define ENGWIZ_LOCAL_CAPACITY (32 * 1024 / (sizeof(struct engwiz_address) + sizeof(__u8)))
-#define ENGWIZ_DOMAIN_CAPACITY (2 * 1024 * 1024 / (sizeof(struct engwiz_address) + sizeof(__u64)))
-#define ENGWIZ_PREFIX_CAPACITY(key) (8 * 1024 * 1024 / (sizeof(key) + sizeof(struct engwiz_route)))
+#define ENGWIZ_DOMAIN_CAPACITY (2 * 1024 * 1024 / (sizeof(struct engwiz_address) + sizeof(struct engwiz_bitmap)))
 #define ENGWIZ_UDP_IDLE_NS (30ULL * 1000000000) // Linux's default unreplied UDP timeout.
 
 struct { ENGWIZ_MAP(SOCKMAP, 2, __u32, __u64); } engwiz_sockets SEC(".maps");
 struct { ENGWIZ_MAP(LRU_HASH, ENGWIZ_FLOW_CAPACITY, struct engwiz_flow, struct engwiz_path); } engwiz_paths SEC(".maps");
 struct { ENGWIZ_MAP(LRU_HASH, ENGWIZ_FLOW_CAPACITY, struct engwiz_flow, struct engwiz_route); } engwiz_routes SEC(".maps");
 struct { ENGWIZ_MAP(LRU_HASH, ENGWIZ_FLOW_CAPACITY, struct engwiz_flow, __u64); } engwiz_udp SEC(".maps");
+struct { ENGWIZ_MAP(ARRAY, ENGWIZ_WORDS * 64, __u32, struct engwiz_route); } engwiz_actions SEC(".maps");
 struct {
-    ENGWIZ_LAZY_MAP(HASH, ENGWIZ_SERVICE_CAPACITY, struct engwiz_service, struct engwiz_route);
+    ENGWIZ_LAZY_MAP(HASH, 1, struct engwiz_service, struct engwiz_bitmap);
 } engwiz_services SEC(".maps");
 struct {
     ENGWIZ_LAZY_MAP(HASH, ENGWIZ_LOCAL_CAPACITY, struct engwiz_address, __u8);
 } engwiz_local SEC(".maps");
 struct {
-    ENGWIZ_LAZY_MAP(HASH, ENGWIZ_DOMAIN_CAPACITY, struct engwiz_address, __u64);
+    ENGWIZ_LAZY_MAP(HASH, ENGWIZ_DOMAIN_CAPACITY, struct engwiz_address, struct engwiz_bitmap);
 } engwiz_domains SEC(".maps");
 struct {
-    ENGWIZ_LAZY_MAP(LPM_TRIE, ENGWIZ_PREFIX_CAPACITY(struct engwiz_cidr4), struct engwiz_cidr4, struct engwiz_route);
+    ENGWIZ_LAZY_MAP(LPM_TRIE, 1, struct engwiz_cidr4, struct engwiz_bitmap);
 } engwiz_v4 SEC(".maps");
 struct {
-    ENGWIZ_LAZY_MAP(LPM_TRIE, ENGWIZ_PREFIX_CAPACITY(struct engwiz_cidr6), struct engwiz_cidr6, struct engwiz_route);
+    ENGWIZ_LAZY_MAP(LPM_TRIE, 1, struct engwiz_cidr6, struct engwiz_bitmap);
 } engwiz_v6 SEC(".maps");
 
 struct engwiz_packet {
@@ -172,37 +171,54 @@ static __always_inline int engwiz_special(const struct engwiz_flow *flow)
 {
     const __u8 *ip = flow->dst.bytes;
     if (flow->version == 4)
-        return !ip[0] || ip[0] == 10 || ip[0] == 127 || ip[0] >= 224 ||
-               (ip[0] == 169 && ip[1] == 254) || (ip[0] == 172 && (ip[1] & 0xf0) == 16) ||
-               (ip[0] == 192 && ip[1] == 168);
+        return !ip[0] || ip[0] == 127 || ip[0] >= 224 ||
+               (ip[0] == 169 && ip[1] == 254);
     __u8 high = 0;
 #pragma unroll
     for (int i = 0; i < 15; i++)
         high |= ip[i];
-    return ip[0] == 0xff || (ip[0] & 0xfe) == 0xfc ||
+    return ip[0] == 0xff ||
            (ip[0] == 0xfe && (ip[1] & 0xc0) == 0x80) ||
            !high;
 }
 
-static __always_inline struct engwiz_route engwiz_classify(const struct engwiz_flow *flow)
+static __always_inline void engwiz_merge(struct engwiz_bitmap *bits, const struct engwiz_bitmap *other)
 {
-    struct engwiz_service key = { .port = bpf_ntohs(flow->dport), .protocol = flow->protocol };
-    struct engwiz_route *route = bpf_map_lookup_elem(&engwiz_services, &key);
-    if (!route) {
-        key.port = 0;
-        route = bpf_map_lookup_elem(&engwiz_services, &key);
-    }
-    if (!route && flow->version == 4) {
+    if (!other)
+        return;
+#pragma unroll
+    for (int i = 0; i < ENGWIZ_WORDS; i++)
+        bits->words[i] |= other->words[i];
+}
+
+static __always_inline struct engwiz_route engwiz_classify(const struct engwiz_flow *flow,
+                                                           const struct engwiz_address *dst)
+{
+    struct engwiz_bitmap bits = {};
+    if (flow->version == 4) {
         struct engwiz_cidr4 cidr = { .prefix = 32 };
         __builtin_memcpy(cidr.bytes, &flow->dst, 4);
-        route = bpf_map_lookup_elem(&engwiz_v4, &cidr);
-    } else if (!route) {
+        engwiz_merge(&bits, bpf_map_lookup_elem(&engwiz_v4, &cidr));
+    } else {
         struct engwiz_cidr6 cidr = { .prefix = 128 };
         __builtin_memcpy(cidr.bytes, &flow->dst, 16);
-        route = bpf_map_lookup_elem(&engwiz_v6, &cidr);
+        engwiz_merge(&bits, bpf_map_lookup_elem(&engwiz_v6, &cidr));
     }
-    if (route)
-        return *route;
+    engwiz_merge(&bits, bpf_map_lookup_elem(&engwiz_domains, dst));
+    struct engwiz_service key = { .port = bpf_ntohs(flow->dport), .protocol = flow->protocol };
+    engwiz_merge(&bits, bpf_map_lookup_elem(&engwiz_services, &key));
+    key.port = 0;
+    engwiz_merge(&bits, bpf_map_lookup_elem(&engwiz_services, &key));
+
+#pragma unroll
+    for (int i = 0; i < ENGWIZ_WORDS; i++) {
+        if (!bits.words[i])
+            continue;
+        __u32 index = 64 * i + __builtin_ctzll(bits.words[i]);
+        const struct engwiz_route *route = bpf_map_lookup_elem(&engwiz_actions, &index);
+        if (route)
+            return *route;
+    }
     return engwiz_cfg.fallback;
 }
 
@@ -289,7 +305,7 @@ static __always_inline int engwiz_route_packet(struct __sk_buff *skb, int local,
     } else {
         if (flow->protocol == IPPROTO_UDP && engwiz_udp_reply(flow, 0))
             return TCX_NEXT;
-        route = engwiz_classify(flow);
+        route = engwiz_classify(flow, &dst);
         if (bpf_map_update_elem(&engwiz_routes, flow, &route, BPF_ANY) && route.action == ENGWIZ_PROXY)
             return TCX_DROP;
     }
@@ -326,7 +342,7 @@ static __always_inline int engwiz_route_packet(struct __sk_buff *skb, int local,
 SEC("tcx/ingress")
 int lan_ingress(struct __sk_buff *skb)
 {
-    if (skb->ifindex == engwiz_cfg.wan_index)
+    if (engwiz_cfg.wan_index && skb->ifindex == engwiz_cfg.wan_index)
         return engwiz_observe(skb, engwiz_cfg.wan_l2);
     return engwiz_route_packet(skb, 0, engwiz_cfg.lan_l2);
 }
@@ -334,7 +350,7 @@ int lan_ingress(struct __sk_buff *skb)
 SEC("tcx/egress")
 int wan_egress(struct __sk_buff *skb)
 {
-    if (skb->ifindex == engwiz_cfg.lan_index)
+    if (engwiz_cfg.lan_index && skb->ifindex == engwiz_cfg.lan_index)
         return engwiz_observe(skb, engwiz_cfg.lan_l2);
     if (skb->ingress_ifindex || skb->mark == engwiz_cfg.bypass_mark)
         return TCX_NEXT;

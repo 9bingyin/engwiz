@@ -8,6 +8,8 @@
 #include <linux/veth.h>
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
+#define PCRE2_CODE_UNIT_WIDTH 8
+#include <pcre2.h>
 
 // translate-c treats __sk_buff as opaque because of its bitfields.
 enum {

@@ -1,14 +1,50 @@
 const std = @import("std");
 const engwiz = @import("engwiz");
 
+fn usage() u8 {
+    std.debug.print("Usage: engwiz [--check | --dataplane-only] [-c] <config.json|config.jsonc>\n", .{});
+    return 2;
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    const veth = args.len == 4 and std.mem.eql(u8, args[3], "--veth");
-    if (args.len != 3 and !veth) {
-        std.debug.print("Usage: engwiz <LAN> <WAN> [--veth]\n", .{});
-        return 2;
+    var mode: enum { run, check, dataplane_only } = .run;
+    var path: ?[]const u8 = null;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        if (mode == .run and std.mem.eql(u8, args[i], "--check")) {
+            mode = .check;
+            continue;
+        }
+        if (mode == .run and std.mem.eql(u8, args[i], "--dataplane-only")) {
+            mode = .dataplane_only;
+            continue;
+        }
+        if (path != null) return usage();
+        if (std.mem.eql(u8, args[i], "-c")) {
+            i += 1;
+            if (i == args.len) return usage();
+        } else if (std.mem.startsWith(u8, args[i], "-")) return usage();
+        path = args[i];
     }
-
+    const file = path orelse return usage();
+    var config = engwiz.config.load(init.arena, init.io, file) catch |err| {
+        std.log.err("{s}: {t}", .{ file, err });
+        return 2;
+    };
+    defer config.deinit();
+    if (mode == .check) {
+        std.log.info("configuration valid: {d} slots, {d} prefixes", .{ config.policy.actions.items.len, config.policy.prefixes.items.len });
+        return 0;
+    }
+    if (config.policy.usesProxy()) {
+        if (mode != .dataplane_only) {
+            std.log.err("proxy forwarding is not implemented; use --check or --dataplane-only for isolated tests", .{});
+            return 2;
+        }
+        std.log.warn("dataplane only: redirected proxy traffic will not be forwarded", .{});
+    }
+    const g = config.settings.gateway;
     var signals = std.posix.sigemptyset();
     std.posix.sigaddset(&signals, .INT);
     std.posix.sigaddset(&signals, .TERM);
@@ -17,12 +53,12 @@ pub fn main(init: std.process.Init) !u8 {
     const linux = std.os.linux;
     const signal_fd = try std.posix.signalfd(-1, &signals, linux.SFD.CLOEXEC);
     defer _ = linux.close(signal_fd);
-    const net = try engwiz.network.Network.init(init.io, args[1], args[2], if (veth) .veth else .auto);
+    const net = try engwiz.network.Network.init(init.io, g.lan, g.wan, config.link_mode);
     defer net.deinit(init.io);
-    var controller = try engwiz.Controller.init(init.gpa, &net, .{});
+    var controller = try engwiz.Controller.init(init.gpa, &net, &config.policy);
     defer controller.deinit();
-    std.log.info("TCX active: LAN={s} WAN={s} link={s} default=direct", .{
-        args[1], args[2], if (net.netkit) "netkit" else "veth",
+    std.log.info("TCX active: LAN={s} WAN={s} link={s} fallback={t}", .{
+        g.lan orelse "-", g.wan orelse "-", if (net.netkit) "netkit" else "veth", config.policy.fallback.action,
     });
     var fds = [_]linux.pollfd{
         .{ .fd = signal_fd, .events = linux.POLL.IN },

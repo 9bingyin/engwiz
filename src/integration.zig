@@ -3,6 +3,7 @@ const linux = std.os.linux;
 const c = @import("c");
 const abi = @import("abi.zig");
 const network = @import("network.zig");
+const Policy = @import("routing.zig").Policy;
 const Controller = @import("controller.zig");
 const check = @import("errors.zig").check;
 const expect = std.testing.expect;
@@ -139,9 +140,16 @@ fn flow(src: anytype, dst: @TypeOf(src), protocol: u8) abi.Flow {
     return .{ .src = address(src), .dst = address(dst), .sport = src.port, .dport = dst.port, .version = if (src.family == linux.AF.INET) 4 else 6, .protocol = protocol };
 }
 
+fn setAction(controller: *Controller, bits: abi.Bitmap, route: abi.Route) !void {
+    const index: u32 = @intCast(bits.first() orelse return error.MissingAction);
+    const actions = c.bpf_object__find_map_by_name(controller.object, "engwiz_actions") orelse return error.MissingMap;
+    try check(c.bpf_map__update_elem(actions, &index, @sizeOf(u32), &route, @sizeOf(abi.Route), 0));
+}
+
 const Gateway = struct {
     net: *const network.Network,
     controller: *Controller,
+    rules: *const Policy,
 
     fn exchange(self: Gateway, dst: anytype) !void {
         const T = @TypeOf(dst);
@@ -154,11 +162,12 @@ const Gateway = struct {
         const server: i32 = @intCast(accepted);
         defer _ = linux.close(server);
         const key = flow(try source(tcp, T), dst, linux.IPPROTO.TCP);
-        try expect((try self.controller.lookup(key)).?.action == .proxy);
+        const proxy = (try self.controller.lookup(key)).?;
+        try expect(proxy.action == .proxy and proxy.outbound == 1);
+        const service = self.rules.services.get(.{ .protocol = key.protocol, .port = std.mem.bigToNative(u16, key.dport) }) orelse return error.MissingService;
         // Evict the result alone after a rule change, then both LRUs.
-        const service: abi.Service = .{ .port = 443, .protocol = linux.IPPROTO.TCP };
         for ([_]abi.Action{ .direct, .direct, .block }, 0..) |action, i| {
-            try self.controller.putService(service, .{ .action = action });
+            try setAction(self.controller, service, .{ .action = action });
             try evict(self.controller, "engwiz_routes", key);
             if (i != 0) try evict(self.controller, "engwiz_paths", key);
             try send(tcp);
@@ -168,7 +177,7 @@ const Gateway = struct {
             try expect((try self.controller.lookup(key)).?.action == .proxy);
         }
 
-        try self.controller.putService(service, .{ .action = .proxy });
+        try setAction(self.controller, service, proxy);
         try bulkTcp(tcp, server);
         try bulkTcp(server, tcp);
 
@@ -237,7 +246,7 @@ fn verdict(controller: *Controller, frame: []const u8, expected: i32, options: P
     if (options.expected_mark) |mark| try std.testing.expectEqual(mark, skb[c.ENGWIZ_SKB_MARK]);
 }
 
-fn policy(controller: *Controller, io: std.Io, wan: ?u32) !void {
+fn policy(controller: *Controller, rules: *const Policy, io: std.Io, wan: ?u32) !void {
     var frame = [_]u8{
         2,    0, 0,   0,  0,   1, 2,    0, 0,  0,  0, 2, 8,   0,
         0x45, 0, 0,   28, 0,   0, 0,    0, 64, 17, 0, 0, 192, 168,
@@ -273,6 +282,8 @@ fn policy(controller: *Controller, io: std.Io, wan: ?u32) !void {
     v6[74] = 0x50;
     v6[75] = 2;
     try verdict(controller, &v6, c.TCX_DROP, .{});
+    try verdict(controller, &v6, c.TCX_DROP, .{ .gso_size = 1400 }); // MATCH,block
+    v6[65] = 80;
     try verdict(controller, &v6, c.TCX_NEXT, .{ .gso_size = 1400 });
 
     const dst: linux.sockaddr.in = .{ .addr = be(u32, 0xcb007101), .port = be(u16, 53) };
@@ -296,14 +307,14 @@ fn policy(controller: *Controller, io: std.Io, wan: ?u32) !void {
         reply[36..38].* = @bitCast(key.sport);
         try verdict(controller, &reply, c.TCX_NEXT, .{ .ifindex = index });
     }
-    const cidr: abi.Cidr4 = .{ .prefix = 24, .bytes = .{ 203, 0, 113, 0 } };
-    try controller.putCidr4(cidr, .{ .mark = 123 });
+    const local: abi.Address = .{ .ip = address(dst), .version = 4 };
+    const prefix = rules.matchIp(local).bits;
+    try setAction(controller, prefix, .{ .mark = 123 });
     try verdict(controller, &frame, c.TCX_NEXT, .{ .expected_mark = 123 });
-    try controller.putCidr4(cidr, .{ .action = .block });
+    try setAction(controller, prefix, .{ .action = .block });
     try send(udp);
     try expect((try controller.lookup(key)).?.action == .block);
 
-    const local: abi.Address = .{ .ip = address(dst), .version = 4 };
     for ([_][]const u8{ "add", "del" }, [_]bool{ true, false }) |op, present| {
         try ip(io, &.{ "ip", "addr", op, "203.0.113.1/32", "dev", "lo" });
         try readable(controller.address_fd);
@@ -315,6 +326,59 @@ fn policy(controller: *Controller, io: std.Io, wan: ?u32) !void {
         try expect(controller.addresses.contains(local) == present);
         try verdict(controller, &frame, if (present) c.TCX_NEXT else c.TCX_DROP, .{});
     }
+}
+
+fn ordered(controller: *Controller, rules: *const Policy) !void {
+    const services = c.bpf_object__find_map_by_name(controller.object, "engwiz_services") orelse return error.MissingMap;
+    try std.testing.expectEqual(rules.services.count(), c.bpf_map__max_entries(services));
+    var frame = [_]u8{
+        2,    0, 0,   0,  0,   1, 2,    0, 0,  0,   0, 2, 8,   0,
+        0x45, 0, 0,   28, 0,   0, 0,    0, 64, 17,  0, 0, 192, 168,
+        7,    2, 198, 51, 100, 1, 0x80, 1, 1,  187, 0, 8, 0,   0,
+    };
+    const src: linux.sockaddr.in = .{ .addr = be(u32, 0xc0a80702), .port = be(u16, 32769) };
+    for ([_]struct { u32, ?[]const u8, u16, abi.Action }{
+        .{ 0xc6336401, "Host123.test.", 443, .proxy },
+        .{ 0xc6336401, "later.test", 443, .direct },
+        .{ 0xc6336401, null, 443, .direct },
+        .{ 0xc6336501, "later.test", 443, .proxy },
+        .{ 0xc6336501, null, 443, .block },
+        .{ 0x0a000001, null, 443, .proxy },
+        .{ 0xc0000211, null, 8010, .block },
+        .{ 0xc0000211, "last.test", 8888, .proxy },
+        .{ 0xc0000211, null, 8888, .direct },
+    }) |case| {
+        const dst: linux.sockaddr.in = .{ .addr = be(u32, case[0]), .port = be(u16, case[2]) };
+        const addr: abi.Address = .{ .version = 4, .ip = address(dst) };
+        try controller.putDomain(addr, if (case[1]) |host| try rules.matchDomain(host) else .{});
+        frame[30..34].* = @bitCast(dst.addr);
+        frame[36..38].* = @bitCast(dst.port);
+        const expected = try rules.matchRoute(case[1], addr, linux.IPPROTO.UDP, case[2]);
+        try std.testing.expectEqual(case[3], expected.action);
+        try verdict(controller, &frame, switch (expected.action) {
+            .direct => c.TCX_NEXT,
+            .block => c.TCX_DROP,
+            .proxy => c.TCX_REDIRECT,
+        }, .{});
+        try std.testing.expectEqual(expected, (try controller.lookup(flow(src, dst, linux.IPPROTO.UDP))).?);
+    }
+
+    const dst6: abi.Address = .{ .version = 6, .ip = .{ .bytes = (try std.Io.net.Ip6Address.parse("2001:db8:1::2", 0)).bytes } };
+    var v6: [14 + 40 + 8]u8 = @splat(0);
+    v6[12..15].* = .{ 0x86, 0xdd, 0x60 };
+    v6[19] = 8;
+    v6[20] = linux.IPPROTO.UDP;
+    v6[38..54].* = dst6.ip.bytes;
+    v6[54..62].* = .{ 128, 1, 0, 53, 0, 8, 0, 0 };
+    try std.testing.expectEqual(.block, (try rules.matchRoute(null, dst6, linux.IPPROTO.UDP, 53)).action);
+    try verdict(controller, &v6, c.TCX_DROP, .{});
+    try controller.putDomain(dst6, try rules.matchDomain("later.test"));
+    try verdict(controller, &v6, c.TCX_REDIRECT, .{});
+    try controller.putDomain(dst6, .{});
+    try controller.putDomain(dst6, .{});
+    const domains = c.bpf_object__find_map_by_name(controller.object, "engwiz_domains") orelse return error.MissingMap;
+    var bits: abi.Bitmap = undefined;
+    try std.testing.expectError(error.ENOENT, check(c.bpf_map__lookup_elem(domains, &dst6, @sizeOf(abi.Address), &bits, @sizeOf(abi.Bitmap), 0)));
 }
 
 fn partialRefresh(controller: *Controller, io: std.Io) !void {
@@ -343,18 +407,52 @@ pub fn main(init: std.process.Init) !void {
     const client = try network.Namespace.init();
     defer client.deinit();
     try topology(io, client);
+    var cfg = try @import("config.zig").parse(init.arena, io, "integration",
+        \\{"gateway":{"lan":"lan","wan":"wan"},"outbounds":{"a":{"address":"127.0.0.1:1080"},"b":{"address":"127.0.0.1:1081"}},
+        \\ "route":{"rules":["DOMAIN-REGEX,^(?:first|host\\d{2,4})\\.test$,a","IP-CIDR,198.51.100.0/24,direct",
+        \\ "DOMAIN,later.test,b","IP-CIDR,198.51.0.0/16,block","IP-CIDR,198.51.100.0/25,block",
+        \\ "DST-PORT,443,a","IP-CIDR,203.0.113.0/24,direct","DST-PORT,8000-8010,block","IP-CIDR6,2001:db8::/32,block","IP-CIDR,2001:db8:1::/48,direct","DST-PORT,80,direct","MATCH,block"]}}
+    );
+    defer cfg.deinit();
+    const arena = init.arena.allocator();
+    const rules = &cfg.policy;
+    // The last two bits compete with the earlier port and prefix rules.
+    while (rules.actions.items.len < abi.Bitmap.capacity - 2) {
+        _ = try rules.slot(arena, .{ .mark = @intCast(rules.actions.items.len) });
+    }
+    try rules.addDomain(arena, .exact, "last.test", try rules.slot(arena, .{ .action = .proxy, .outbound = 2 }));
+    try rules.addService(arena, linux.IPPROTO.UDP, 0, (try rules.slot(arena, .{ .mark = 42 })).bits);
+
+    {
+        const net = try network.Network.init(io, "lan", null, .auto);
+        defer net.deinit(io);
+        var controller = try Controller.init(init.gpa, &net, rules);
+        defer controller.deinit();
+        try expect(controller.count == 4);
+        try ordered(&controller, rules);
+        try client.withNetns(Gateway{ .net = &net, .controller = &controller, .rules = rules }, Gateway.exercise);
+        std.log.info("LAN only: ordered IP/domain/service decisions and proxy exchange passed", .{});
+    }
     for ([_]bool{ true, false }) |ethernet| {
         try setupWan(io, ethernet);
+        if (ethernet) {
+            const net = try network.Network.init(io, null, "wan", .auto);
+            defer net.deinit(io);
+            var controller = try Controller.init(init.gpa, &net, rules);
+            defer controller.deinit();
+            try expect(controller.count == 4);
+            const gateway: Gateway = .{ .net = &net, .controller = &controller, .rules = rules };
+            try gateway.exercise();
+            std.log.info("WAN only: proxy exchange passed", .{});
+        }
         for ([_]network.LinkMode{ .auto, .veth }) |mode| {
             {
                 const net = try network.Network.init(io, "lan", "wan", mode);
                 defer net.deinit(io);
-                var controller = try Controller.init(init.gpa, &net, .{});
+                var controller = try Controller.init(init.gpa, &net, rules);
                 defer controller.deinit();
-                try policy(&controller, io, if (ethernet) net.wan_index else null);
-                for ([_]u8{ linux.IPPROTO.TCP, linux.IPPROTO.UDP }) |protocol|
-                    try controller.putService(.{ .port = 443, .protocol = protocol }, .{ .action = .proxy });
-                const gateway: Gateway = .{ .net = &net, .controller = &controller };
+                try policy(&controller, rules, io, if (ethernet) net.wan_index else null);
+                const gateway: Gateway = .{ .net = &net, .controller = &controller, .rules = rules };
                 try gateway.exercise();
                 try client.withNetns(gateway, Gateway.exercise);
                 if (ethernet and mode == .auto) try partialRefresh(&controller, io);

@@ -1,0 +1,322 @@
+const std = @import("std");
+const config = @import("config.zig");
+const abi = @import("abi.zig");
+const Policy = @import("routing.zig").Policy;
+const t = std.testing;
+const tcp = std.os.linux.IPPROTO.TCP;
+const udp = std.os.linux.IPPROTO.UDP;
+const ip: abi.Address = .{ .version = 4, .ip = .{ .bytes = .{ 203, 0, 113, 7 } ++ @as([12]u8, @splat(0)) } };
+
+fn fixture(tmp: t.TmpDir, arena: *std.heap.ArenaAllocator, name: []const u8, data: []const u8) !config.Config {
+    try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = data });
+    const path = try tmp.dir.realPathFileAlloc(t.io, name, arena.allocator());
+    return config.load(arena, t.io, path);
+}
+
+test "JSONC keeps escaped strings, strips comments and trailing commas regardless of extension" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const data =
+        \\{ "gateway":{"lan":"lan",}, // WAN omitted
+        \\  "outbounds":{"edge":{"address":"localhost:1080", "username":"abc", "password":"//x\"/* */\\",}},
+        \\  "dns":{"listen":["[fd00::1]:53",],"upstream":"127.0.0.1:5353","reject_qtypes":["HTTPS"]},
+        \\  "route":{"rules":["NETWORK,tcp,direct","MATCH,edge", /*
+        \\  */ ],}, }
+    ;
+    for ([_][]const u8{ "a.json", "a.jsonc", "config" }) |name| {
+        var cfg = try fixture(tmp, &arena, name, data);
+        defer cfg.deinit();
+        try t.expectEqualStrings("//x\"/* */\\", cfg.settings.outbounds.get("edge").?.password.?);
+        try t.expect(cfg.settings.outbounds.get("edge").?.udp);
+        try t.expectEqualStrings("lan", cfg.settings.gateway.lan.?);
+        try t.expectEqual(30, cfg.settings.sniffing.timeout_ms);
+        try t.expectEqual(1, cfg.policy.fallback.outbound);
+        try t.expect(cfg.policy.usesProxy());
+    }
+    try t.expectError(error.UnterminatedComment, fixture(tmp, &arena, "b.jsonc", "{/*"));
+}
+
+test "reject incomplete, ambiguous and malformed policies" {
+    t.log_level = .err;
+    defer t.log_level = .warn;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const start = "{\"gateway\":{\"wan\":\"wan\"},";
+    const rules = start ++ "\"route\":{\"rules\":[\"";
+    const end = "\",\"MATCH,direct\"]}}";
+    const final = "\"route\":{\"rules\":[\"MATCH,block\"]}}";
+    for ([_]struct { anyerror, []const u8 }{
+        .{ error.UnexpectedToken, "{\"gateway\":{\"lan\":[101,116,104,48]}," ++ final },
+        .{ error.UnexpectedToken, start ++ "\"route\":{\"rules\":[[77,65,84,67,72,44,98,108,111,99,107]]}}" },
+        .{ error.UnexpectedToken, start ++ "\"sniffing\":{\"timeout_ms\":\"123\"}," ++ final },
+        .{ error.MissingGeoIpPath, rules ++ "GEOIP,cn,direct" ++ end },
+        .{ error.MissingGeoSitePath, start ++ "\"sniffing\":{\"skip\":[\"GEOSITE,cn\"]}," ++ final },
+        .{ error.InvalidDomain, rules ++ "DOMAIN,.example.org,direct" ++ end },
+        .{ error.InvalidDomain, rules ++ "DOMAIN-SUFFIX,..example.org,direct" ++ end },
+        .{ error.InvalidDomain, rules ++ "DOMAIN,x..example.org,direct" ++ end },
+        .{ error.InvalidDomain, rules ++ "DOMAIN,example.org..,direct" ++ end },
+        .{ error.InvalidDomain, rules ++ "DOMAIN,x\\u0007.example.org,direct" ++ end },
+        .{ error.InvalidDomain, rules ++ "DOMAIN," ++ @as([64]u8, @splat('x')) ++ ".org,direct" ++ end },
+        .{ error.MissingInterface, "{\"gateway\":{}," ++ final },
+        .{ error.ConflictingInterfaces, "{\"gateway\":{\"lan\":\"a\",\"wan\":\"a\"}," ++ final },
+        .{ error.InvalidLinkMode, "{\"gateway\":{\"wan\":\"w\",\"link\":\"tun\"}," ++ final },
+        .{ error.UnknownField, start ++ "\"route\":{\"dial_mode\":\"ip\",\"rules\":[]}}" },
+        .{ error.UnknownField, start ++ "\"route\":{\"final\":\"direct\",\"rules\":[]}}" },
+        .{ error.UnknownField, "{\"gateway\":{\"lan\":\"a\",\"geodata_dir\":\".\"}," ++ final },
+        .{ error.MissingMatch, start ++ "\"route\":{\"rules\":[]}}" },
+        .{ error.MissingMatch, rules ++ "NETWORK,tcp,block\"]}}" },
+        .{ error.MatchNotLast, rules ++ "MATCH,block\",\"NETWORK,udp,direct\"]}}" },
+        .{ error.DuplicateMatch, rules ++ "MATCH,block" ++ end },
+        .{ error.InvalidSkip, start ++ "\"sniffing\":{\"skip\":[\"MATCH,direct\"]}," ++ final },
+        .{ error.InvalidGeoSelector, rules ++ "GEOIP,ext:file.dat:cn,block" ++ end },
+        .{ error.InvalidGeoSelector, rules ++ "GEOSITE,ext:file.dat:cn,block" ++ end },
+        .{ error.InvalidRegex, rules ++ "DOMAIN-REGEX,ok,block\",\"DOMAIN-REGEX,(,direct" ++ end },
+        .{ error.InvalidCredentials, start ++ "\"outbounds\":{\"x\":{\"address\":\"a:1\",\"username\":\"u\"}}," ++ final },
+        .{ error.InvalidPort, start ++ "\"dns\":{\"listen\":[\"[::1]:0\"],\"upstream\":\"127.0.0.1:53\"}," ++ final },
+        .{ error.DuplicateField, start ++ "\"route\":{\"rules\":[],\"rules\":[]}}" },
+        .{ error.MissingField, start ++ "\"route\":{}}" },
+        .{ error.UnknownOutbound, rules ++ "MATCH,missing\"]}}" },
+        .{ error.ReservedOutbound, start ++ "\"outbounds\":{\"block\":{\"address\":\"a:1\"}}," ++ final },
+        .{ error.UnknownField, start ++ "\"typo\":1," ++ final },
+        .{ error.InvalidSkip, start ++ "\"sniffing\":{\"skip\":[\"NETWORK,udp\"]}," ++ final },
+        .{ error.InvalidCondition, rules ++ "UNKNOWN,x,direct" ++ end },
+        .{ error.UnknownOutbound, rules ++ "DOMAIN,a,missing" ++ end },
+        .{ error.InvalidPort, rules ++ "DST-PORT,10-1,direct" ++ end },
+        .{ error.InvalidCidr, rules ++ "IP-CIDR,1.2.3.4/33,direct" ++ end },
+        .{ error.InvalidNetwork, rules ++ "NETWORK,icmp,block" ++ end },
+        .{ error.ExtraColumn, rules ++ "NETWORK,tcp,block,x" ++ end },
+        .{ error.InvalidGeoSelector, rules ++ "GEOSITE,tag@!,direct" ++ end },
+    }) |case| try t.expectError(case[0], config.parse(&arena, t.io, "test", case[1]));
+}
+
+test "first match across inherited CIDRs, exact, suffix, keyword, ports and protocol" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var cfg = try config.parse(&arena, t.io, "test",
+        \\{"gateway":{"wan":"wan"},"outbounds":{"p":{"address":"127.0.0.1:1080"}},
+        \\ "sniffing":{"skip":["DOMAIN-SUFFIX,push.test","IP-CIDR,203.0.113.0/25"]},
+        \\ "route":{"rules":["DOMAIN,Exact.test,p","IP-CIDR,203.0.0.0/16,direct",
+        \\ "DOMAIN-SUFFIX,example.org,p","IP-CIDR,203.0.113.1/24,block","DOMAIN-KEYWORD,ALGOLIA,p",
+        \\ "IP-CIDR,203.0.113.0/24,direct","IP-CIDR6,2001:db8::/32,block","DST-PORT,443-445,p","NETWORK,udp,direct","MATCH,block"]}}
+    );
+    defer cfg.deinit();
+    const p = &cfg.policy;
+    const other: abi.Address = .{ .version = 4, .ip = .{ .bytes = @splat(8) } };
+    try t.expect(p.usesProxy());
+    try t.expectEqual(0b101010, p.matchIp(ip).bits.words[0]);
+    for (p.prefixes.items) |prefix| {
+        try t.expectEqual(prefix.len != 25, prefix.needsInstall(p.prefixes.items));
+    }
+    try t.expectEqual(0b10100, (try p.matchDomain("ALGOLIA.Example.org.")).words[0]);
+    try t.expectEqual(0, (try p.matchDomain("notexample.org")).words[0]);
+    try t.expectEqual(1, (try p.matchRoute("exact.TEST.", ip, tcp, 443)).outbound);
+    try t.expectEqual(.direct, (try p.matchRoute("x.exact.test", ip, tcp, 443)).action);
+    try t.expectEqual(.direct, (try p.matchRoute("example.org", ip, tcp, 80)).action);
+    try t.expectEqual(.proxy, (try p.matchRoute(null, other, udp, 445)).action);
+    try t.expectEqual(.direct, (try p.matchRoute(null, other, udp, 446)).action);
+    try t.expectEqual(.block, (try p.matchRoute(null, other, tcp, 446)).action);
+    try t.expect(try p.shouldSkipSniff(null, ip));
+    try t.expect(try p.shouldSkipSniff("a.push.test", other));
+    try t.expect(!try p.shouldSkipSniff("example.org", other));
+}
+
+test "kernel prefixes depend on new route bits, not sniffing flags" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var cfg = try config.parse(&arena, t.io, "test",
+        \\{"gateway":{"lan":"a"},"sniffing":{"skip":["IP-CIDR,10.0.0.0/8"]},
+        \\ "route":{"rules":["IP-CIDR,10.0.0.0/8,block","IP-CIDR,10.1.0.0/16,block",
+        \\ "IP-CIDR,10.1.2.0/24,direct","MATCH,direct"]}}
+    );
+    defer cfg.deinit();
+    const prefixes = cfg.policy.prefixes.items;
+    try t.expectEqual(3, prefixes.len);
+    for (prefixes) |p| {
+        try t.expect(p.hits.skip);
+        try t.expectEqual(p.len != 16, p.needsInstall(prefixes));
+    }
+}
+
+test "parent lookup backtracks across siblings, including /0 and non-byte-aligned IPv6" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var cfg = try config.parse(&arena, t.io, "policy",
+        \\{"gateway":{"lan":"a"},"route":{"rules":[
+        \\ "IP-CIDR,2001:db8::1/128,block","IP-CIDR,2001:db8::/33,direct",
+        \\ "IP-CIDR,2001:db8:1000::/36,block","IP-CIDR,0.0.0.0/0,direct","IP-CIDR,::/0,block","MATCH,block"]}}
+    );
+    defer cfg.deinit();
+    try t.expect(!cfg.policy.usesProxy());
+    try t.expectEqual(.direct, (try cfg.policy.matchRoute(null, ip, tcp, 1)).action);
+    for ([_]struct { []const u8, abi.Action }{
+        .{ "2001:db8::1", .block },
+        .{ "2001:db8:1000::1", .direct },
+        .{ "2001:db8:7fff::", .direct },
+        .{ "2001:db8:8000::", .block },
+    }) |case| {
+        const addr: abi.Address = .{ .version = 6, .ip = .{ .bytes = (try std.Io.net.Ip6Address.parse(case[0], 0)).bytes } };
+        try t.expectEqual(case[1], (try cfg.policy.matchRoute(null, addr, tcp, 1)).action);
+    }
+}
+
+test "DNS endpoint transport defaults and explicit protocols" {
+    const parse = config.DnsEndpoint.parse;
+    try t.expectEqual(.@"tcp+udp", (try parse("[::1]:53", .listen)).transport);
+    try t.expectEqual(.udp, (try parse("dns.test:5353", .upstream)).transport);
+    try t.expectEqual(.tcp, (try parse("tcp://[::1]:53", .upstream)).transport);
+    try t.expectEqual(.udp, (try parse("udp://127.0.0.1:53", .listen)).transport);
+    try t.expectError(error.InvalidAddress, parse("tcp+udp://dns.test:53", .listen));
+    try t.expectEqualStrings("dns.test:53", (try parse("tcp+udp://dns.test:53", .upstream)).address);
+    try t.expectError(error.InvalidDnsTransport, parse("https://dns.test:443", .upstream));
+    try t.expectError(error.InvalidEndpoint, parse("tcp://localhost", .listen));
+}
+
+test "DOMAIN-REGEX preserves commas, priority and sniffing exclusions" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var cfg = try config.parse(&arena, t.io, "regex",
+        \\{"gateway":{"lan":"a"},"sniffing":{"skip":["DOMAIN-REGEX,^(?:skip|备用)\\d{1,2}\\.test$"]},
+        \\ "route":{"rules":["DOMAIN-REGEX,(?i)^(?:ONE|two)\\d{2,4}\\.test$,block","DOMAIN-SUFFIX,test,direct","MATCH,block"]}}
+    );
+    defer cfg.deinit();
+    const p = &cfg.policy;
+    try t.expectEqual(3, (try p.matchDomain("OnE42.Test.")).words[0]);
+    try t.expectEqual(.block, (try p.matchRoute("two1234.test", ip, tcp, 1)).action);
+    try t.expectEqual(.direct, (try p.matchRoute("two12345.test", ip, tcp, 1)).action);
+    try t.expect(try p.shouldSkipSniff("备用12.test", ip));
+    try t.expect(!try p.shouldSkipSniff("skip123.test", ip));
+    try t.expectEqual(null, (try p.matchDomain("\xff")).first());
+    try t.expectEqual(.direct, (try p.matchRoute("\xff.test", ip, tcp, 1)).action);
+    try t.expectEqual(.block, (try p.matchRoute("\xff", ip, tcp, 1)).action);
+    try t.expect(!try p.shouldSkipSniff("\xff", ip));
+}
+
+test "DNS labels, regex deduplication, limits and cleanup" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var cfg = try config.parse(&arena, t.io, "test",
+        \\{"gateway":{"lan":"lan"},"outbounds":{"p":{"address":"host:1080","udp":false}},
+        \\ "sniffing":{"skip":["DOMAIN-REGEX,^x$"]},
+        \\ "route":{"rules":["DOMAIN-REGEX,^x$,block","DOMAIN-REGEX,^x$,direct",
+        \\ "DOMAIN-REGEX,(*NO_JIT)(*LIMIT_MATCH=1)^(a+)+$,block",
+        \\ "DOMAIN,_acme-challenge.example.com,block","DOMAIN-SUFFIX,.Example.com.,direct",
+        \\ "DST-PORT,53,direct","MATCH,block"]}}
+    );
+    defer cfg.deinit();
+    const p = &cfg.policy;
+    try t.expect(!cfg.settings.outbounds.get("p").?.udp);
+    try t.expectEqual(2, p.regexes.count());
+    try t.expectEqual(3, (try p.matchDomain("x")).words[0]);
+    try t.expect(try p.shouldSkipSniff("x", ip));
+    try t.expectEqual(.direct, (try p.matchRoute("aaaa", ip, udp, 53)).action);
+    try t.expectEqual(.direct, (try p.matchRoute("\xff", ip, udp, 53)).action);
+    try t.expectEqual(.block, (try p.matchRoute("_ACME-challenge.example.com.", ip, tcp, 53)).action);
+    try t.expectEqual(.direct, (try p.matchRoute("_443._udp.example.com", ip, tcp, 1)).action);
+    cfg.deinit();
+    try t.expectEqual(0, p.regexes.count());
+    try t.expect(p.scratch == null);
+}
+
+test "concurrent regex lookups share a policy, not match data" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var cfg = try config.parse(&arena, t.io, "test",
+        \\{"gateway":{"wan":"wan"},"route":{"rules":["DOMAIN-REGEX,^api\\d+$,block","MATCH,direct"]}}
+    );
+    defer cfg.deinit();
+    const Worker = struct {
+        fn run(p: *const Policy, name: []const u8, expected: abi.Action, ok: *bool) void {
+            for (0..1000) |_| {
+                const route = p.matchRoute(name, ip, tcp, 443) catch return;
+                if (route.action != expected) return;
+            }
+            ok.* = true;
+        }
+    };
+    var a = false;
+    var b = false;
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{ &cfg.policy, "api42", abi.Action.block, &a });
+    Worker.run(&cfg.policy, "api", .direct, &b);
+    thread.join();
+    try t.expect(a and b);
+}
+
+test "inverse GeoIP complements overlapping CIDRs across both address families" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const ips = comptime field(1, field(1, "inv") ++ "\x18\x01" ++
+        field(2, field(1, "\xcb\x00\x71\x01") ++ "\x10\x20") ++
+        field(2, field(1, "\xcb\x00\x71\x00") ++ "\x10\x18"));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "geoip.dat", .data = ips });
+    var cfg = try fixture(tmp, &arena, "inv.json",
+        \\{"gateway":{"lan":"a","geoip":"geoip.dat"},"route":{"rules":["GEOIP,INV,block","MATCH,direct"]}}
+    );
+    defer cfg.deinit();
+    try t.expectEqual(.direct, (try cfg.policy.matchRoute(null, ip, tcp, 1)).action);
+    for ([_]u8{ 4, 6 }) |version| {
+        const other: abi.Address = .{ .version = version, .ip = .{ .bytes = @splat(0) } };
+        try t.expectEqual(.block, (try cfg.policy.matchRoute(null, other, tcp, 1)).action);
+    }
+}
+
+test "slot coalescing and capacity across words" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var p: Policy = .{ .fallback = .{} };
+    for (0..abi.Bitmap.capacity) |i| {
+        const route: abi.Route = .{ .mark = @intCast(i) };
+        _ = try p.slot(arena.allocator(), route);
+        try t.expectEqual(i, (try p.slot(arena.allocator(), route)).bits.first().?);
+    }
+    try t.expectError(error.TooManyRuleSlots, p.slot(arena.allocator(), .{}));
+}
+
+fn field(comptime id: u8, comptime data: []const u8) []const u8 {
+    return &[_]u8{ id * 8 + 2, data.len } ++ data;
+}
+
+test "stream selected GeoIP and GeoSite groups, filter attributes and match Regex" {
+    t.log_level = .err;
+    defer t.log_level = .warn;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const cidr = comptime field(1, "\xcb\x00\x71\x00") ++ "\x10\x18";
+    const ips = comptime field(1, field(2, cidr) ++ field(1, "TeSt") ++ "\x25abcd");
+    const site = comptime field(1, "AI-!cn") ++ field(2, "\x08\x02" ++ field(2, "Example.org") ++ field(3, field(1, "Cn") ++ "\x10\x01")) ++
+        field(2, "\x08\x03" ++ field(2, "full.test") ++ field(3, field(1, "cn") ++ "\x10\x00")) ++ field(2, field(2, "needle")) ++ field(2, "\x08\x01" ++ field(2, "(?i)^(?:Ab|cd)\\d{2,4}\\.test$") ++ field(3, field(1, "CN")));
+    const sites = comptime "\x28\x80\x01" ++ field(1, field(1, "unused") ++ field(2, "\xff")) ++ field(1, site);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "extra.dat", .data = ips });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "geosite.dat", .data = sites });
+    const data =
+        \\{"gateway":{"lan":"eth0","geoip":"extra.dat","geosite":"geosite.dat"},"sniffing":{"skip":["GEOSITE,ai-!cn@!CN","GEOIP,TEST"]},
+        \\ "route":{"rules":["GEOSITE,AI-!cn@cn,block","GEOSITE,ai-!cn,direct","GEOIP,test,block","MATCH,direct"]}}
+    ;
+    var cfg = try fixture(tmp, &arena, "a.json", data);
+    defer cfg.deinit();
+    try t.expectEqual(3, (try cfg.policy.matchDomain("CD123.test.")).words[0]);
+    try t.expectEqual(0, (try cfg.policy.matchDomain("sub.ab123.test")).words[0]);
+    try t.expectEqual(3, (try cfg.policy.matchDomain("sub.example.org")).words[0]);
+    try t.expectEqual(2, (try cfg.policy.matchDomain("full.test")).words[0]);
+    try t.expectEqual(0, (try cfg.policy.matchDomain("a.full.test")).words[0]);
+    try t.expectEqual(.block, (try cfg.policy.matchRoute(null, ip, udp, 1)).action);
+    try t.expect(try cfg.policy.shouldSkipSniff(null, ip));
+    const other: abi.Address = .{ .ip = .{ .bytes = @splat(0) }, .version = 6 };
+    try t.expect(try cfg.policy.shouldSkipSniff("full.test", other));
+    try t.expect(!try cfg.policy.shouldSkipSniff("ab123.test", other));
+    try t.expect(try cfg.policy.shouldSkipSniff("aNEEDLE.test", other));
+    try t.expect(!try cfg.policy.shouldSkipSniff("example.org", other));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "extra.dat", .data = field(1, field(1, "other")) });
+    try t.expectError(error.MissingGeoTag, fixture(tmp, &arena, "a.json", data));
+    for ([_][]const u8{ "\x0a\x7f", "\x80", "\x0a\x80", "\x25x", "\x0a\x01\x80" }) |truncated| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "extra.dat", .data = truncated });
+        try t.expectError(error.TruncatedGeoData, fixture(tmp, &arena, "a.json", data));
+    }
+    try tmp.dir.deleteFile(t.io, "extra.dat");
+    try t.expectError(error.FileNotFound, fixture(tmp, &arena, "a.json", data));
+}

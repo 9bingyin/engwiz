@@ -27,6 +27,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     bindings.linkSystemLibrary("libbpf", .{});
+    bindings.linkSystemLibrary("libpcre2-8", .{ .use_pkg_config = .force });
     const mod = b.addModule("engwiz", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
