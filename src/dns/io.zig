@@ -29,6 +29,10 @@ const Client = struct {
         return .{ .transport = .udp, .source = source, .limit = if (ipv4) 65535 - 20 - 8 else 65535 - 8 };
     }
 
+    fn replyLimit(self: Client, q: *const wire.Question) usize {
+        return if (self.transport == .udp) @min(q.udpLimit(), self.limit) else @sizeOf(Buffer);
+    }
+
     fn endpoints(self: *Client, flow: Flow) void {
         self.src = transparent.endpoint(flow.src, flow.version, flow.sport);
         self.dst = transparent.endpoint(flow.dst, flow.version, flow.dport);
@@ -74,18 +78,22 @@ const Upstream = struct {
 };
 
 const flags = linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC;
-// Reserve at most 32 MiB of stacks. Each worker reuses two 64 KiB wire
-// buffers and ~102 KiB of cache projection records across queries.
-const stack_size = 1024 * 1024;
-const max_workers = 32 * 1024 * 1024 / stack_size;
-// At most one incomplete frame per client, allocated only on backpressure.
-const max_clients = 2 * 1024 * 1024 / @sizeOf(Buffer);
+// Upstream queries block a worker. Keep separate UDP and TCP groups.
+const workers_per_transport = 4;
+// Includes Zig's 256 KiB signal stack and two 64 KiB wire buffers on Linux.
+const stack_size = 512 * 1024;
+// Keep the original TCP budget of 2 MiB per CPU, up to 30 MiB.
+// Only backpressured clients allocate an incomplete frame.
+const clients_per_cpu = 2 * 1024 * 1024 / @sizeOf(Buffer);
 // Linux resolv.conf's default retry interval; RFC 7766 §6.2.3 advises
 // a few seconds of idle time, not a fresh timeout for each TCP segment.
 const timeout_ms = 5 * std.time.ms_per_s;
 const header_len = 12;
 const Buffer = [std.math.maxInt(u16)]u8;
-const ReplyBuffers = struct { packet: Buffer, records: Cache.Records };
+const ReplyBuffers = struct {
+    packet: Buffer = undefined,
+    records: ?*Cache.Records = null,
+};
 
 io: Io = undefined,
 gpa: std.mem.Allocator = undefined,
@@ -100,7 +108,7 @@ pool: transparent.Pool = .{},
 pool_mutex: Io.Mutex = .init,
 ready: Io.Event = .unset,
 active: bool = false,
-threads: [max_workers]std.Thread = undefined,
+threads: [2 * workers_per_transport + 1]std.Thread = undefined,
 count: usize = 0,
 client_warning: log.Warning = .{},
 expiry_warning: log.Warning = .{},
@@ -122,6 +130,46 @@ pub fn init(io: Io, gpa: std.mem.Allocator, settings: *const config.Settings, co
     };
 }
 
+const Budget = struct {
+    workers: usize,
+    tcp: usize,
+    pool: usize,
+
+    fn init(cpu_count: usize, fds: usize) !Budget {
+        const workers: usize = @min(cpu_count, workers_per_transport, fds / 6);
+        if (workers == 0) return error.EMFILE;
+        const slots = fds / 2 - 2 * workers;
+        return .{
+            .workers = workers,
+            .tcp = @min(slots, cpu_count *| clients_per_cpu, 30 * 1024 * 1024 / @sizeOf(Buffer)),
+            .pool = @min(clients_per_cpu, slots / workers),
+        };
+    }
+
+    fn capacity(self: Budget, index: usize) usize {
+        return self.tcp / self.workers + @intFromBool(index < self.tcp % self.workers);
+    }
+};
+
+test "limiting DNS workers preserves TCP capacity including uneven fd budgets" {
+    const t = std.testing;
+    try t.expectError(error.EMFILE, Budget.init(1, 5));
+    for ([_]struct { usize, usize, usize, usize }{
+        .{ 1, 4096, 1, 32 },   .{ 5, 4096, 4, 160 },  .{ 8, 4096, 4, 256 },
+        .{ 15, 4096, 4, 480 }, .{ 64, 4096, 4, 480 }, .{ 5, 50, 4, 17 },
+        .{ 8, 48, 4, 16 },
+    }) |case| {
+        const cpus, const fds, const workers, const expected = case;
+        const budget = try Budget.init(cpus, fds);
+        try t.expectEqual(workers, budget.workers);
+        var total: usize = 0;
+        for (0..workers) |i| total += budget.capacity(i);
+        try t.expectEqual(expected, total);
+        try t.expectEqual(@min(clients_per_cpu, total / workers), budget.pool);
+        try t.expect(total + budget.pool + workers * 4 <= fds);
+    }
+}
+
 pub fn prepare(self: *Server, net: ?*const network.Network, settings: *const config.Settings, handler: *Handler, old: ?*const Server) !void {
     const dns = settings.dns.?;
     self.handler = handler;
@@ -136,10 +184,8 @@ pub fn prepare(self: *Server, net: ?*const network.Network, settings: *const con
     }
     // Leave half of RLIMIT_NOFILE to the rest of the process. Each worker
     // needs an epoll fd, an upstream socket and space for accepted clients.
-    const budget = (try std.posix.getrlimit(.NOFILE)).cur / 2 -| (self.listeners.items.len + 1);
-    const workers: usize = @min(try std.Thread.getCpuCount(), (max_workers - 1) / 2, budget / (2 * 3));
-    if (workers == 0) return error.EMFILE;
-    const clients = @min(max_clients, budget / (2 * workers) - 2);
+    const fds = (try std.posix.getrlimit(.NOFILE)).cur / 2 -| (self.listeners.items.len + 1);
+    const budget = try Budget.init(try std.Thread.getCpuCount(), fds);
     for ([_]Transport{ .udp, .tcp }) |transport| {
         // The network owns these sockets across generations; each epoll only borrows them.
         const protocol: u8 = if (transport == .udp) linux.IPPROTO.UDP else linux.IPPROTO.TCP;
@@ -150,13 +196,14 @@ pub fn prepare(self: *Server, net: ?*const network.Network, settings: *const con
                 self.dns_tcp = gateway.dns_tcp;
                 break gateway.dns_tcp;
             }
-            try self.pool.start(self.io, self.gpa, gateway.ns, clients);
+            try self.pool.start(self.io, self.gpa, gateway.ns, budget.pool);
             self.dns_udp = gateway.dns_udp;
             break gateway.dns_udp;
         } else for (self.listeners.items) |listener| {
             if (listener.transport == transport) break @as(i32, -1);
         } else continue;
-        for (0..workers) |_| try self.spawn(transport, clients, fd);
+        for (0..budget.workers) |i|
+            try self.spawn(transport, if (transport == .tcp) budget.capacity(i) else 0, fd);
     }
     self.threads[self.count] = try std.Thread.spawn(.{ .stack_size = stack_size }, sweep, .{self});
     self.count += 1;
@@ -378,40 +425,50 @@ fn spawn(self: *Server, transport: Transport, clients: usize, inbound: i32) !voi
     for (self.listeners.items) |listener| {
         if (listener.transport == transport) try watch(epoll, listener.fd, linux.EPOLL.CTL_ADD, linux.EPOLL.IN | linux.EPOLL.EXCLUSIVE);
     }
-    self.threads[self.count] = try std.Thread.spawn(.{ .stack_size = stack_size }, run, .{ self, epoll, transport, clients });
+    const records = if (self.handler.cache != null) try self.gpa.create(Cache.Records) else null;
+    errdefer if (records) |buf| self.gpa.destroy(buf);
+    const storage = try self.gpa.alloc(Session, clients);
+    errdefer self.gpa.free(storage);
+    self.threads[self.count] = try std.Thread.spawn(.{ .stack_size = stack_size }, run, .{ self, epoll, transport, storage, records });
     self.count += 1;
 }
 
-fn run(self: *Server, epoll: i32, transport: Transport, capacity: usize) void {
+fn run(self: *Server, epoll: i32, transport: Transport, storage: []Session, records: ?*Cache.Records) void {
     defer _ = linux.close(epoll);
+    defer self.gpa.free(storage);
+    defer if (records) |buf| self.gpa.destroy(buf);
     self.ready.waitUncancelable(self.io);
     if (!self.active) return;
-    self.serve(epoll, transport, capacity) catch |err| {
+    self.serve(epoll, transport, storage, records) catch |err| {
         network.signal(self.wake);
         self.epoll_warning.log(self.now(), "epoll", err);
     };
 }
 
-fn serve(self: *Server, epoll: i32, transport: Transport, capacity: usize) !void {
+fn serve(self: *Server, epoll: i32, transport: Transport, storage: []Session, records: ?*Cache.Records) !void {
     var request: Buffer = undefined;
-    var reply: ReplyBuffers = undefined;
-    var storage: [max_clients]Session = undefined;
-    var clients = std.ArrayList(Session).initBuffer(storage[0..capacity]);
+    var reply: ReplyBuffers = .{ .records = records };
+    var clients = std.ArrayList(Session).initBuffer(storage);
     defer for (clients.items) |client| client.close(self.gpa);
     while (true) {
         const time = self.now();
-        var expired: usize = 0;
-        for (clients.items) |client| {
-            if (client.deadline > time) break;
-            client.close(self.gpa);
-            expired += 1;
-        }
-        if (expired != 0) clients.replaceRangeAssumeCapacity(0, expired, &.{});
-        const timeout: i32 = if (clients.items.len == 0) -1 else @intCast(clients.items[0].deadline - time);
+        // A complete frame may already be queued after a slow upstream exchange.
+        const timeout: i32 = if (clients.items.len == 0) -1 else @intCast(@max(0, clients.items[0].deadline - time));
         var events: [1]linux.epoll_event = undefined;
         const rc = linux.epoll_wait(epoll, &events, 1, timeout);
-        if (linux.errno(rc) == .INTR or rc == 0) continue;
+        if (linux.errno(rc) == .INTR) continue;
         try errors.check(rc);
+        if (rc == 0) {
+            const now_ms = self.now();
+            var expired: usize = 0;
+            for (clients.items) |client| {
+                if (client.deadline > now_ms) break;
+                client.close(self.gpa);
+                expired += 1;
+            }
+            clients.replaceRangeAssumeCapacity(0, expired, &.{});
+            continue;
+        }
         const fd = events[0].data.fd;
         if (fd == self.wake) return;
         if (transport == .udp) {
@@ -429,6 +486,8 @@ fn serve(self: *Server, epoll: i32, transport: Transport, capacity: usize) !void
             if (requeue) {
                 client.deadline = self.now() + timeout_ms;
                 clients.appendAssumeCapacity(clients.orderedRemove(i));
+            } else if (client.deadline <= time) {
+                clients.orderedRemove(i).close(self.gpa);
             }
             break;
         } else {
@@ -446,7 +505,7 @@ fn serve(self: *Server, epoll: i32, transport: Transport, capacity: usize) !void
             };
             errdefer _ = linux.close(accepted);
             try watch(epoll, accepted, linux.EPOLL.CTL_ADD, linux.EPOLL.IN);
-            if (clients.items.len == capacity) clients.orderedRemove(0).close(self.gpa);
+            if (clients.items.len == storage.len) clients.orderedRemove(0).close(self.gpa);
             clients.appendAssumeCapacity(.{
                 .fd = accepted,
                 .source = if (fd == self.dns_tcp) .hijack else .listen,
@@ -465,15 +524,22 @@ fn clientError(self: *Server, err: anyerror) void {
     }
 }
 
-fn datagram(self: *Server, fd: i32, request: *Buffer, reply: *ReplyBuffers) !void {
+const Datagram = struct {
+    fd: i32,
+    client: Client,
+    data: []u8,
+    dest: union(enum) {
+        hijack: Flow,
+        listen: struct { peer: Io.Threaded.PosixAddress, len: linux.socklen_t },
+    },
+};
+
+fn receive(self: *Server, fd: i32, request: *Buffer) !Datagram {
     if (fd == self.dns_udp) {
         const packet = try transparent.receive(fd, request);
         var client: Client = .datagram(.hijack, packet.flow.version == 4);
         if (log.enabled(.debug)) client.endpoints(packet.flow);
-        const response = try self.handle(client, packet.data, reply);
-        self.pool_mutex.lockUncancelable(self.io);
-        defer self.pool_mutex.unlock(self.io);
-        return self.pool.send(packet.flow, response, self.now());
+        return .{ .fd = fd, .client = client, .data = packet.data, .dest = .{ .hijack = packet.flow } };
     }
     var peer: Io.Threaded.PosixAddress = undefined;
     var control: transparent.Control align(linux.cmsg_align) = undefined;
@@ -490,19 +556,48 @@ fn datagram(self: *Server, fd: i32, request: *Buffer, reply: *ReplyBuffers) !voi
     };
     const n = linux.recvmsg(fd, &msg, linux.MSG.TRUNC);
     try errors.check(n);
-    if (n > request.len or msg.namelen > @sizeOf(@TypeOf(peer))) return;
+    if (n > request.len or msg.namelen > @sizeOf(@TypeOf(peer))) return error.InvalidLength;
     const ipv4 = peer.any.family == linux.AF.INET;
     var client: Client = .datagram(.listen, ipv4);
     if (debug) {
         client.src = Io.Threaded.addressFromPosix(&peer);
         client.dst = transparent.destinationIp(control[0..msg.controllen], msg.flags);
     }
-    const response = try self.handle(client, request[0..n], reply);
-    const channel: Channel = .{ .server = self, .fd = fd, .deadline = self.now() + timeout_ms };
-    while (true) {
-        const sent = linux.sendto(fd, response.ptr, response.len, 0, &peer.any, msg.namelen);
-        if (!retry(sent)) return errors.check(sent);
-        try channel.wait(linux.POLL.OUT);
+    return .{ .fd = fd, .client = client, .data = request[0..n], .dest = .{ .listen = .{ .peer = peer, .len = msg.namelen } } };
+}
+
+fn datagram(self: *Server, fd: i32, request: *Buffer, reply: *ReplyBuffers) !void {
+    const packet = try self.receive(fd, request);
+    const response = try self.handle(packet.client, packet.data, reply);
+    try self.respond(packet, response);
+}
+
+fn respond(self: *Server, packet: Datagram, response: []const u8) !void {
+    const deadline = self.now() + timeout_ms;
+    self.send(packet, response, deadline) catch |err| {
+        if (err != error.EMSGSIZE or response.ptr == packet.data.ptr) return err;
+        const q = try wire.query(packet.data);
+        const ext = try wire.validateReply(&q, response);
+        const len = wire.truncatedValidated(packet.data, &q, response, ext);
+        try self.send(packet, packet.data[0..len], deadline);
+    };
+}
+
+fn send(self: *Server, packet: Datagram, response: []const u8, deadline: i64) !void {
+    switch (packet.dest) {
+        .hijack => |flow| {
+            self.pool_mutex.lockUncancelable(self.io);
+            defer self.pool_mutex.unlock(self.io);
+            return self.pool.send(flow, response, self.now());
+        },
+        .listen => |*addr| {
+            const channel: Channel = .{ .server = self, .fd = packet.fd, .deadline = deadline };
+            while (true) {
+                const sent = linux.sendto(packet.fd, response.ptr, response.len, 0, &addr.peer.any, addr.len);
+                if (!retry(sent)) return errors.check(sent);
+                try channel.wait(linux.POLL.OUT);
+            }
+        },
     }
 }
 
@@ -585,6 +680,37 @@ fn session(self: *Server, epoll: i32, client: *Session, request: *Buffer, reply:
     return true;
 }
 
+test "a UDP send rejected by the kernel for size retries with matching TC" {
+    const t = std.testing;
+    const loopback: IpAddress = .{ .ip4 = .loopback(0) };
+    const client = try bind(loopback, .udp);
+    defer _ = linux.close(client);
+    const fd = try socket(loopback, .udp);
+    defer _ = linux.close(fd);
+    var peer: Io.Threaded.PosixAddress = undefined;
+    var len: linux.socklen_t = @sizeOf(@TypeOf(peer));
+    try errors.check(linux.getsockname(client, &peer.any, &len));
+
+    var query = ("\x12\x34\x01\x00\x00\x01" ++ @as([7]u8, @splat(0)) ++ "\x00\x10\x00\x01").*;
+    var reply: Buffer = @splat(0);
+    @memcpy(reply[0..query.len], &query);
+    reply[2..4].* = .{ 0x81, 0x80 };
+    reply[7] = 1;
+    reply[query.len + 2] = 16;
+    reply[query.len + 4] = 1;
+    std.mem.writeInt(u16, reply[query.len + 9 ..][0..2], reply.len - query.len - 11, .big);
+    var server: Server = .{ .io = t.io };
+    try server.respond(.{
+        .fd = fd,
+        .client = .datagram(.listen, true),
+        .data = &query,
+        .dest = .{ .listen = .{ .peer = peer, .len = len } },
+    }, &reply);
+    var received: [512]u8 = undefined;
+    try t.expectEqual(query.len, linux.read(client, &received, received.len));
+    try t.expectEqualSlices(u8, "\x12\x34\x83\x80" ++ query[4..], received[0..query.len]);
+}
+
 test "backpressured DNS client resumes on EPOLLOUT after shared buffers are reused" {
     const t = std.testing;
     var handler: Handler = .{ .table = undefined, .rejected = &.{1} };
@@ -598,7 +724,7 @@ test "backpressured DNS client resumes on EPOLLOUT after shared buffers are reus
     defer client.close(t.allocator);
     try watch(epoll, client.fd, linux.EPOLL.CTL_ADD, linux.EPOLL.IN);
     var request: Buffer = @splat(0);
-    var reply: ReplyBuffers = undefined;
+    var reply: ReplyBuffers = .{};
     while (true) {
         const n = linux.write(client.fd, &request, request.len);
         if (linux.errno(n) == .AGAIN) break;
@@ -649,7 +775,8 @@ test "reject precedes cache; UDP truncates but restores the aged binding and TCP
     const stored = server.now() - 20_000;
     try handler.cache.?.put(&q, upstream, &info, records, stored);
     var msg = query.*;
-    var buf: ReplyBuffers = undefined;
+    var scratch: Cache.Records = undefined;
+    var buf: ReplyBuffers = .{ .records = &scratch };
     try t.expectEqualSlices(u8, upstream[0..6] ++ query[6..], try server.handle(.{ .transport = .tcp, .source = .listen }, &msg, &buf));
     try t.expectEqual(0, handler.table.bindings);
 
@@ -702,9 +829,9 @@ fn exchange(self: *Server, client: Client, q: *const wire.Question, msg: []u8, r
     const now_ms = self.now();
     const deadline = now_ms + timeout_ms;
     const cacheable = self.handler.cache != null and q.cacheable();
-    const limit = if (client.transport == .udp) @min(q.udpLimit(), client.limit) else reply.packet.len;
+    const limit = client.replyLimit(q);
     if (cacheable) {
-        if (self.handler.cache.?.get(q, msg, &reply.packet, &reply.records, now_ms)) |hit| {
+        if (self.handler.cache.?.get(q, msg, &reply.packet, reply.records.?, now_ms)) |hit| {
             self.handler.table.remember(q.name(), hit.records, hit.stored_at_ms, .cache) catch |err|
                 self.handler.table.projection_warning.log(self.now(), "projection", err);
             log.debug("{f} q={f} cache{s}", .{ client, q, if (hit.packet.len > limit) " tc=1" else "" });
@@ -714,17 +841,17 @@ fn exchange(self: *Server, client: Client, q: *const wire.Question, msg: []u8, r
     }
     while (true) {
         const response = try self.forward(upstream.mode, msg, &reply.packet, deadline);
+        if (client.transport == .tcp and upstream.mode == .udp and try wire.isTruncated(q, response)) {
+            if (log.enabled(.debug)) upstream.first = Answer.init(response, wire.validateReply(q, response) catch 0, limit);
+            upstream.mode = .tcp;
+            continue;
+        }
         const ext = self.handler.forwarded(q, response, cacheable) catch |err| blk: {
             // An unusable route projection need not invalidate the DNS message.
             const rcode = try wire.validateReply(q, response);
             self.handler.table.projection_warning.log(self.now(), "projection", err);
             break :blk rcode;
         };
-        if (client.transport == .tcp and upstream.mode == .udp and response[2] & 2 != 0) {
-            if (log.enabled(.debug)) upstream.first = Answer.init(response, ext, limit);
-            upstream.mode = .tcp;
-            continue;
-        }
         if (log.enabled(.debug)) log.debug("{f} q={f} {f} {f}", .{ client, q, upstream, Answer.init(response, ext, limit) });
         if (response.len > limit) return msg[0..wire.truncatedValidated(msg, q, response, ext)];
         return response;

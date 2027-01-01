@@ -133,7 +133,7 @@ test "TCP reload compares resolved endpoints and both credentials, not outbound 
     }
     var udp = testSession(linux.IPPROTO.UDP, 53, 1);
     udp.generation = old.id;
-    for ([_]@TypeOf(udp.phase){ .relay, .blocked, .handshake }) |phase| {
+    for ([_]@TypeOf(udp.phase){ .relay, .blocked, .{ .handshake = undefined } }) |phase| {
         udp.phase = phase;
         const cached: abi.CachedRoute = .{ .route = udp.intercepted, .ifindex = 0, .seen_ns = 1 };
         try t.expect(udp.reusable(old, cached, null));
@@ -162,8 +162,8 @@ test "in-flight sniff keeps old regex and arena alive, then revalidates direct T
         s.gen = old.retain();
     }
     defer s.releaseGeneration();
-    defer t.allocator.destroy(s.sniffer.?);
-    const result = s.sniffer.?.feed(1, "GET / HTTP/1.1\r\nHost: old.test\r\n\r\n");
+    defer s.stopSniff(t.allocator);
+    const result = try s.sniffer.?.feed(t.allocator, 1, "GET / HTTP/1.1\r\nHost: old.test\r\n\r\n");
     try t.expectEqual(.direct, (try s.finishSniff(&s.gen.?.cfg, result)).action);
     try t.expect(s.target.domain == null);
     try s.revalidate(next);
@@ -268,7 +268,7 @@ test "only eligible proxy flows sniff for the destination, never for a second ro
         for (state.entries) |entry| {
             if (entry.accepts(case[0], case[1])) try t.expectEqual(case[3], entry.protocol);
         }
-        const result = state.feed(40, "");
+        const result = try state.feed(a, 40, "");
         try t.expect(result == .not_applicable);
         try t.expectEqual(cfg.policy.fallback, try s.finishSniff(&cfg, result));
         try t.expect(s.target.domain == null);
@@ -308,7 +308,7 @@ test "multiple DNS names with one proxy action allow a new target but not a new 
     s.projection = names.projection(&cfg.policy);
     try t.expect(!s.projection.?.pending());
     try t.expect(try s.prepare(&cfg, arena.allocator(), 0) == null);
-    const result = s.sniffer.?.feed(1, "GET / HTTP/1.1\r\nHost: other.test\r\n\r\n");
+    const result = try s.sniffer.?.feed(arena.allocator(), 1, "GET / HTTP/1.1\r\nHost: other.test\r\n\r\n");
     try t.expectEqual(1, (try s.finishSniff(&cfg, result)).outbound);
     try t.expectEqualStrings("other.test", s.target.domain.?);
 }
@@ -332,12 +332,20 @@ test "pending UDP preserves the last packet across byte and count thresholds" {
     var q: Queue = .{};
     defer q.clear(t.allocator);
     const payload: Datagram = @splat(7);
-    try t.expect(try q.append(t.allocator, payload[0 .. payload.len - 1]));
-    try t.expect(try q.append(t.allocator, "last"));
-    try t.expect(!try q.append(t.allocator, "overflow"));
-    try t.expectEqualStrings("last", q.packets[1]);
+    try t.expect(try q.append(t.allocator, payload[0 .. payload.len - 1], false));
+    try t.expect(try q.append(t.allocator, "last", false));
+    try t.expect(!try q.append(t.allocator, "overflow", true));
+    try t.expectEqualStrings("last", q.packets.items[1]);
     q.clear(t.allocator);
-    for (0..q.packets.len) |i| try t.expect(try q.append(t.allocator, payload[0..i]));
-    try t.expect(!try q.append(t.allocator, ""));
-    for (q.packets, 0..) |packet, i| try t.expectEqual(i, packet.len);
+
+    for (0..8) |i| try t.expect(try q.append(t.allocator, payload[0..i], false));
+    try t.expect(!try q.append(t.allocator, "", false));
+    try t.expectError(error.OutOfMemory, q.append(t.failing_allocator, "ninth", true));
+    try t.expect(try q.append(t.allocator, "ninth", true));
+    for (q.packets.items[0..8], 0..) |packet, i| try t.expectEqual(i, packet.len);
+    try t.expectEqualStrings("ninth", q.packets.items[8]);
+    try t.expect(!try q.append(t.allocator, "", false));
+    for (9..64) |_| try t.expect(try q.append(t.allocator, "", true));
+    try t.expect(!try q.append(t.allocator, "overflow", true));
+    try t.expectEqual(28 + "ninth".len, q.bytes);
 }

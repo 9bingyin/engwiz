@@ -364,6 +364,7 @@ pub const Hijack = struct {
 };
 
 const Options = struct {
+    dns: bool = true,
     hijack: Hijack = .{},
     trace: bool = false,
 };
@@ -408,6 +409,8 @@ pub fn prepare(gpa: std.mem.Allocator, net: *const Network, interfaces: *const n
     const count = std.math.cast(u32, interfaces.roles.count()) orelse return error.TooManyInterfaces;
     try errors.check(c.bpf_map__set_max_entries(ifaces, count));
     try errors.check(c.bpf_map__set_max_entries(try self.map("engwiz_processes"), @intCast(@max(1, policy.processes.count()))));
+    if (!options.dns)
+        try errors.check(c.bpf_map__set_max_entries(try self.map("engwiz_domains"), 1));
     const flow_process = try self.map("engwiz_flow_process");
     const lookup_prog = c.bpf_object__find_program_by_name(self.object, "engwiz_process_lookup") orelse return error.MissingProgram;
     if (config.has_process_rules != 0) {

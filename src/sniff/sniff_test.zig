@@ -16,17 +16,19 @@ fn check(result: sniff.Result, protocol: Protocol, domain: ?[]const u8) !void {
 
 fn positive(protocol: Protocol, l4: u8, bytes: []const u8, domain: ?[]const u8) !void {
     var engine: sniff.Engine = .{};
+    defer engine.deinit(t.allocator);
     const entries = &[_]sniff.Entry{.{ .protocol = protocol }};
     for (0..bytes.len) |n| {
-        const result = engine.feed(entries, l4, 1, bytes[0..n]);
+        const result = try engine.feed(t.allocator, entries, l4, 1, bytes[0..n]);
         if (l4 == tcp) try t.expect(result == .need_more) else try t.expect(result == .not_applicable);
     }
-    try check(engine.feed(entries, l4, 1, bytes), protocol, domain);
+    try check(try engine.feed(t.allocator, entries, l4, 1, bytes), protocol, domain);
 }
 
 fn negative(protocol: Protocol, l4: u8, bytes: []const u8) !void {
     var engine: sniff.Engine = .{};
-    try t.expect(engine.feed(&.{.{ .protocol = protocol }}, l4, 1, bytes) == .not_applicable);
+    defer engine.deinit(t.allocator);
+    try t.expect(try engine.feed(t.allocator, &.{.{ .protocol = protocol }}, l4, 1, bytes) == .not_applicable);
 }
 
 test "entry filters, ordered match and pending candidate" {
@@ -36,13 +38,14 @@ test "entry filters, ordered match and pending candidate" {
     try t.expect(Protocol.quic.hasDomain() and !Protocol.stun.hasDomain());
     try t.expect(!Protocol.bittorrent.supports(1));
     var engine: sniff.Engine = .{};
+    defer engine.deinit(t.allocator);
     const entries = &[_]sniff.Entry{ .{ .protocol = .tls }, entry };
-    try t.expect(engine.feed(entries, tcp, 80, request) == .need_more);
-    try check(engine.feed(entries, tcp, 80, request ++ "Host: a.test\r\n\r\n"), .http, "a.test");
-    try t.expect(engine.feed(entries, tcp, 81, request) == .not_applicable);
+    try t.expect(try engine.feed(t.allocator, entries, tcp, 80, request) == .need_more);
+    try check(try engine.feed(t.allocator, entries, tcp, 80, request ++ "Host: a.test\r\n\r\n"), .http, "a.test");
+    try t.expect(try engine.feed(t.allocator, entries, tcp, 81, request) == .not_applicable);
     const both = "\x23\x01\x00\x1c" ++ binding[4..] ++ "\x00\x01\x00\x18" ++ zeros[0..24];
-    try check(engine.feed(&.{ .{ .protocol = .stun }, .{ .protocol = .ntp } }, udp, 123, both), .stun, null);
-    try check(engine.feed(&.{ .{ .protocol = .ntp }, .{ .protocol = .stun } }, udp, 123, both), .ntp, null);
+    try check(try engine.feed(t.allocator, &.{ .{ .protocol = .stun }, .{ .protocol = .ntp } }, udp, 123, both), .stun, null);
+    try check(try engine.feed(t.allocator, &.{ .{ .protocol = .ntp }, .{ .protocol = .stun } }, udp, 123, both), .ntp, null);
 }
 
 const zeros: [48]u8 = @splat(0);
@@ -184,9 +187,10 @@ test "Telegram iOS ML-KEM768+GREASE Fake-TLS, Cloudflare RFC 9849 ECH, IP/no-SNI
     const entries = &[_]sniff.Entry{.{ .protocol = .quic }};
     for ([_]u32{ 1, 0x6b3343cf }) |version| {
         var engine: sniff.Engine = .{};
+        defer engine.deinit(t.allocator);
         var buf: [1200]u8 = undefined;
-        try t.expect(engine.feed(entries, udp, 443, packet(&buf, version, 1, 900, q_ech_hs[900..])) == .need_more);
-        try check(engine.feed(entries, udp, 443, packet(&buf, version, 0, 0, q_ech_hs[0..900])), .quic, "cloudflare-ech.com");
+        try t.expect(try engine.feed(t.allocator, entries, udp, 443, packet(&buf, version, 1, 900, q_ech_hs[900..])) == .need_more);
+        try check(try engine.feed(t.allocator, entries, udp, 443, packet(&buf, version, 0, 0, q_ech_hs[0..900])), .quic, "cloudflare-ech.com");
     }
 }
 
@@ -195,10 +199,11 @@ test "QUIC v1 and v2 Initial authentication and reverse order CRYPTO to SNI" {
     const entries = &[_]sniff.Entry{ .{ .protocol = .quic }, .{ .protocol = .dtls } };
     for ([_]u32{ 1, 0x6b3343cf }) |version| {
         var engine: sniff.Engine = .{};
+        defer engine.deinit(t.allocator);
         var buf: [1200]u8 = undefined;
-        try t.expect(engine.feed(entries, udp, 443, packet(&buf, version, 1, 60, quic_hello[60..])) == .need_more);
-        try t.expect(engine.feed(entries, udp, 443, dtls_packet) == .not_applicable);
-        try check(engine.feed(entries, udp, 443, packet(&buf, version, 0, 0, quic_hello[0..60])), .quic, "example.org");
+        try t.expect(try engine.feed(t.allocator, entries, udp, 443, packet(&buf, version, 1, 60, quic_hello[60..])) == .need_more);
+        try t.expect(try engine.feed(t.allocator, entries, udp, 443, dtls_packet) == .not_applicable);
+        try check(try engine.feed(t.allocator, entries, udp, 443, packet(&buf, version, 0, 0, quic_hello[0..60])), .quic, "example.org");
         buf[100] ^= 1;
         try negative(.quic, udp, &buf);
     }
@@ -247,18 +252,55 @@ test "DTLS epoch zero, cookie and complete fragments" {
 
 test "DTLS reversed fragments, identical overlaps and complete retransmissions" {
     var engine: sniff.Engine = .{};
-    try t.expect(engine.feed(dtls_entries, udp, 443, dtls_tail) == .need_more);
-    try t.expect(engine.feed(dtls_entries, udp, 443, dtls_tail) == .need_more);
-    try check(engine.feed(dtls_entries, udp, 443, dtls_head), .dtls, "example.org");
-    try check(engine.feed(dtls_entries, udp, 443, dtls_packet), .dtls, "example.org");
+    defer engine.deinit(t.allocator);
+    try t.expect(try engine.feed(t.allocator, dtls_entries, udp, 443, dtls_tail) == .need_more);
+    try t.expect(try engine.feed(t.allocator, dtls_entries, udp, 443, dtls_tail) == .need_more);
+    try check(try engine.feed(t.allocator, dtls_entries, udp, 443, dtls_head), .dtls, "example.org");
+    try check(try engine.feed(t.allocator, dtls_entries, udp, 443, dtls_packet), .dtls, "example.org");
     try negative(.dtls, udp, dtls_packet ++ "x");
+}
+
+test "stream sniffing and unrelated UDP traffic need no reassembly allocation" {
+    var engine: sniff.Engine = .{};
+    defer engine.deinit(t.failing_allocator);
+    const entries = &[_]sniff.Entry{ .{ .protocol = .quic }, .{ .protocol = .dtls }, .{ .protocol = .tls }, .{ .protocol = .http } };
+    try check(try engine.feed(t.failing_allocator, entries, tcp, 443, record), .tls, "example.org");
+    try check(try engine.feed(t.failing_allocator, entries, tcp, 80, request ++ "Host: a.test\r\n\r\n"), .http, "a.test");
+    var buf: [1200]u8 = @splat(0);
+    try t.expect(try engine.feed(t.failing_allocator, entries, udp, 443, &buf) == .not_applicable);
+    const packet = @import("quic.zig").testing.packet(&buf, 1, 0, 0, quic_hello);
+    try check(try engine.feed(t.failing_allocator, entries, udp, 443, packet), .quic, "example.org");
+    try check(try engine.feed(t.failing_allocator, entries, udp, 443, dtls_packet), .dtls, "example.org");
+    buf[buf.len - 1] ^= 1;
+    try t.expect(try engine.feed(t.failing_allocator, entries, udp, 443, packet) == .not_applicable);
+}
+
+test "only QUIC and DTLS reassembly allocate datagram state" {
+    try t.checkAllAllocationFailures(t.allocator, checkReassembly, .{});
+}
+
+fn checkReassembly(gpa: std.mem.Allocator) !void {
+    var buf: [1200]u8 = undefined;
+    const initial = @import("quic.zig").testing.packet(&buf, 1, 1, 60, quic_hello[60..]);
+    for ([_][]const u8{ initial, dtls_tail }) |chunk| {
+        var session: sniff.Session = .{
+            .entries = &.{ .{ .protocol = .quic }, .{ .protocol = .dtls } },
+            .l4 = udp,
+            .port = 443,
+            .deadline_ms = 1,
+        };
+        defer session.deinit(gpa);
+        try t.expect(try session.feed(gpa, 0, chunk) == .need_more);
+        try t.expect(try session.feed(t.failing_allocator, 0, chunk) == .need_more);
+    }
 }
 
 test "DTLS rejects conflicting retransmissions and rolls back the entire datagram" {
     var engine: sniff.Engine = .{};
-    try t.expect(engine.feed(dtls_entries, udp, 443, dtls_head ++ "x") == .not_applicable);
-    try t.expect(engine.datagram == .quic);
-    try t.expect(engine.feed(dtls_entries, udp, 443, dtls_head) == .need_more);
+    defer engine.deinit(t.allocator);
+    try t.expect(try engine.feed(t.allocator, dtls_entries, udp, 443, dtls_head ++ "x") == .not_applicable);
+    try t.expect(engine.datagram == .none);
+    try t.expect(try engine.feed(t.allocator, dtls_entries, udp, 443, dtls_head) == .need_more);
     for ([_][]const u8{
         dtls_packet[0..18] ++ "\x02" ++ dtls_packet[19..],
         comptime dtlsPacket(dtls_body[0 .. dtls_body.len - extensions.len]),
@@ -267,10 +309,10 @@ test "DTLS rejects conflicting retransmissions and rolls back the entire datagra
         dtls_tail[0 .. dtls_tail.len - 1] ++ "x" ++ "!",
         dtls_tail ++ dtls_head[0 .. dtls_head.len - 1] ++ "x",
     }) |bad| {
-        try t.expect(engine.feed(dtls_entries, udp, 443, bad) == .not_applicable);
-        try t.expect(engine.feed(dtls_entries, udp, 443, dtls_head) == .need_more);
+        try t.expect(try engine.feed(t.allocator, dtls_entries, udp, 443, bad) == .not_applicable);
+        try t.expect(try engine.feed(t.allocator, dtls_entries, udp, 443, dtls_head) == .need_more);
     }
-    try check(engine.feed(dtls_entries, udp, 443, dtls_packet), .dtls, "example.org");
+    try check(try engine.feed(t.allocator, dtls_entries, udp, 443, dtls_packet), .dtls, "example.org");
 }
 
 test "fuzz DTLS fragment sequences and recovery after rejected datagrams" {
@@ -284,12 +326,13 @@ test "fuzz DTLS fragment sequences and recovery after rejected datagrams" {
 
 fn fuzzDtls(_: void, smith: *t.Smith) !void {
     var engine: sniff.Engine = .{};
-    try t.expect(engine.feed(dtls_entries, udp, 443, dtls_head) == .need_more);
+    defer engine.deinit(t.allocator);
+    try t.expect(try engine.feed(t.allocator, dtls_entries, udp, 443, dtls_head) == .need_more);
     var buf: [4096]u8 = undefined;
     for (0..3) |step| {
-        const result = engine.feed(dtls_entries, udp, 443, buf[0..smith.slice(&buf)]);
+        const result = try engine.feed(t.allocator, dtls_entries, udp, 443, buf[0..smith.slice(&buf)]);
         if (step == 0 and result == .not_applicable) {
-            try check(engine.feed(dtls_entries, udp, 443, dtls_tail), .dtls, "example.org");
+            try check(try engine.feed(t.allocator, dtls_entries, udp, 443, dtls_tail), .dtls, "example.org");
         } else if (result == .found) {
             try t.expectEqual(Protocol.dtls, result.found.protocol);
             if (result.found.domain) |name| _ = try @import("../route/policy.zig").domainName(.exact, name);
@@ -364,7 +407,8 @@ test "STUN TCP framing and padded attributes" {
     try positive(.stun, tcp, padded, null);
     try positive(.stun, udp, padded, null);
     var engine: sniff.Engine = .{};
-    try check(engine.feed(&.{.{ .protocol = .stun }}, tcp, 3478, padded ++ binding), .stun, null);
+    defer engine.deinit(t.allocator);
+    try check(try engine.feed(t.allocator, &.{.{ .protocol = .stun }}, tcp, 3478, padded ++ binding), .stun, null);
     try negative(.stun, udp, padded ++ binding);
     try negative(.stun, tcp, "\x00\x01\x00\x00\x20");
     try negative(.stun, tcp, "\x00\x01\x00\x03");
@@ -386,12 +430,13 @@ test "NTP client stratum, extension fields and MAC boundaries" {
     const last = "\x01\x02\x00\x1c" ++ zeros[0..24];
     const entries = &[_]sniff.Entry{.{ .protocol = .ntp }};
     var engine: sniff.Engine = .{};
+    defer engine.deinit(t.allocator);
     try positive(.ntp, udp, "\x23" ++ zeros[0..47], null);
     try positive(.ntp, udp, "\x1b\x01" ++ zeros[0..46], null);
     try positive(.ntp, udp, "\x23\x10" ++ zeros[0..46], null);
     // A shorter UDP datagram can itself be a complete NTP request.
     inline for (.{ zeros[0..4], zeros[0..20], zeros[0..24], last, ext ++ last, ext ++ zeros[0..20], ext ++ zeros[0..24] }) |tail| {
-        try check(engine.feed(entries, udp, 123, client ++ tail), .ntp, null);
+        try check(try engine.feed(t.allocator, entries, udp, 123, client ++ tail), .ntp, null);
     }
     try negative(.ntp, udp, client ++ ext);
     try negative(.ntp, udp, client ++ ext ++ ext);
@@ -455,6 +500,7 @@ fn fuzzSniff(_: void, smith: *t.Smith) !void {
     const bytes = buf[0..smith.slice(&buf)];
     _ = sniff.clientHello(bytes);
     var engine: sniff.Engine = .{};
+    defer engine.deinit(t.allocator);
     inline for (std.meta.tags(Protocol)) |protocol| {
         inline for (.{ tcp, udp }) |l4| {
             if (protocol.supports(l4)) {
@@ -462,11 +508,11 @@ fn fuzzSniff(_: void, smith: *t.Smith) !void {
                 if (l4 == tcp) {
                     var n: usize = 0;
                     while (n < bytes.len) {
-                        if (engine.feed(entries, tcp, 1, bytes[0..n]) != .need_more) break;
+                        if (try engine.feed(t.allocator, entries, tcp, 1, bytes[0..n]) != .need_more) break;
                         n += 1 + smith.index(bytes.len - n);
                     }
                 }
-                const result = engine.feed(entries, l4, 1, bytes);
+                const result = try engine.feed(t.allocator, entries, l4, 1, bytes);
                 if (result == .found) {
                     try t.expectEqual(protocol, result.found.protocol);
                     if (result.found.domain) |name| _ = try @import("../route/policy.zig").domainName(.exact, name);

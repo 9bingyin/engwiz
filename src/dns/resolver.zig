@@ -273,7 +273,8 @@ fn query(io: Io, gpa: Allocator, rc: *const Io.net.HostName.ResolvConf, host: []
 }
 
 pub const Lookup = struct {
-    host: []const u8,
+    name: [Io.net.HostName.max_len]u8 = undefined,
+    len: u8,
     port: u16,
     deadline: i64,
     next: usize = 0,
@@ -281,22 +282,31 @@ pub const Lookup = struct {
     pending: [2]bool = .{ true, true },
     failure: ?anyerror = null,
 
+    pub fn init(host: []const u8, port: u16, deadline: i64) !Lookup {
+        try Io.net.HostName.validate(host);
+        var lookup: Lookup = .{ .len = @intCast(host.len), .port = port, .deadline = deadline };
+        @memcpy(lookup.name[0..host.len], host);
+        return lookup;
+    }
+
     pub fn start(self: *Lookup, io: Io, fd: i32) !void {
+        const host = self.name[0..self.len];
         var buf: Request = undefined;
-        const msg = request(io, self.host, .A, &buf);
-        self.question = wire.query(msg) catch |err| return resolveError(self.host, err);
-        send(fd, msg) catch |err| return resolveError(self.host, err);
+        const msg = request(io, host, .A, &buf);
+        self.question = wire.query(msg) catch |err| return resolveError(host, err);
+        send(fd, msg) catch |err| return resolveError(host, err);
         buf[1] ^= 1;
         msg[msg.len - 3] = @backingInt(DnsRecord.AAAA);
-        send(fd, msg) catch |err| return resolveError(self.host, err);
+        send(fd, msg) catch |err| return resolveError(host, err);
         self.pending = .{ true, true };
         self.failure = null;
     }
 
     pub fn finish(self: *Lookup, gpa: Allocator, fd: i32, packet: *Datagram) !?IpAddress {
+        const host = self.name[0..self.len];
         const n = linux.read(fd, packet, packet.len);
         if (network.retry(n)) return null;
-        errors.check(n) catch |err| return resolveError(self.host, err);
+        errors.check(n) catch |err| return resolveError(host, err);
         if (n < 12) return null;
         var q = self.question;
         const family = std.mem.readInt(u16, packet[0..2], .big) ^ q.id;
@@ -309,13 +319,13 @@ pub const Lookup = struct {
             switch (err) {
                 error.NoAddressReturned => {},
                 error.TruncatedDnsReply, error.NameNotFound, error.DnsQueryFailed => self.failure = err,
-                else => return resolveError(self.host, err),
+                else => return resolveError(host, err),
             }
             self.pending[family] = false;
             if (self.pending[0] or self.pending[1]) return null;
-            return resolveError(self.host, self.failure orelse error.NoAddressReturned);
+            return resolveError(host, self.failure orelse error.NoAddressReturned);
         };
-        log.debug("resolve host={f} -> {f}", .{ std.zig.fmtString(self.host), ip });
+        log.debug("resolve host={f} -> {f}", .{ std.zig.fmtString(host), ip });
         return ip;
     }
 };
@@ -358,7 +368,7 @@ test "UDP relay name resolves from matching A or AAAA reply without blocking for
         defer for (fds) |fd| {
             _ = linux.close(fd);
         };
-        var lookup: Lookup = .{ .host = "Relay.test.", .port = 1081, .deadline = std.math.maxInt(i64) };
+        var lookup = try Lookup.init("Relay.test.", 1081, std.math.maxInt(i64));
         try lookup.start(t.io, fds[0]);
         var buf: Datagram = undefined;
         try t.expect(try lookup.finish(t.allocator, fds[0], &buf) == null);
@@ -391,7 +401,7 @@ test "UDP relay waits for distinct replies and stops immediately on two negative
     };
     var buf: Datagram = undefined;
     var packet: [512]u8 = undefined;
-    var lookup: Lookup = .{ .host = "relay.test", .port = 1081, .deadline = std.math.maxInt(i64) };
+    var lookup = try Lookup.init("relay.test", 1081, std.math.maxInt(i64));
     for ([_]u16{ 0x8180, 0x8183, 0x8380, 0x8182 }, [_]anyerror{ error.NoAddressReturned, error.NameNotFound, error.TruncatedDnsReply, error.DnsQueryFailed }) |status, failure| {
         try lookup.start(t.io, fds[0]);
         for (0..2) |i| {

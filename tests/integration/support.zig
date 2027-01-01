@@ -296,13 +296,20 @@ pub const Socks = struct {
     }
 
     pub fn namedRelay(self: Socks, dst: linux.sockaddr.in, servers: []const i32) !void {
+        const label = @as([63]u8, @splat('a'));
+        const longest = label ++ "." ++ label ++ "." ++ label ++ "." ++ label[0..61];
+        inline for (.{ "relay.test", longest, longest ++ "." }) |host|
+            try self.relayHost(dst, servers, host);
+    }
+
+    fn relayHost(self: Socks, dst: linux.sockaddr.in, servers: []const i32, comptime host: []const u8) !void {
         const client = try dial(dst, linux.SOCK.DGRAM);
         defer _ = linux.close(client);
         for (0..8) |i| try writeBytes(client, &.{@intCast(i)});
         const control = try self.request(null);
         defer _ = linux.close(control);
         const port = (try source(self.relay, linux.sockaddr.in)).port;
-        var reply = ("\x05\x00\x00\x03\x0arelay.test\x00\x00").*;
+        var reply = "\x05\x00\x00\x03".* ++ [_]u8{host.len} ++ host[0..host.len].* ++ "\x00\x00".*;
         @memcpy(reply[reply.len - 2 ..], std.mem.asBytes(&port));
         try writeBytes(control, &reply);
         for (servers, 0..) |server, index| {
@@ -314,7 +321,7 @@ pub const Socks = struct {
                 const n = linux.recvfrom(server, &buf, buf.len, 0, @ptrCast(&peer), &len);
                 try check(n);
                 const q = try engwiz.dns_wire.query(buf[0..n]);
-                try std.testing.expectEqualStrings("relay.test", q.name());
+                try std.testing.expectEqualStrings(std.mem.cutSuffix(u8, host, ".") orelse host, q.name());
                 buf[2] = 0x81;
                 buf[3] = if (index + 1 < servers.len) 0x82 else 0x80;
                 var end = n;

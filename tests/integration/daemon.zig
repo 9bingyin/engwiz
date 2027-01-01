@@ -99,10 +99,19 @@ pub const Daemon = struct {
         var it_fd = dir.iterate();
         const ring = std.fmt.comptimePrint("map_type:\t{d}\n", .{@import("c").BPF_MAP_TYPE_RINGBUF});
         while (try it_fd.next(io)) |entry| {
-            const info = dir.readFile(io, entry.name, &buf) catch |err| switch (err) {
+            const file = dir.openFile(io, entry.name, .{}) catch |err| switch (err) {
                 error.FileNotFound => continue,
                 else => return err,
             };
+            defer file.close(io);
+            // The daemon can close the descriptor even after fdinfo was opened.
+            const n = while (true) {
+                const rc = linux.read(file.handle, &buf, buf.len);
+                if (linux.errno(rc) != .INTR) break rc;
+            };
+            if (linux.errno(n) == .NOENT) continue;
+            try check(n);
+            const info = buf[0..n];
             if (std.mem.find(u8, info, ring) == null) continue;
             const size = if (trace) "max_entries:\t262144\n" else "max_entries:\t4096\n";
             return t.expect(std.mem.find(u8, info, size) != null);

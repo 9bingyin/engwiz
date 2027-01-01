@@ -117,16 +117,19 @@ const ProxyCases = struct {
         var second: [1200]u8 = undefined;
         const tail = packet(&first, 1, 1, 60, crypto[60..]);
         const head = packet(&second, 1, 0, 0, crypto[0..60]);
-        const udp = try it.dial(shared, linux.SOCK.DGRAM);
-        defer _ = linux.close(udp);
-        try it.writeBytes(udp, tail);
-        try it.writeBytes(udp, head);
-        const control = try self.v6.handshake(null);
-        defer _ = linux.close(control);
-        try expectProxy(self.controller, udp, shared, linux.IPPROTO.UDP, 0);
-        const origin = "\x01\xc0\x00\x02\x65\x01\xbb";
-        try self.v6.datagram(udp, b, origin, tail);
-        try self.v6.datagram(udp, b, origin, head);
+        // Finish at and just beyond the normal pre-association queue limit.
+        for ([_]usize{ 1, 7, 8 }) |copies| {
+            const udp = try it.dial(shared, linux.SOCK.DGRAM);
+            defer _ = linux.close(udp);
+            for (0..copies) |_| try it.writeBytes(udp, tail);
+            try it.writeBytes(udp, head);
+            const control = try self.v6.handshake(null);
+            defer _ = linux.close(control);
+            try expectProxy(self.controller, udp, shared, linux.IPPROTO.UDP, 0);
+            const origin = "\x01\xc0\x00\x02\x65\x01\xbb";
+            for (0..copies) |_| try self.v6.datagram(udp, b, origin, tail);
+            try self.v6.datagram(udp, b, origin, head);
+        }
 
         const skipped: linux.sockaddr.in = .{ .addr = be(u32, 0xcb007102), .port = be(u16, 443) };
         const blocked = "GET / HTTP/1.1\r\nHost: other.test\r\n\r\n";

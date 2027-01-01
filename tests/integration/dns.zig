@@ -477,6 +477,12 @@ fn hijack(init: std.process.Init) !void {
     std.log.info("DNS hijack, loop prevention, domain routing, reload and shared positive/negative cache passed", .{});
 }
 
+fn domainCapacity(controller: *const Controller) !u32 {
+    const c = @import("c");
+    const map = c.bpf_object__find_map_by_name(controller.object, "engwiz_domains") orelse return error.MissingMap;
+    return c.bpf_map__max_entries(map);
+}
+
 fn unknownDomain(init: std.process.Init) !void {
     var cfg = try engwiz.config.parse(init.arena, init.io, "unknown",
         \\{"gateway":{"lan":["lan"]},"sniffing":{"enable":true,"protocols":["quic,443,444","stun,3478"],
@@ -486,12 +492,50 @@ fn unknownDomain(init: std.process.Init) !void {
     defer cfg.deinit();
     var net = try network.Network.init(init.io, init.gpa, &.{"lan"}, &.{}, .auto);
     defer net.deinit(init.io);
-    var controller = try Controller.init(init.gpa, &net, &cfg.policy);
+    var first = try Controller.init(init.gpa, &net, &cfg.policy);
+    defer first.deinit();
+    const capacity = try domainCapacity(&first);
+    try expect(capacity > 1);
+    var controller = try Controller.prepare(init.gpa, &net, &net.ifaces, &cfg.policy, .{ .dns = false }, &first);
     defer controller.deinit();
+    try controller.commit(&net, &first);
+    try std.testing.expectEqual(1, try domainCapacity(&controller));
     try it.dnsVerdict(&controller, 101, 443, .{ .action = .proxy });
     try it.dnsVerdict(&controller, 101, 444, .{ .action = .block });
     try it.dnsVerdict(&controller, 101, 445, .{});
     try it.dnsVerdict(&controller, 99, 443, .{});
+
+    var restored = try Controller.prepare(init.gpa, &net, &net.ifaces, &cfg.policy, .{ .dns = true }, &controller);
+    defer restored.deinit();
+    try restored.commit(&net, &controller);
+    try std.testing.expectEqual(capacity, try domainCapacity(&restored));
+}
+
+fn maxFrame(client: i32, listener: i32) !void {
+    // Fill a 65535-byte DNS message with an EDNS Padding option.
+    var msg: [2 + std.math.maxInt(u16)]u8 = @splat(0);
+    @memcpy(msg[0..dns_request.len], dns_request);
+    msg[0..2].* = .{ 0xff, 0xff };
+    msg[13] = 1;
+    const opt = msg[dns_request.len..];
+    opt[2] = 41;
+    std.mem.writeInt(u16, opt[3..5], 1232, .big);
+    std.mem.writeInt(u16, opt[9..11], opt.len - 11, .big);
+    opt[12] = 12;
+    std.mem.writeInt(u16, opt[13..15], opt.len - 15, .big);
+    try it.writeBytes(client, msg[0..1]);
+    try it.writeBytes(client, msg[1..32768]);
+    try it.writeBytes(client, msg[32768..]);
+    const upstream = try it.accept(listener);
+    defer _ = linux.close(upstream);
+    var received: [msg.len]u8 = undefined;
+    try it.readExact(upstream, &received);
+    try std.testing.expectEqualSlices(u8, &msg, &received);
+    msg[4..6].* = .{ 0x81, 0x80 };
+    try it.writeBytes(upstream, msg[0..32768]);
+    try it.writeBytes(upstream, msg[32768..]);
+    try it.readExact(client, &received);
+    try std.testing.expectEqualSlices(u8, &msg, &received);
 }
 
 fn dnsTransports(init: std.process.Init, cfg: *engwiz.config.Config, controller: *Controller) !void {
@@ -534,7 +578,10 @@ fn dnsTransports(init: std.process.Init, cfg: *engwiz.config.Config, controller:
             try std.testing.expectEqual(dns_request.len, linux.write(client, dns_request, dns_request.len));
             var peer: linux.sockaddr.in = undefined;
             try it.dnsRead(udp, false, udp_request, &peer);
-            try std.testing.expectEqual(udp_request.len, linux.sendto(udp, truncated[2..].ptr, udp_request.len, 0, @ptrCast(&peer), @sizeOf(@TypeOf(peer))));
+            // The question is intact but TC cuts the answer inside its first RR.
+            var partial = truncated ++ [_]u8{0xc0};
+            partial[9] = 1;
+            try std.testing.expectEqual(udp_request.len + 1, linux.sendto(udp, partial[2..].ptr, udp_request.len + 1, 0, @ptrCast(&peer), @sizeOf(@TypeOf(peer))));
         } else {
             try std.testing.expectEqual(udp_request.len, linux.write(client, udp_request.ptr, udp_request.len));
         }
@@ -567,6 +614,8 @@ fn dnsTransports(init: std.process.Init, cfg: *engwiz.config.Config, controller:
                 response[offset] = received[offset];
             }
             try std.testing.expectEqualSlices(u8, &response, &received);
+
+            try maxFrame(retry, listener);
         } else {
             var rejected = dns_request.*;
             rejected[23] = 65;
@@ -590,6 +639,23 @@ fn dnsTransports(init: std.process.Init, cfg: *engwiz.config.Config, controller:
                 const body = answer[2..];
                 try std.testing.expectEqual(body.len, linux.sendto(udp, body.ptr, body.len, 0, @ptrCast(&peer), @sizeOf(@TypeOf(peer))));
                 try it.dnsRead(client, true, answer, null);
+            }
+
+            if (try std.Thread.getCpuCount() == 1) {
+                // Both streams are already accepted by the same worker.
+                try it.writeBytes(client, dns_request);
+                var peer: linux.sockaddr.in = undefined;
+                try it.dnsRead(udp, false, udp_request, &peer);
+                try it.writeBytes(idle[0], &rejected);
+                var wait = [_]linux.pollfd{.{ .fd = client, .events = linux.POLL.IN }};
+                try std.testing.expectEqual(1, try std.posix.poll(&wait, 7000));
+                var failed = dns_request.*;
+                failed[4..6].* = .{ 0x81, 0x82 };
+                try it.dnsRead(client, true, &failed, null);
+                var empty = rejected;
+                empty[4..6].* = .{ 0x81, 0x80 };
+                try it.dnsRead(idle[0], true, &empty, null);
+                try it.eof(idle[2]);
             }
         }
     }

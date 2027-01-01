@@ -15,6 +15,7 @@ const descriptor = network.descriptor;
 const retry = network.retry;
 const sniff = @import("../sniff/sniff.zig");
 const socks = @import("socks5.zig");
+const resolver = @import("../dns/resolver.zig");
 const transparent = @import("../net/transparent.zig");
 const Proxy = @This();
 const flags = linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC;
@@ -77,8 +78,10 @@ fn launch(self: *Proxy) !void {
     // Reserve half the fd budget for DNS and the control plane. At most two
     // sockets per session plus a cached reply socket; bound live storage to 128 MiB.
     const budget = (try std.posix.getrlimit(.NOFILE)).cur / 2;
-    const per_flow = @sizeOf(Session) + @sizeOf(sniff.Session) + 2 * @sizeOf(Datagram);
-    self.limit = @min((budget -| 4) / 3, 128 * 1024 * 1024 / per_flow);
+    const per_flow = @sizeOf(Session) + @sizeOf(sniff.Session) + 2 * @sizeOf(Datagram) + session.Queue.max_metadata;
+    // Only the current flow can cross the queue byte limit before releasing reassembly.
+    const storage = 128 * 1024 * 1024 - sniff.Engine.reassembly_size;
+    self.limit = @min((budget -| 4) / 3, storage / per_flow);
     if (self.limit == 0) return error.EMFILE;
     self.wake = try descriptor(linux.eventfd(0, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC));
     errdefer self.closePoller();
@@ -441,8 +444,7 @@ fn route(self: *Proxy, s: *Session, result: sniff.Result, time: i64) !void {
         });
     }
     const action = try s.finishSniff(&s.gen.?.cfg, result);
-    self.gpa.destroy(s.sniffer.?);
-    s.sniffer = null;
+    s.stopSniff(self.gpa);
     try self.dial(s, action);
 }
 
@@ -487,12 +489,6 @@ fn dial(self: *Proxy, s: *Session, action: abi.Route) !void {
                 return self.block(s);
             }
             peer = s.gen.?.nodes[s.outbound - 1];
-            const target: socks.Target = if (udp) .{ .ip = switch (peer) {
-                .ip4 => .{ .ip4 = .unspecified(0) },
-                .ip6 => .{ .ip6 = .unspecified(0) },
-            } } else s.target;
-            s.phase = .handshake;
-            s.handshake = try .init(out, if (udp) .associate else .connect, target);
         },
     }
     s.phase = .connecting;
@@ -519,14 +515,21 @@ fn ready(self: *Proxy, s: *Session, back: bool, packet: *Datagram) !void {
             try errors.check(n);
             pipe.end += n;
             const time = self.now();
-            const result = s.sniffer.?.feed(time, pipe.bytes[0..pipe.end]);
+            const result = try s.sniffer.?.feed(self.gpa, time, pipe.bytes[0..pipe.end]);
             if (result == .need_more and n != 0 and pipe.end < pipe.bytes.len) return;
             return self.route(s, result, time);
         },
         .connecting => {
             try network.checkConnect(s.back.fd);
             if (s.outbound == 0) return self.streamReady(s);
-            s.phase = .handshake;
+            const gen = s.gen.?;
+            const out = try gen.cfg.settings.outbound(s.outbound);
+            const udp = s.stream == null;
+            const target: socks.Target = if (udp) .{ .ip = switch (gen.nodes[s.outbound - 1]) {
+                .ip4 => .{ .ip4 = .unspecified(0) },
+                .ip6 => .{ .ip6 = .unspecified(0) },
+            } } else s.target;
+            s.phase = .{ .handshake = try .init(out, if (udp) .associate else .connect, target) };
         },
         .handshake => {},
         .resolving => |*lookup| {
@@ -547,8 +550,9 @@ fn ready(self: *Proxy, s: *Session, back: bool, packet: *Datagram) !void {
         },
         .blocked => unreachable,
     }
-    const bound = try s.handshake.advance(s.back.fd) orelse
-        return s.back.interest(self, s.id + 1, if (s.handshake.events() == linux.POLL.IN) EP.IN else EP.OUT);
+    const handshake = &s.phase.handshake;
+    const bound = try handshake.advance(s.back.fd) orelse
+        return s.back.interest(self, s.id + 1, if (handshake.events() == linux.POLL.IN) EP.IN else EP.OUT);
     if (s.stream != null) return self.streamReady(s);
     const port = bound.ip.getPort();
     if (port == 0) return error.InvalidRelay;
@@ -559,8 +563,9 @@ fn ready(self: *Proxy, s: *Session, back: bool, packet: *Datagram) !void {
         if (!std.ascii.eqlIgnoreCase(host, name)) {
             // A distinct relay hostname is only known after ASSOCIATE. Never
             // call the unmarked system resolver after TCX is attached.
-            try Io.net.HostName.validate(host);
-            s.phase = .{ .resolving = .{ .host = host, .port = port, .deadline = s.deadline } };
+            // The relay name borrows handshake storage until the phase changes.
+            const lookup = try resolver.Lookup.init(host, port, s.deadline);
+            s.phase = .{ .resolving = lookup };
             try s.back.interest(self, s.id + 1, EP.IN);
             return self.resolveNext(s, error.NoNameServer);
         }
@@ -643,9 +648,11 @@ fn receive(self: *Proxy, packet: *Datagram, active: *?*Session) !void {
         break :blk new;
     };
     const data = incoming.data;
+    // The datagram completing reassembly still belongs to the sniffing window.
+    const sniffing = s.sniffer != null;
     if (s.sniffer) |state| {
         const time = self.now();
-        const result = state.feed(time, data);
+        const result = try state.feed(self.gpa, time, data);
         if (result != .need_more) try self.route(s, result, time);
     }
     switch (s.phase) {
@@ -655,9 +662,9 @@ fn receive(self: *Proxy, packet: *Datagram, active: *?*Session) !void {
         },
         .blocked => self.schedule(s, self.now() + idle_ms),
         else => {
-            if (!try s.queue.append(self.gpa, data))
+            if (!try s.queue.append(self.gpa, data, sniffing))
                 self.drop(error.PendingQueueFull);
-            if (s.phase == .sniffing and s.queue.full()) try self.route(s, .not_applicable, self.now());
+            if (s.phase == .sniffing and s.queue.full(true)) try self.route(s, .not_applicable, self.now());
         },
     }
 }
@@ -672,7 +679,7 @@ fn associate(self: *Proxy, s: *Session, peer: IpAddress) !void {
     s.releaseGeneration();
     s.phase = .relay;
     self.schedule(s, self.now() + idle_ms);
-    for (s.queue.packets[0..s.queue.count]) |data| try self.sendDatagram(s, data);
+    for (s.queue.packets.items) |data| try self.sendDatagram(s, data);
     s.queue.clear(self.gpa);
 }
 

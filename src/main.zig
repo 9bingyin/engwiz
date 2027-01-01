@@ -293,6 +293,7 @@ const Live = struct {
         self.dns = try .initWithResolver(net.io, net.gpa, &gen.cfg, bootstrap);
         errdefer self.dns.stop();
         self.controller = try engwiz.Controller.prepare(net.gpa, net, ifaces, &gen.cfg.policy, .{
+            .dns = gen.cfg.settings.dns != null,
             .hijack = self.dns.hijack(),
             .trace = gen.cfg.settings.log_level == .trace,
         }, if (old) |prev| &prev.controller else null);

@@ -225,8 +225,8 @@ test "configured order, protocol priority and static sniff short circuits" {
     try t.expectEqual(.direct, (try p.matchFlow("fast.test", null, ip, tcp, 80, .http, null)).action);
     try t.expectEqual(.block, (try p.matchFlow(null, null, ip, udp, 443, .quic, null)).action);
     const session = (try cfg.beginFlowSniff(arena.allocator(), null, null, ip, tcp, 80, 100, null)).started;
-    try t.expect(session.feed(129, "GET /") == .need_more);
-    try t.expect(session.feed(130, "GET /") == .not_applicable);
+    try t.expect(try session.feed(arena.allocator(), 129, "GET /") == .need_more);
+    try t.expect(try session.feed(arena.allocator(), 130, "GET /") == .not_applicable);
     try t.expect(!try p.shouldSniffFlow(null, null, ip, tcp, 8081, null));
     try t.expect(!try p.shouldSniffFlow(null, null, ip, udp, 80, null));
     try t.expect(!try p.shouldSniffFlow("skip.test", null, ip, tcp, 80, null));

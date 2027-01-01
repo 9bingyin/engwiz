@@ -1,5 +1,6 @@
 const std = @import("std");
 const mem = std.mem;
+const Allocator = mem.Allocator;
 const ascii = std.ascii;
 const HostName = std.Io.net.HostName;
 const tcp = std.os.linux.IPPROTO.TCP;
@@ -63,22 +64,64 @@ pub const Session = struct {
     deadline_ms: i64,
     engine: Engine = .{},
 
-    pub fn feed(self: *Session, now_ms: i64, bytes: []const u8) Result {
+    pub fn deinit(self: *Session, gpa: Allocator) void {
+        self.engine.deinit(gpa);
+    }
+
+    pub fn feed(self: *Session, gpa: Allocator, now_ms: i64, bytes: []const u8) !Result {
         if (now_ms >= self.deadline_ms) return .not_applicable;
-        return self.engine.feed(self.entries, self.l4, self.port, bytes);
+        return self.engine.feed(gpa, self.entries, self.l4, self.port, bytes);
     }
 };
 
 pub const Engine = struct {
-    datagram: union(enum) {
-        quic: Quic,
-        dtls: struct { seq: u16, len: u24, body: Fragments = .{} },
-    } = .{ .quic = .{} },
+    const Dtls = struct { seq: u16, len: u24, body: Fragments = .{} };
+    pub const reassembly_size = @max(@sizeOf(Quic), @sizeOf(Dtls));
+
+    datagram: union(enum) { none, quic: *Quic, dtls: *Dtls } = .none,
     name: [HostName.max_len]u8 = undefined,
+
+    pub fn deinit(self: *Engine, gpa: Allocator) void {
+        switch (self.datagram) {
+            .none => {},
+            inline else => |state| gpa.destroy(state),
+        }
+        self.datagram = .none;
+    }
+
+    fn quic(self: *Engine, gpa: Allocator, bytes: []const u8) !Result {
+        var first: Quic = .{};
+        const state = switch (self.datagram) {
+            .dtls => return .not_applicable,
+            .quic => |state| state,
+            .none => &first,
+        };
+        switch (state.feed(bytes)) {
+            .hello => |body| return self.hello(.quic, body) catch .not_applicable,
+            .need_more => {
+                if (state == &first) {
+                    const saved = try gpa.create(Quic);
+                    saved.* = first;
+                    self.datagram = .{ .quic = saved };
+                }
+                return .need_more;
+            },
+            .not_applicable => return .not_applicable,
+        }
+    }
+
+    fn hello(self: *Engine, protocol: Protocol, body: []const u8) ParseError!Result {
+        var result = try parseHello(protocol, Cursor.init(body), null);
+        if (result.found.domain) |name| {
+            @memcpy(self.name[0..name.len], name);
+            result.found.domain = self.name[0..name.len];
+        }
+        return result;
+    }
 
     // Feed the cumulative TCP prefix or one UDP datagram. A domain borrows
     // the input or this flow's state until the next feed.
-    pub fn feed(self: *Engine, entries: []const Entry, l4: u8, port: u16, bytes: []const u8) Result {
+    pub fn feed(self: *Engine, gpa: Allocator, entries: []const Entry, l4: u8, port: u16, bytes: []const u8) !Result {
         for (entries) |entry| {
             if (!entry.accepts(l4, port)) continue;
             const result: Result = switch (entry.protocol) {
@@ -86,12 +129,11 @@ pub const Engine = struct {
                     error.Incomplete => .need_more,
                     error.Invalid => .not_applicable,
                 },
-                .quic => if (self.datagram == .dtls) .not_applicable else switch (self.datagram.quic.feed(bytes)) {
-                    .hello => |body| parseHello(.quic, Cursor.init(body), null) catch .not_applicable,
-                    .need_more => .need_more,
-                    .not_applicable => .not_applicable,
+                .quic => try self.quic(gpa, bytes),
+                .dtls => dtls(self, gpa, bytes) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    error.Invalid, error.Incomplete => .not_applicable,
                 },
-                .dtls => dtls(self, bytes) catch .not_applicable,
                 .http => http(bytes),
                 .bittorrent => bittorrent(l4, bytes),
                 .stun => stun(l4, bytes),
@@ -183,11 +225,17 @@ fn tls(bytes: []const u8, scratch: []u8) ParseError!Result {
     return parseHello(.tls, stream, scratch);
 }
 
-fn dtls(engine: *Engine, bytes: []const u8) ParseError!Result {
+fn dtls(engine: *Engine, gpa: Allocator, bytes: []const u8) !Result {
     if (bytes.len < 13 + 12 + 1 or bytes[0] != 22) return error.Invalid;
-    if (engine.datagram == .quic and engine.datagram.quic.version != 0) return error.Invalid;
-    const previous = engine.datagram;
-    errdefer engine.datagram = previous;
+    var first: Engine.Dtls = .{ .seq = 0, .len = 0 };
+    const state = switch (engine.datagram) {
+        .quic => return error.Invalid,
+        .dtls => |state| state,
+        .none => &first,
+    };
+    const previous = state.body.count;
+    // Fragments.add only appends ranges and never changes covered bytes.
+    errdefer state.body.count = previous;
 
     var packet = Cursor.init(bytes);
     while (packet.left != 0) {
@@ -202,16 +250,22 @@ fn dtls(engine: *Engine, bytes: []const u8) ParseError!Result {
             const offset = try record.int(u24);
             const part = try record.vector(u24);
             if (len < 42 or len > Fragments.capacity or offset > len or part.left == 0 or part.left > len - offset) return error.Invalid;
-            if (engine.datagram != .dtls) engine.datagram = .{ .dtls = .{ .seq = seq, .len = len } };
-            const state = &engine.datagram.dtls;
+            if (state.len == 0) {
+                state.seq = seq;
+                state.len = len;
+            }
             if (state.seq != seq or state.len != len) return error.Invalid;
             try state.body.add(offset, part.chunk[0..part.left]);
         }
     }
-    const state = &engine.datagram.dtls;
     const joined = state.body.contiguous();
-    if (joined.len != state.len) return .need_more;
-    return parseHello(.dtls, Cursor.init(joined), null);
+    if (joined.len == state.len) return engine.hello(.dtls, joined);
+    if (state == &first) {
+        const saved = try gpa.create(Engine.Dtls);
+        saved.* = first;
+        engine.datagram = .{ .dtls = saved };
+    }
+    return .need_more;
 }
 
 fn dtlsVersion(version: u16) bool {

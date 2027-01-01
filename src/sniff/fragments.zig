@@ -2,8 +2,9 @@ const std = @import("std");
 const Fragments = @This();
 
 pub const capacity = 16 * 1024;
+pub const max_ranges = 64;
 bytes: [capacity]u8 = undefined,
-ranges: [64]struct { start: u16, end: u16 } = undefined,
+ranges: [max_ranges]struct { start: u16, end: u16 } = undefined,
 count: usize = 0,
 
 pub fn add(self: *Fragments, offset: u64, data: []const u8) error{Invalid}!void {

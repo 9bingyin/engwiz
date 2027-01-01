@@ -84,7 +84,7 @@ pub const Session = struct {
     tx_bytes: u64 = 0,
     rx_bytes: u64 = 0,
     flow: abi.Flow,
-    phase: union(enum) { sniffing: ?abi.Route, connecting, handshake, resolving: resolver.Lookup, relay, blocked } = .{ .sniffing = null },
+    phase: union(enum) { sniffing: ?abi.Route, connecting, handshake: socks.Handshake, resolving: resolver.Lookup, relay, blocked } = .{ .sniffing = null },
     deadline: i64 = never,
     // Front is the accepted TCP or connected UDP socket. Back is always TCP:
     // upstream transport for streams, association control for proxied datagrams.
@@ -102,7 +102,6 @@ pub const Session = struct {
     route_host: ?[]const u8 = null,
     projection: ?abi.Projection = null,
     outbound: u32 = 0,
-    handshake: socks.Handshake = undefined,
     sniffer: ?*sniff.Session = null,
     stream: ?*Duplex = null,
     queue: Queue = .{},
@@ -187,6 +186,13 @@ pub const Session = struct {
         return cfg.policy.matchFlow(self.target.domain orelse self.route_host, self.projection, self.address(), self.flow.protocol, self.target.ip.getPort(), protocol, self.process_name);
     }
 
+    pub fn stopSniff(self: *Session, gpa: Allocator) void {
+        const state = self.sniffer orelse return;
+        state.deinit(gpa);
+        gpa.destroy(state);
+        self.sniffer = null;
+    }
+
     pub fn releaseGeneration(self: *Session) void {
         if (self.gen) |gen| gen.release();
         self.gen = null;
@@ -236,7 +242,7 @@ pub const Session = struct {
         if (self.front.fd >= 0) _ = linux.close(self.front.fd);
         if (self.back.fd >= 0) _ = linux.close(self.back.fd);
         if (self.claimed) proxy.release(self.flow);
-        if (self.sniffer) |state| gpa.destroy(state);
+        self.stopSniff(gpa);
         if (self.stream) |stream| gpa.destroy(stream);
         self.queue.clear(gpa);
         self.releaseGeneration();
@@ -289,25 +295,28 @@ const Pipe = struct {
 pub const Duplex = struct { up: Pipe = .{}, down: Pipe = .{} };
 
 pub const Queue = struct {
-    packets: [8][]u8 = undefined,
-    count: usize = 0,
+    const max_packets = @import("../sniff/fragments.zig").max_ranges;
+    pub const max_metadata = std.ArrayList([]u8).growCapacity(max_packets) * @sizeOf([]u8);
+
+    packets: std.ArrayList([]u8) = .empty,
     bytes: usize = 0,
 
     pub fn clear(self: *Queue, gpa: Allocator) void {
-        for (self.packets[0..self.count]) |data| gpa.free(data);
-        self.count = 0;
-        self.bytes = 0;
+        for (self.packets.items) |data| gpa.free(data);
+        self.packets.deinit(gpa);
+        self.* = .{};
     }
 
-    pub fn full(self: *const Queue) bool {
-        return self.count == self.packets.len or self.bytes >= @sizeOf(Datagram);
+    pub fn full(self: *const Queue, sniffing: bool) bool {
+        const limit: usize = if (sniffing) max_packets else 8;
+        return self.packets.items.len >= limit or self.bytes >= @sizeOf(Datagram);
     }
 
-    pub fn append(self: *Queue, gpa: Allocator, data: []const u8) !bool {
+    pub fn append(self: *Queue, gpa: Allocator, data: []const u8, sniffing: bool) !bool {
         // Admit the complete datagram that reaches the byte budget, then stop.
-        if (self.full()) return false;
-        self.packets[self.count] = try gpa.dupe(u8, data);
-        self.count += 1;
+        if (self.full(sniffing)) return false;
+        try self.packets.ensureUnusedCapacity(gpa, 1);
+        self.packets.appendAssumeCapacity(try gpa.dupe(u8, data));
         self.bytes += data.len;
         return true;
     }
