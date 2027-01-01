@@ -350,9 +350,15 @@ const Https = struct {
     }
 };
 
-pub fn get(io: Io, gpa: Allocator, conf: anyerror!HostName.ResolvConf, url: []const u8, headers: []const Header, limit: usize, proxy: ?Proxy, stop_fd: i32) !?[]u8 {
+pub const Result = struct {
+    body: ?[]u8,
+    elapsed_ms: i64,
+};
+
+pub fn get(io: Io, gpa: Allocator, conf: anyerror!HostName.ResolvConf, url: []const u8, headers: []const Header, limit: usize, proxy: ?Proxy, stop_fd: i32) !Result {
     var req = try request(url, headers);
-    const wait: Wait = .{ .io = io, .stop_fd = stop_fd, .deadline = Io.Clock.boot.now(io).toMilliseconds() + 60 * std.time.ms_per_s };
+    const start = Io.Clock.boot.now(io).toMilliseconds();
+    const wait: Wait = .{ .io = io, .stop_fd = stop_fd, .deadline = start + 60 * std.time.ms_per_s };
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var https: Https = .{};
@@ -381,7 +387,7 @@ pub fn get(io: Io, gpa: Allocator, conf: anyerror!HostName.ResolvConf, url: []co
             return err;
         };
         switch (result) {
-            .done => |body| return body,
+            .done => |body| return .{ .body = body, .elapsed_ms = Io.Clock.boot.now(io).toMilliseconds() - start },
             .redirect => |location| try req.redirect(arena.allocator(), location),
         }
     }

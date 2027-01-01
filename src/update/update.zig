@@ -1,4 +1,5 @@
 const std = @import("std");
+const log = @import("../log.zig").scoped(.update);
 const config = @import("../config/compile.zig");
 const download = @import("download.zig");
 const network = @import("../net/network.zig");
@@ -9,7 +10,7 @@ const Text = []const u8;
 const Bootstrap = anyerror!Io.net.HostName.ResolvConf;
 const cwd = Io.Dir.cwd();
 
-fn fetch(io: Io, gen: *const Generation, conf: Bootstrap, remote: config.Remote, cancel: i32) !?[]u8 {
+fn fetch(io: Io, gen: *const Generation, conf: Bootstrap, remote: config.Remote, cancel: i32) !download.Result {
     const proxy: ?download.Proxy = if (remote.outbound == 0) null else .{
         .out = try gen.cfg.settings.outbound(remote.outbound),
         .node = gen.nodes[remote.outbound - 1],
@@ -17,12 +18,14 @@ fn fetch(io: Io, gen: *const Generation, conf: Bootstrap, remote: config.Remote,
     return download.get(io, gen.gpa, conf, remote.url, remote.headers, remote.limit, proxy, cancel);
 }
 
-fn replace(io: Io, path: Text, bytes: Text) !void {
-    var temp = try cwd.createFileAtomic(io, path, .{ .make_path = true, .replace = true });
+fn replace(io: Io, gen: *const Generation, remote: config.Remote, bytes: Text, elapsed_ms: i64) !void {
+    var temp = try cwd.createFileAtomic(io, remote.path, .{ .make_path = true, .replace = true });
     defer temp.deinit(io);
     try temp.file.writeStreamingAll(io, bytes);
     try temp.file.sync(io);
     try temp.replace(io);
+    const via = if (remote.outbound == 0) "direct" else gen.cfg.settings.outbounds.keys()[remote.outbound - 1];
+    log.info("updated {f} via={f} bytes={d} {d}ms", .{ std.zig.fmtString(remote.path), std.zig.fmtString(via), bytes.len, elapsed_ms });
 }
 
 fn freeDownloads(inputs: *config.Inputs, gpa: std.mem.Allocator) void {
@@ -36,21 +39,38 @@ pub fn bootstrap(io: Io, gen: *Generation, path: Text, conf: Bootstrap, stop_fd:
     var plan = try config.Plan.init(&gen.arena, path, &gen.cfg.settings);
     defer plan.deinit();
     try gen.resolve(io, conf, stop_fd);
-    for (gen.cfg.settings.remotes.values()) |remote| {
+    var elapsed: []i64 = &.{};
+    defer gen.gpa.free(elapsed);
+    const remotes = gen.cfg.settings.remotes.values();
+    for (remotes, 0..) |remote, i| {
         _ = cwd.statFile(io, remote.path, .{}) catch |err| {
-            if (err != error.FileNotFound) return err;
-            const bytes = (fetch(io, gen, conf, remote, stop_fd) catch |e| {
-                if (e != error.Canceled) std.log.warn("initial download {s} failed", .{remote.path});
+            if (err != error.FileNotFound) {
+                log.warn("stat {f}: {t}", .{ std.zig.fmtString(remote.path), err });
+                return err;
+            }
+            if (elapsed.len == 0) elapsed = try gen.gpa.alloc(i64, remotes.len);
+            const result = fetch(io, gen, conf, remote, stop_fd) catch |e| {
+                if (e != error.Canceled) log.warn("initial download {f}: {t}", .{ std.zig.fmtString(remote.path), e });
                 return e;
-            }) orelse return error.MissingCache;
+            };
+            const bytes = result.body orelse return error.MissingCache;
             errdefer gen.gpa.free(bytes);
             try inputs.pending.putNoClobber(gen.gpa, remote.path, bytes);
+            elapsed[i] = result.elapsed_ms;
             continue;
         };
     }
     gen.cfg = try plan.finish(io, inputs);
     errdefer gen.cfg.deinit();
-    for (inputs.pending.keys(), inputs.pending.values()) |name, bytes| try replace(io, name, bytes);
+    const log_cached = gen.id == 1 and log.enabled(.debug);
+    if (inputs.pending.count() == 0 and !log_cached) return;
+    for (remotes, 0..) |remote, i| {
+        if (inputs.pending.get(remote.path)) |bytes| {
+            try replace(io, gen, remote, bytes, elapsed[i]);
+        } else if (log_cached) {
+            log.debug("cached {f}", .{std.zig.fmtString(remote.path)});
+        }
+    }
 }
 
 fn unchanged(io: Io, path: Text, bytes: Text) !bool {
@@ -100,10 +120,19 @@ fn sameSource(a: config.Remote, b: config.Remote, current: *const Generation, ol
         eql(u8, x.password orelse "", y.password orelse "") and current.nodes[a.outbound - 1].eql(&old.nodes[b.outbound - 1]);
 }
 
+fn modified(io: Io, path: Text) !i64 {
+    const stat = cwd.statFile(io, path, .{}) catch |err| {
+        log.warn("stat {f}: {t}", .{ std.zig.fmtString(path), err });
+        return err;
+    };
+    return stat.mtime.toMilliseconds();
+}
+
 const Schedule = struct {
     due: i64,
     failures: usize = 0,
     mtime_ms: i64 = 0,
+    download_ms: i64 = 0,
 
     fn initial(real: i64, boot: i64, mtime: i64, interval: u32) Schedule {
         const age = @max(0, real -| mtime);
@@ -137,7 +166,7 @@ pub const Worker = struct {
         const real = Io.Clock.real.now(io).toMilliseconds();
         const boot = Io.Clock.boot.now(io).toMilliseconds();
         for (remotes, self.schedule) |remote, *s| {
-            const mtime = (try cwd.statFile(io, remote.path, .{})).mtime.toMilliseconds();
+            const mtime = try modified(io, remote.path);
             const previous = if (old) |prev| prev.scheduleFor(gen, remote, mtime) else null;
             s.* = previous orelse Schedule.initial(real, boot, mtime, remote.interval_sec);
         }
@@ -192,28 +221,33 @@ pub const Worker = struct {
         const remote = self.gen.cfg.settings.remotes.values()[index];
         const now = Io.Clock.boot.now(self.io).toMilliseconds();
         if (failure) |err| {
-            std.log.warn("update {s}: {t}", .{ remote.path, err });
+            log.warn("refresh {f} failed: {t}; keeping cache", .{ std.zig.fmtString(remote.path), err });
             self.schedule[index].fail(now, remote.interval_sec);
         } else {
-            const stat = cwd.statFile(self.io, remote.path, .{}) catch |err| {
-                std.log.warn("stat {s}: {t}", .{ remote.path, err });
+            const mtime = modified(self.io, remote.path) catch {
                 self.schedule[index].fail(now, remote.interval_sec);
                 return;
             };
-            self.schedule[index] = .{ .due = now + @as(i64, remote.interval_sec) * std.time.ms_per_s, .mtime_ms = stat.mtime.toMilliseconds() };
+            self.schedule[index] = .{ .due = now + @as(i64, remote.interval_sec) * std.time.ms_per_s, .mtime_ms = mtime };
         }
     }
 
     fn collect(self: *Worker, inputs: *config.Inputs, index: usize) !void {
         const gen = self.gen;
         const remote = gen.cfg.settings.remotes.values()[index];
-        const body = try fetch(self.io, gen, gen.resolver, remote, self.cancel);
+        const result = try fetch(self.io, gen, gen.resolver, remote, self.cancel);
+        const body = result.body;
         errdefer if (body) |bytes| gen.gpa.free(bytes);
         if (try self.stopped(0)) return error.Canceled;
         if (try changed(self.io, remote, body)) {
             try inputs.pending.putNoClobber(gen.gpa, remote.path, body.?);
+            self.schedule[index].download_ms = result.elapsed_ms;
         } else {
-            if (body) |bytes| gen.gpa.free(bytes);
+            if (body) |bytes| {
+                gen.gpa.free(bytes);
+            } else {
+                log.debug("unchanged {f} status=304", .{std.zig.fmtString(remote.path)});
+            }
             self.finish(index, null);
         }
     }
@@ -237,7 +271,8 @@ pub const Worker = struct {
                     continue;
                 };
             }
-            replace(self.io, path, bytes) catch |err| {
+            const remote = self.gen.cfg.settings.remotes.values()[index];
+            replace(self.io, self.gen, remote, bytes, self.schedule[index].download_ms) catch |err| {
                 self.finish(index, err);
                 continue;
             };
@@ -272,7 +307,7 @@ pub const Worker = struct {
         while (!try self.stopped(timeout)) {
             var failed = false;
             self.refresh() catch |err| {
-                std.log.warn("update batch: {t}", .{err});
+                log.warn("batch failed: {t}", .{err});
                 failed = true;
             };
             const now = Io.Clock.boot.now(self.io).toMilliseconds();
@@ -290,7 +325,7 @@ pub const Worker = struct {
     fn run(self: *Worker) void {
         self.ready.waitUncancelable(self.io);
         self.loop() catch |err| {
-            std.log.err("update worker: {t}", .{err});
+            log.err("worker exited: {t}", .{err});
             _ = self.notifyIfDue(Io.Clock.boot.now(self.io).toMilliseconds());
         };
     }

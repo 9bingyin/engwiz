@@ -1,4 +1,5 @@
 const std = @import("std");
+pub const log = @import("log.zig");
 pub const Policy = @import("route/policy.zig").Policy;
 pub const errors = @import("errors.zig");
 pub const quic = @import("sniff/quic.zig");

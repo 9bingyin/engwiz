@@ -1,4 +1,5 @@
 const std = @import("std");
+const log = @import("../log.zig").scoped(.dns);
 const Io = std.Io;
 const IpAddress = Io.net.IpAddress;
 const Allocator = std.mem.Allocator;
@@ -19,8 +20,19 @@ pub fn resolveUntil(io: Io, gpa: Allocator, address: []const u8, conf: anyerror!
     if (IpAddress.parseLiteral(address)) |literal| return literal else |_| {}
     const parts = std.mem.cutScalarLast(u8, address, ':').?;
     const host = parts[0];
+    const ip = resolveHost(io, gpa, host, parts[1], conf, deadline, cancel) catch |err| return resolveError(host, err);
+    log.debug("resolve host={f} -> {f}", .{ std.zig.fmtString(host), ip });
+    return ip;
+}
+
+fn resolveError(host: []const u8, err: anytype) @TypeOf(err) {
+    log.debug("resolve host={f} err={t}", .{ std.zig.fmtString(host), err });
+    return err;
+}
+
+fn resolveHost(io: Io, gpa: Allocator, host: []const u8, port_text: []const u8, conf: anyerror!Io.net.HostName.ResolvConf, deadline: i64, cancel: i32) !IpAddress {
     try Io.net.HostName.validate(host);
-    const port = try std.fmt.parseInt(u16, parts[1], 10);
+    const port = try std.fmt.parseInt(u16, port_text, 10);
     if (try hosts(io, gpa, host, port)) |ip| return ip;
     const rc = try conf;
     if (!std.mem.endsWith(u8, host, ".") and std.mem.countScalar(u8, host, '.') < rc.ndots) {
@@ -272,11 +284,11 @@ pub const Lookup = struct {
     pub fn start(self: *Lookup, io: Io, fd: i32) !void {
         var buf: Request = undefined;
         const msg = request(io, self.host, .A, &buf);
-        self.question = try wire.query(msg);
-        try send(fd, msg);
+        self.question = wire.query(msg) catch |err| return resolveError(self.host, err);
+        send(fd, msg) catch |err| return resolveError(self.host, err);
         buf[1] ^= 1;
         msg[msg.len - 3] = @backingInt(DnsRecord.AAAA);
-        try send(fd, msg);
+        send(fd, msg) catch |err| return resolveError(self.host, err);
         self.pending = .{ true, true };
         self.failure = null;
     }
@@ -284,7 +296,7 @@ pub const Lookup = struct {
     pub fn finish(self: *Lookup, gpa: Allocator, fd: i32, packet: *Datagram) !?IpAddress {
         const n = linux.read(fd, packet, packet.len);
         if (network.retry(n)) return null;
-        try errors.check(n);
+        errors.check(n) catch |err| return resolveError(self.host, err);
         if (n < 12) return null;
         var q = self.question;
         const family = std.mem.readInt(u16, packet[0..2], .big) ^ q.id;
@@ -293,16 +305,18 @@ pub const Lookup = struct {
             q.id ^= 1;
             q.qtype = @backingInt(DnsRecord.AAAA);
         }
-        return answer(gpa, &q, packet[0..n], self.port, .relay) catch |err| {
+        const ip = answer(gpa, &q, packet[0..n], self.port, .relay) catch |err| {
             switch (err) {
                 error.NoAddressReturned => {},
                 error.TruncatedDnsReply, error.NameNotFound, error.DnsQueryFailed => self.failure = err,
-                else => return err,
+                else => return resolveError(self.host, err),
             }
             self.pending[family] = false;
             if (self.pending[0] or self.pending[1]) return null;
-            return self.failure orelse error.NoAddressReturned;
+            return resolveError(self.host, self.failure orelse error.NoAddressReturned);
         };
+        log.debug("resolve host={f} -> {f}", .{ std.zig.fmtString(self.host), ip });
+        return ip;
     }
 };
 

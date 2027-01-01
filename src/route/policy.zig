@@ -1,4 +1,5 @@
 const std = @import("std");
+const log = @import("../log.zig").scoped(.config);
 const c = @import("c");
 const abi = @import("../net/abi.zig");
 const Allocator = std.mem.Allocator;
@@ -119,13 +120,14 @@ const Regex = struct {
         return c.pcre2_compile_8(pattern.ptr, pattern.len, c.PCRE2_UTF | c.PCRE2_UCP | c.PCRE2_CASELESS, &err, &offset, null) orelse {
             var buf: [256]u8 = undefined;
             const n = c.pcre2_get_error_message_8(err, &buf, buf.len);
-            std.log.warn("regex '{s}' at byte {d}: {s}", .{ pattern, offset, if (n > 0) buf[0..@intCast(n)] else "compile failed" });
+            log.warn("regex '{f}' at byte {d}: {s}", .{ std.zig.fmtString(pattern), offset, if (n > 0) buf[0..@intCast(n)] else "compile failed" });
             return error.InvalidRegex;
         };
     }
 };
 
 const RegexScratch = struct {
+    warning: log.Warning = .{},
     context: *c.pcre2_match_context_8,
     cached: std.atomic.Value(?*c.pcre2_match_data_8) = .init(null),
 
@@ -159,6 +161,7 @@ pub const Policy = struct {
     non_domain: Bitmap = .{},
     building: ?domain_index.Builder = null,
     names: ?domain_index.Index = null,
+    domain_count: usize = 0,
     regexes: Map.String(Regex) = .empty,
     scratch: ?*RegexScratch = null,
 
@@ -268,6 +271,7 @@ pub const Policy = struct {
     pub fn finish(self: *Policy, arena: Allocator) !void {
         if (self.building) |*builder| {
             defer self.discardBuilder();
+            self.domain_count = builder.domains.items.len + builder.keywords.items.len;
             self.names = try builder.finish(arena);
         } else if (self.names == null) return error.PolicyNotBuilding;
         // Parents precede children; the previous entry's ancestor chain is the active stack.
@@ -348,7 +352,8 @@ pub const Policy = struct {
                     c.PCRE2_ERROR_NOMEMORY => return error.OutOfMemory,
                     0...std.math.maxInt(c_int) => result.merge(re.hits),
                     else => {
-                        std.log.warn("PCRE2 match failed: {d}", .{rc});
+                        if (scratch.warning.allow(std.Io.Clock.boot.now(std.Options.debug_io).toMilliseconds()))
+                            log.warn("PCRE2 match failed: {d}", .{rc});
                         return error.RegexMatchFailed;
                     },
                 }
@@ -386,21 +391,27 @@ pub const Policy = struct {
     }
 
     pub fn shouldSniffFlow(self: *const Policy, host: ?[]const u8, projection: ?abi.Projection, ip: Address, l4: u8, port: u16, process: ?abi.ProcessName) !bool {
+        return try self.sniffDecision(host, projection, ip, l4, port, process) == .start;
+    }
+
+    pub fn sniffDecision(self: *const Policy, host: ?[]const u8, projection: ?abi.Projection, ip: Address, l4: u8, port: u16, process: ?abi.ProcessName) !enum { none, skip, start } {
         const rules = self.serviceRules(l4, port);
         var pending = rules.protocol_slot;
         if (host == null and rules.domain_slot < Bitmap.capacity) {
             pending = @min(pending, if (projection) |p| p.conflict_slot else rules.domain_slot);
         }
-        if (pending == Bitmap.capacity) return false;
+        if (pending == Bitmap.capacity) return .none;
         var known = self.staticHits(ip, process, rules);
-        if (known.skip or (known.bits.first() orelse Bitmap.capacity) <= pending) return false;
+        if ((known.bits.first() orelse Bitmap.capacity) <= pending) return .none;
+        if (known.skip) return .skip;
         if (host) |name| {
             known.merge(try self.domainHits(name));
         } else if (projection) |p| {
-            if (p.skip != 0) return false;
+            if (p.skip != 0) return .skip;
             mergeProjection(&known, p, rules);
         }
-        return !known.skip and pending < (known.bits.first() orelse Bitmap.capacity);
+        if ((known.bits.first() orelse Bitmap.capacity) <= pending) return .none;
+        return if (known.skip) .skip else .start;
     }
 
     pub fn decision(self: *const Policy, bits: Bitmap) abi.Route {

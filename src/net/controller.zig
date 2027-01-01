@@ -1,4 +1,5 @@
 const std = @import("std");
+const log = @import("../log.zig").scoped(.net);
 const c = @import("c");
 const abi = @import("abi.zig");
 const linux = std.os.linux;
@@ -20,6 +21,23 @@ process_lookup: ?*c.struct_bpf_program = null,
 routes: *c.struct_bpf_map,
 address_fd: i32 = -1,
 addresses: Addresses = .empty,
+events: ?*c.struct_ring_buffer = null,
+
+fn event(_: ?*anyopaque, data: ?*anyopaque, len: usize) callconv(.c) c_int {
+    if (len != @sizeOf(abi.Event)) return 0;
+    const sample: *const abi.Event = @ptrCast(@alignCast(data.?));
+    @import("../log.zig").scoped(.kern).trace("{f}", .{sample});
+    return 0;
+}
+
+pub fn eventFd(self: *const Controller) i32 {
+    return c.ring_buffer__epoll_fd(self.events orelse return -1);
+}
+
+pub fn consumeEvents(self: *Controller) !void {
+    // Bound each batch so signals and reloads cannot starve under continuous traffic.
+    try errors.check(c.ring_buffer__consume_n(self.events.?, 256));
+}
 
 fn open(gpa: std.mem.Allocator) !Controller {
     const bytes = @embedFile("engwiz.bpf.o");
@@ -232,7 +250,7 @@ pub fn commit(self: *Controller, net: *const Network, previous: ?*Controller) !v
                 if (!replacement.retained) continue;
                 const original = old.links.get(changed).?;
                 errors.check(c.bpf_link__update_program(original.handle, original.program)) catch |restore_err| {
-                    std.log.err("rollback {t} on {d}: {t}", .{ changed.hook, changed.index, restore_err });
+                    log.err("rollback {t} on {d}: {t}", .{ changed.hook, changed.index, restore_err });
                     failed = true;
                 };
             }
@@ -247,6 +265,9 @@ pub fn commit(self: *Controller, net: *const Network, previous: ?*Controller) !v
         prior.handle = null;
     }
     old.detach();
+    // The old links no longer produce events. Drain beyond the poll batch before the level changes.
+    if (old.events) |events| errors.check(c.ring_buffer__consume(events)) catch |err|
+        log.warn("drain kernel events: {t}", .{err});
     self.address_fd = old.address_fd;
     old.address_fd = -1;
     self.addresses = old.addresses;
@@ -278,7 +299,7 @@ fn installInterfaces(self: *Controller, io: std.Io, m: *c.struct_bpf_map, interf
     if (installed != interfaces.roles.count()) return error.ENODEV;
 }
 
-fn syncAddresses(self: *Controller, first: [*c]c.struct_ifaddrs) !void {
+fn syncAddresses(self: *Controller, first: [*c]c.struct_ifaddrs, report: bool) !void {
     var current: Addresses = .empty;
     defer current.deinit(self.gpa);
     var it = first;
@@ -311,12 +332,14 @@ fn syncAddresses(self: *Controller, first: [*c]c.struct_ifaddrs) !void {
         if (current.contains(key)) continue;
         try deleteAddress(local, key);
         self.addresses.swapRemoveAt(i);
+        if (report) log.info("local addr -{f}", .{key});
     }
     if (self.addresses.count() == current.count()) return;
     for (current.keys()) |key| {
         if (self.addresses.contains(key)) continue;
         try updateMap(local, key, @as(u8, 1));
         self.addresses.putAssumeCapacityNoClobber(key, {});
+        if (report) log.info("local addr +{f}", .{key});
     }
 }
 
@@ -325,7 +348,7 @@ pub fn refreshAddresses(self: *Controller) !void {
     var first: [*c]c.struct_ifaddrs = null;
     if (c.getifaddrs(&first) != 0) return errors.last();
     defer c.freeifaddrs(first);
-    try self.syncAddresses(first);
+    try self.syncAddresses(first, true);
 }
 
 pub fn init(gpa: std.mem.Allocator, net: *const Network, policy: *const Policy) !Controller {
@@ -340,7 +363,13 @@ pub const Hijack = struct {
     upstream: abi.Address = std.mem.zeroes(abi.Address),
 };
 
-pub fn prepare(gpa: std.mem.Allocator, net: *const Network, interfaces: *const network.Interfaces, policy: *const Policy, hijack: Hijack, previous: ?*const Controller) !Controller {
+const Options = struct {
+    hijack: Hijack = .{},
+    trace: bool = false,
+};
+
+pub fn prepare(gpa: std.mem.Allocator, net: *const Network, interfaces: *const network.Interfaces, policy: *const Policy, options: Options, previous: ?*const Controller) !Controller {
+    const hijack = options.hijack;
     var self = try open(gpa);
     errdefer self.deinit();
     self.guard = interfaces.multi_lan and policy.usesProxy();
@@ -369,6 +398,7 @@ pub fn prepare(gpa: std.mem.Allocator, net: *const Network, interfaces: *const n
         .proxy_mark = network.proxy_mark,
         .bypass_mark = network.bypass_mark,
         .hijack = @intFromBool(hijack.keys.len != 0),
+        .trace = @intFromBool(options.trace),
         .dns_upstream = hijack.upstream,
         .fallback = policy.fallback,
     };
@@ -400,11 +430,18 @@ pub fn prepare(gpa: std.mem.Allocator, net: *const Network, interfaces: *const n
     }
     try errors.check(c.bpf_map__set_max_entries(try self.map("engwiz_v4"), @max(1, v4)));
     try errors.check(c.bpf_map__set_max_entries(try self.map("engwiz_v6"), @max(1, v6)));
+    const events = try self.map("engwiz_events");
+    if (options.trace) {
+        try errors.check(c.bpf_map__set_max_entries(events, 256 * 1024));
+        if (previous) |old| if (old.events != null) try self.reuse(old, "engwiz_syn");
+    } else try errors.check(c.bpf_map__set_autocreate(try self.map("engwiz_syn"), false));
     try errors.check(c.bpf_object__load(self.object));
+    if (options.trace)
+        self.events = c.ring_buffer__new(c.bpf_map__fd(events), event, null, null) orelse return errors.last();
     try self.install(policy);
     for (hijack.keys) |key| try updateMap(dns, key, @as(u8, 1));
     if (previous == null) {
-        try self.syncAddresses(first);
+        try self.syncAddresses(first, false);
         inline for (comptime std.meta.fieldNames(abi.Slot)) |name|
             try self.update("engwiz_sockets", @field(abi.Slot, name), @as(u64, @intCast(@field(net, name))));
     }
@@ -431,7 +468,7 @@ pub fn prepare(gpa: std.mem.Allocator, net: *const Network, interfaces: *const n
 fn detach(self: *Controller) void {
     for (self.links.values()) |link| {
         const handle = link.handle orelse continue;
-        errors.check(c.bpf_link__destroy(handle)) catch |err| std.log.warn("detach BPF link: {t}", .{err});
+        errors.check(c.bpf_link__destroy(handle)) catch |err| log.warn("detach BPF link: {t}", .{err});
     }
     self.links.clearRetainingCapacity();
 }
@@ -442,6 +479,7 @@ pub fn deinit(self: *Controller) void {
     self.links.deinit(self.gpa);
     if (self.address_fd >= 0) _ = linux.close(self.address_fd);
     self.addresses.deinit(self.gpa);
+    if (self.events) |events| c.ring_buffer__free(events);
     c.bpf_object__close(self.object);
 }
 
@@ -454,6 +492,8 @@ test "libbpf opens embedded BTF and recognizes TCX hooks and maps" {
         try std.testing.expect(c.bpf_program__expected_attach_type(prog) == if (i == 3) c.BPF_TCX_EGRESS else c.BPF_TCX_INGRESS);
     }
     inline for (.{
+        .{ "engwiz_events", c.BPF_MAP_TYPE_RINGBUF, void, void },
+        .{ "engwiz_syn", c.BPF_MAP_TYPE_LRU_HASH, abi.Flow, u32 },
         .{ "engwiz_sockets", c.BPF_MAP_TYPE_SOCKMAP, abi.Slot, u64 },
         .{ "engwiz_routes", c.BPF_MAP_TYPE_LRU_HASH, abi.Flow, abi.CachedRoute },
         .{ "engwiz_owners", c.BPF_MAP_TYPE_HASH, abi.Flow, u32 },

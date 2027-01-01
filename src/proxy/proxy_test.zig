@@ -18,6 +18,7 @@ fn testSession(l4: u8, port: u16, outbound: u32) Session {
     flow.protocol = l4;
     return .{
         .id = 4,
+        .opened_ms = 0,
         .flow = flow,
         .target = .{ .ip = transparent.endpoint(flow.dst, flow.version, flow.dport) },
         .intercepted = .{ .action = .proxy, .outbound = outbound },
@@ -29,6 +30,34 @@ fn testGeneration(id: u64, text: []const u8) !*Generation {
     errdefer gen.release();
     try gen.resolve(std.testing.io, gen.resolver, -1);
     return gen;
+}
+
+test "route logs distinguish sniffed host from SOCKS target and escape fields" {
+    const gen = try testGeneration(1,
+        \\{"gateway":{"lan":["lan"]},"outbounds":{"jp":{"address":"127.0.0.1:1082"}},"route":{"rules":["MATCH,jp"]}}
+    );
+    defer gen.release();
+    var s = testSession(linux.IPPROTO.TCP, 443, 1);
+    s.gen = gen;
+    s.flow.src.bytes[0..4].* = .{ 192, 168, 1, 5 };
+    s.flow.sport = std.mem.nativeToBig(u16, 51234);
+    const flow = "tcp 192.168.1.5:51234 -> 203.0.113.1:443";
+    var entry: Session.RouteLog = .{ .session = &s, .route = s.intercepted };
+    s.route_host = "sni.test";
+    s.detected_protocol = .tls;
+    try std.testing.expectFmt(flow ++ " host=sni.test via=sniff proto=tls target=203.0.113.1:443 out=jp peer=127.0.0.1:1082", "{f}", .{entry});
+    s.target.domain = s.route_host;
+    try std.testing.expectFmt(flow ++ " host=sni.test via=sniff proto=tls target=sni.test:443 out=jp peer=127.0.0.1:1082", "{f}", .{entry});
+    s.route_host = null;
+    s.detected_protocol = null;
+    s.setHost("dns\r.test");
+    entry.route = .{};
+    try std.testing.expectFmt(flow ++ " host=dns\\r.test via=dns direct", "{f}", .{entry});
+    s.target.domain = null;
+    s.process_name = .{ .bytes = @splat(0) };
+    @memcpy(s.process_name.?.bytes[0..5], "curl\n");
+    entry.route = .{ .action = .block };
+    try std.testing.expectFmt(flow ++ " proc=curl\\n block", "{f}", .{entry});
 }
 
 test "reloading without a DNS entry retains only the original DNS identity" {

@@ -1,4 +1,5 @@
 const std = @import("std");
+const log = @import("../log.zig").scoped(.dns);
 const abi = @import("../net/abi.zig");
 const Controller = @import("../net/controller.zig");
 const Config = @import("../config/compile.zig").Config;
@@ -46,7 +47,7 @@ const Bucket = struct {
         return true;
     }
 
-    fn refresh(self: *Bucket, gpa: Allocator, policy: *const Policy, now: i64) abi.Projection {
+    fn refresh(self: *Bucket, gpa: Allocator, policy: *const Policy, address: abi.Address, now: i64) abi.Projection {
         self.next_expiry = std.math.maxInt(i64);
         var domains: routing.DomainSet = .{};
         const before = self.names.count();
@@ -56,6 +57,7 @@ const Bucket = struct {
             const binding = self.names.values()[i];
             if (binding.expires <= now) {
                 const key = self.names.keys()[i];
+                log.trace("map {f} -= {f}", .{ address, std.zig.fmtString(key) });
                 self.names.swapRemoveAt(i);
                 gpa.free(key);
                 continue;
@@ -79,19 +81,20 @@ test "same action across a port rule, refresh and expiry" {
     );
     defer cfg.deinit();
     const p = &cfg.policy;
+    const address = abi.Address.fromIp(.{ .ip4 = .loopback(0) });
     try t.expect(p.usesProxy());
     var bucket: Bucket = .{};
     defer bucket.deinit(t.allocator);
     for ([_][]const u8{ "a.test", "b.test" }) |name| {
         try bucket.update(t.allocator, name, .{ .expires = 10, .hits = try p.domainHits(name) });
     }
-    try t.expect(!bucket.refresh(t.allocator, p, 0).pending());
+    try t.expect(!bucket.refresh(t.allocator, p, address, 0).pending());
     try bucket.update(t.allocator, "c.test", .{ .expires = 3, .hits = try p.domainHits("c.test") });
     try bucket.update(t.allocator, "c.test", .{ .expires = 5, .hits = .{} });
-    try t.expect(bucket.refresh(t.allocator, p, 3).pending());
-    try t.expect(!bucket.refresh(t.allocator, p, 5).pending());
+    try t.expect(bucket.refresh(t.allocator, p, address, 3).pending());
+    try t.expect(!bucket.refresh(t.allocator, p, address, 5).pending());
     try t.expectEqual(2, bucket.names.count());
-    try t.expect(bucket.refresh(t.allocator, p, 10).bits.first() == null);
+    try t.expect(bucket.refresh(t.allocator, p, address, 10).bits.first() == null);
 }
 
 pub const DomainTable = struct {
@@ -105,6 +108,8 @@ pub const DomainTable = struct {
     capacity: usize = abi.domain_capacity,
     bindings: usize = 0,
     victim: usize = 0,
+    capacity_warning: log.Warning = .{},
+    projection_warning: log.Warning = .{},
     successor: ?*DomainTable = null,
 
     pub const Snapshot = struct {
@@ -139,13 +144,13 @@ pub const DomainTable = struct {
 
     fn sync(self: *DomainTable, address: abi.Address, bucket: *Bucket, now: i64) ?abi.Projection {
         const before = bucket.names.count();
-        const projection = bucket.refresh(self.gpa, self.policy, now);
+        const projection = bucket.refresh(self.gpa, self.policy, address, now);
         const value: ?abi.Projection = if (bucket.names.count() == 0) null else projection;
         self.bindings -= before - bucket.names.count();
         if (!std.meta.eql(value, bucket.projected)) {
             const result = if (value) |v| self.controller.putDomain(address, v) else self.controller.deleteDomain(address);
             result catch |err| {
-                if (!bucket.retry) std.log.warn("project DNS address: {t}; retrying", .{err});
+                self.projection_warning.log(now, "projection", err);
                 bucket.retry = true;
                 return value;
             };
@@ -176,7 +181,7 @@ pub const DomainTable = struct {
             if (bucket.projected != null) continue;
             for (bucket.names.keys(), bucket.names.values()) |name, *binding|
                 binding.hits = try self.policy.domainHits(name);
-            const projection = bucket.refresh(self.gpa, self.policy, now);
+            const projection = bucket.refresh(self.gpa, self.policy, address, now);
             try controller.putDomain(address, projection);
             bucket.projected = projection;
         }
@@ -209,11 +214,14 @@ pub const DomainTable = struct {
         try self.project(controller, now);
     }
 
-    fn evict(self: *DomainTable) !void {
+    fn evict(self: *DomainTable, now: i64) !void {
         const i = self.victim % self.entries.count();
         const bucket = &self.entries.values()[i];
         // Evict the entire address, never leave a partial set of conflicting names.
-        try self.controller.deleteDomain(self.entries.keys()[i]);
+        const address = self.entries.keys()[i];
+        try self.controller.deleteDomain(address);
+        if (self.capacity_warning.allow(now)) log.warn("DomainTable full: evict {f}", .{address});
+        log.trace("map {f} evict", .{address});
         self.bindings -= bucket.names.count();
         bucket.deinit(self.gpa);
         self.entries.swapRemoveAt(i);
@@ -244,7 +252,7 @@ pub const DomainTable = struct {
                     if (record.ttl == 0) continue;
                     while (self.bindings >= self.capacity or
                         (self.entries.count() >= self.capacity and !self.entries.contains(record.address)))
-                        try self.evict();
+                        try self.evict(now);
                 }
             }
             const entry = try self.entries.getOrPutValue(self.gpa, record.address, .{});
@@ -254,8 +262,14 @@ pub const DomainTable = struct {
             };
             const before = entry.value_ptr.names.count();
             try entry.value_ptr.update(self.gpa, host, .{ .expires = expires, .hits = hits });
-            self.bindings += entry.value_ptr.names.count() - before;
+            const added = entry.value_ptr.names.count() - before;
+            self.bindings += added;
+            if (expires > now) log.trace("map {f} += {f} ttl={d}", .{
+                record.address, std.zig.fmtString(host), @divCeil(expires - now, std.time.ms_per_s),
+            });
             _ = self.sync(record.address, entry.value_ptr, now);
+            const count = entry.value_ptr.names.count();
+            if (added != 0 and count > 1) log.trace("map {f} conflict hosts={d}", .{ record.address, count });
         }
     }
 

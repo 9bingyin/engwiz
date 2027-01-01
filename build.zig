@@ -95,8 +95,11 @@ pub fn build(b: *std.Build) !void {
     for ([_][]const u8{ "domain.mrs", "ipcidr.mrs", "mixed.mrs" }) |name| {
         test_mod.addAnonymousImport(name, .{ .root_source_file = b.path(b.fmt("tests/fixtures/{s}", .{name})) });
     }
-    const tests = b.addTest(.{ .root_module = test_mod, .filters = filters });
-    b.step("test", "Run unit tests").dependOn(&b.addRunArtifact(tests).step);
+    const test_step = b.step("test", "Run unit tests");
+    for ([_]*std.Build.Module{ test_mod, exe.root_module }) |module| {
+        const tests = b.addTest(.{ .root_module = module, .filters = filters });
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
     // Zig 0.17.1's native x86 backend emits no coverage PCs for --fuzz.
     const fuzz = b.addTest(.{ .root_module = test_mod, .filters = filters, .use_llvm = true });
     b.step("fuzz", "Run instrumented tests with --fuzz").dependOn(&b.addRunArtifact(fuzz).step);

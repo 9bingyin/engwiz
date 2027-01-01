@@ -1,4 +1,5 @@
 const std = @import("std");
+const log = @import("../log.zig").scoped(.net);
 const linux = std.os.linux;
 const c = @import("c");
 const abi = @import("abi.zig");
@@ -125,11 +126,14 @@ pub const Namespace = struct {
 };
 
 fn ip(io: std.Io, argv: []const []const u8) !void {
-    var child = try std.process.spawn(io, .{ .argv = argv });
+    var child = std.process.spawn(io, .{ .argv = argv }) catch |err| {
+        log.err("ip {s}: {t}", .{ argv[1], err });
+        return err;
+    };
     defer child.kill(io);
     const term = try child.wait(io);
     if (!term.success()) {
-        std.log.err("ip {s}: {f}", .{ argv[1], term });
+        log.err("ip {s}: {f}", .{ argv[1], term });
         return error.IpCommandFailed;
     }
 }
@@ -220,6 +224,7 @@ pub const Network = struct {
         if (netkit) {
             rtnl.createLink(ns.fd, true) catch |err| {
                 if (err != error.EOPNOTSUPP) return err;
+                log.warn("netkit: {t}; falling back to veth", .{err});
                 netkit = false;
             };
         }
@@ -279,7 +284,7 @@ pub const Network = struct {
     fn removeLink(io: std.Io, host_index: u32) void {
         if (c.if_nametoindex(host) != host_index) return;
         ip(io, &.{ "ip", "link", "del", host }) catch |err| {
-            std.log.warn("delete " ++ host ++ ": {t}", .{err});
+            log.warn("delete " ++ host ++ ": {t}", .{err});
         };
     }
 

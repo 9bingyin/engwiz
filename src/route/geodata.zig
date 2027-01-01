@@ -1,4 +1,5 @@
 const std = @import("std");
+const log = @import("../log.zig").scoped(.config);
 const routing = @import("policy.zig");
 const Reader = std.Io.Reader;
 const Allocator = std.mem.Allocator;
@@ -41,7 +42,7 @@ const Source = struct {
             .site => error.MissingGeoSitePath,
         };
         const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-        errdefer std.log.warn("failed to decode {s}", .{path});
+        errdefer log.warn("failed to decode {f}", .{std.zig.fmtString(path)});
         defer file.close(io);
         const size = try file.length(io);
         if (limit) |max| if (size > max) return error.StreamTooLong;
@@ -57,7 +58,7 @@ const Source = struct {
             else => return err,
         };
         for (self.requests.items) |req| if (!req.found) {
-            std.log.warn("missing tag '{s}' in {s}", .{ req.tag, path });
+            log.warn("missing tag '{f}' in {f}", .{ std.zig.fmtString(req.tag), std.zig.fmtString(path) });
             return error.MissingGeoTag;
         };
     }

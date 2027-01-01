@@ -13,6 +13,7 @@ const errors = @import("../errors.zig");
 const network = @import("../net/network.zig");
 const retry = network.retry;
 const sniff = @import("../sniff/sniff.zig");
+const logging = @import("../log.zig");
 const socks = @import("socks5.zig");
 const Proxy = @import("proxy.zig");
 pub const never = std.math.maxInt(i64);
@@ -79,6 +80,9 @@ const Socket = struct {
 
 pub const Session = struct {
     id: u64,
+    opened_ms: i64,
+    tx_bytes: u64 = 0,
+    rx_bytes: u64 = 0,
     flow: abi.Flow,
     phase: union(enum) { sniffing: ?abi.Route, connecting, handshake, resolving: resolver.Lookup, relay, blocked } = .{ .sniffing = null },
     deadline: i64 = never,
@@ -103,6 +107,32 @@ pub const Session = struct {
     stream: ?*Duplex = null,
     queue: Queue = .{},
 
+    pub const RouteLog = struct {
+        session: *const Session,
+        route: abi.Route,
+
+        pub fn format(self: RouteLog, w: *Io.Writer) Io.Writer.Error!void {
+            const s = self.session;
+            try w.print("{f}", .{s.flow});
+            if (s.process_name) |*process| try process.format(w);
+            if (s.target.domain orelse s.route_host) |host| {
+                if (host.len != 0) try w.print(" host={f} via={s}", .{
+                    std.zig.fmtString(host), if (s.route_host != null) "sniff" else "dns",
+                });
+            }
+            if (s.detected_protocol) |protocol| try w.print(" proto={t}", .{protocol});
+            if (self.route.action != .proxy) return w.print(" {t}", .{self.route.action});
+            if (s.target.domain) |host| {
+                try w.print(" target={f}:{d}", .{ std.zig.fmtString(host), s.target.ip.getPort() });
+            } else {
+                try w.print(" target={f}", .{s.target.ip});
+            }
+            const gen = s.gen.?;
+            const index = self.route.outbound - 1;
+            try w.print(" out={f} peer={f}", .{ std.zig.fmtString(gen.cfg.settings.outbounds.keys()[index]), gen.nodes[index] });
+        }
+    };
+
     pub fn address(self: *const Session) abi.Address {
         return .{ .ip = self.flow.dst, .version = self.flow.version };
     }
@@ -118,16 +148,28 @@ pub const Session = struct {
         const ip = self.address();
         const l4 = self.flow.protocol;
         const port = self.target.ip.getPort();
-        self.sniffer = try cfg.beginFlowSniff(gpa, host, self.projection, ip, l4, port, now_ms, self.process_name);
-        if (self.sniffer == null) {
-            // A queued first packet can carry an outbound index from the previous object.
-            const action = try cfg.policy.matchFlow(host, self.projection, ip, l4, port, null, self.process_name);
-            if (action.action != .proxy or host != null or cfg.policy.matchProcess(self.process_name).skip) return action;
-            if (l4 == linux.IPPROTO.UDP and !(try cfg.settings.outbound(action.outbound)).udp) return action;
-            self.sniffer = try cfg.beginDestinationSniff(gpa, self.projection, ip, l4, port, now_ms) orelse return action;
-            self.phase = .{ .sniffing = action };
+        var attempt = try cfg.beginFlowSniff(gpa, host, self.projection, ip, l4, port, now_ms, self.process_name);
+        if (attempt == .started) {
+            self.sniffer = attempt.started;
+            return null;
         }
-        return null;
+        // A queued first packet can carry an outbound index from the previous object.
+        const action = try cfg.policy.matchFlow(host, self.projection, ip, l4, port, null, self.process_name);
+        if (attempt == .none and action.action == .proxy and host == null and
+            (l4 != linux.IPPROTO.UDP or (try cfg.settings.outbound(action.outbound)).udp))
+        {
+            attempt = try cfg.beginDestinationSniff(gpa, self.projection, ip, l4, port, now_ms, self.process_name);
+        }
+        switch (attempt) {
+            .started => |state| {
+                self.sniffer = state;
+                self.phase = .{ .sniffing = action };
+                return null;
+            },
+            .skip => logging.scoped(.proxy).debug("[{d} {f}] sniff skip", .{ self.id, logging.duration(now_ms - self.opened_ms) }),
+            .none => {},
+        }
+        return action;
     }
 
     pub fn finishSniff(self: *Session, cfg: *const config.Config, result: sniff.Result) !abi.Route {
@@ -208,7 +250,7 @@ const Pipe = struct {
     end: usize = 0,
     eof: bool = false,
 
-    pub fn move(self: *Pipe, src: i32, dst: i32) !bool {
+    pub fn move(self: *Pipe, src: i32, dst: i32, transferred: *u64) !bool {
         if (self.eof) return false;
         const reading = self.end == 0;
         if (reading) {
@@ -228,6 +270,7 @@ const Pipe = struct {
         if (retry(n)) return reading;
         try errors.check(n);
         if (n == 0) return error.ShortWrite;
+        transferred.* += n;
         self.start += n;
         if (self.start == self.end) {
             self.start = 0;

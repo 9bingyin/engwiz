@@ -55,10 +55,14 @@ pub fn notifySocket(comptime path: []const u8) !i32 {
 }
 
 pub fn launch(init: std.process.Init, file: []const u8, socket_path: []const u8) !std.process.Child {
+    return launchWith(init, socket_path, &.{ "/bin/engwiz", "-c", file }, .inherit);
+}
+
+pub fn launchWith(init: std.process.Init, socket_path: []const u8, argv: []const []const u8, stderr: std.process.SpawnOptions.StdIo) !std.process.Child {
     var env = try init.environ_map.clone(init.gpa);
     defer env.deinit();
     try env.put("NOTIFY_SOCKET", socket_path);
-    return std.process.spawn(init.io, .{ .argv = &.{ "/bin/engwiz", "-c", file }, .environ_map = &env });
+    return std.process.spawn(init.io, .{ .argv = argv, .stderr = stderr, .environ_map = &env });
 }
 
 pub fn micros() !i64 {
@@ -84,6 +88,26 @@ pub const Daemon = struct {
     pub fn expect(self: Daemon, value: []const u8) !void {
         var buf: [128]u8 = undefined;
         try t.expectEqualStrings(value, try self.message(&buf));
+    }
+
+    pub fn expectRing(self: Daemon, trace: bool) !void {
+        const io = self.io;
+        var buf: [512]u8 = undefined;
+        const path = try std.mem.print(&buf, "/proc/{d}/fdinfo", .{self.pid});
+        const dir = try std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true });
+        defer dir.close(io);
+        var it_fd = dir.iterate();
+        const ring = std.fmt.comptimePrint("map_type:\t{d}\n", .{@import("c").BPF_MAP_TYPE_RINGBUF});
+        while (try it_fd.next(io)) |entry| {
+            const info = dir.readFile(io, entry.name, &buf) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            if (std.mem.find(u8, info, ring) == null) continue;
+            const size = if (trace) "max_entries:\t262144\n" else "max_entries:\t4096\n";
+            return t.expect(std.mem.find(u8, info, size) != null);
+        }
+        return error.MissingEventMap;
     }
 
     pub fn reload(self: Daemon, data: []const u8) !void {

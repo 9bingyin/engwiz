@@ -199,9 +199,9 @@ test "PROCESS-NAME merges exact local hits and skip in rule order" {
     try t.expectEqual(.direct, (try p.matchFlow(null, null, ip, tcp, 80, null, app)).action);
     try t.expectEqual(.block, (try p.matchFlow(null, null, ip, tcp, 80, null, other)).action);
     try t.expectEqual(.block, (try p.matchFlow(null, null, ip, tcp, 80, null, null)).action);
-    for ([_]abi.ProcessName{ full, app }) |process|
-        try t.expect(try cfg.beginFlowSniff(arena.allocator(), null, null, ip, tcp, 80, 0, process) == null);
-    try t.expect(try cfg.beginFlowSniff(arena.allocator(), null, null, ip, tcp, 80, 0, other) != null);
+    try t.expect(try cfg.beginFlowSniff(arena.allocator(), null, null, ip, tcp, 80, 0, full) == .none);
+    try t.expect(try cfg.beginFlowSniff(arena.allocator(), null, null, ip, tcp, 80, 0, app) == .skip);
+    try t.expect(try cfg.beginFlowSniff(arena.allocator(), null, null, ip, tcp, 80, 0, other) == .started);
 }
 
 test "configured order, protocol priority and static sniff short circuits" {
@@ -224,7 +224,7 @@ test "configured order, protocol priority and static sniff short circuits" {
     try t.expectEqual(.block, (try p.matchFlow(null, null, ip, tcp, 80, null, null)).action);
     try t.expectEqual(.direct, (try p.matchFlow("fast.test", null, ip, tcp, 80, .http, null)).action);
     try t.expectEqual(.block, (try p.matchFlow(null, null, ip, udp, 443, .quic, null)).action);
-    const session = (try cfg.beginFlowSniff(arena.allocator(), null, null, ip, tcp, 80, 100, null)).?;
+    const session = (try cfg.beginFlowSniff(arena.allocator(), null, null, ip, tcp, 80, 100, null)).started;
     try t.expect(session.feed(129, "GET /") == .need_more);
     try t.expect(session.feed(130, "GET /") == .not_applicable);
     try t.expect(!try p.shouldSniffFlow(null, null, ip, tcp, 8081, null));

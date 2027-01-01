@@ -67,6 +67,14 @@ pub const Question = struct {
         return if (self.edns) |edns| @max(512, edns.payload) else 512;
     }
 
+    pub fn format(self: *const Question, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("{f}/", .{std.zig.fmtString(if (self.len == 0) "." else self.name())});
+        if (std.enums.tagName(Type, @fromBackingInt(self.qtype))) |tag|
+            try w.writeAll(tag)
+        else
+            try w.print("{d}", .{self.qtype});
+    }
+
     pub fn name(self: *const Question) []const u8 {
         return self.host[0..self.len];
     }
@@ -449,6 +457,14 @@ const chain = reply_header ++ "\x00\x06\x00\x00\x00\x01" ++ question_bytes ++
     "\xc0\x0c" ++ alias ++ "\x01b\xc0\x0e" ++
     "\xc0\x18\x00\x1c\x00\x01\x00\x00\x00\x0a\x00\x10" ++ loopback ++
     "\xc0\x18" ++ ipv4;
+
+test "question logs escape labels and preserve unknown query types" {
+    var q = try query(request);
+    try testing.expectFmt("a.test/A", "{f}", .{&q});
+    q.host[0] = '\n';
+    q.qtype = 65535;
+    try testing.expectFmt("\\n.test/65535", "{f}", .{&q});
+}
 
 test "plain NODATA and SERVFAIL preserve only the question and RD" {
     var packet = request.*;

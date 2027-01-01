@@ -26,7 +26,7 @@ const settings =
     \\"names":{"type":"http","behavior":"domain","format":"mrs","path":"names.mrs","url":"http://rules.test/m","interval_sec":2,"outbound":"fetch","size_limit":96,"headers":{"X-Update":"m"}},
     \\"ports":{"type":"http","behavior":"classical","format":"yaml","path":"ports.yaml","url":"http://rules.test/y","interval_sec":3600,"outbound":"fetch","size_limit":256,"headers":{"X-Update":"y"}},
     \\"ips":{"type":"http","behavior":"ipcidr","format":"text","path":"ips.txt","url":"http://127.0.0.1:18080/t","interval_sec":3600,"outbound":"direct","size_limit":256,"headers":{"X-Update":"t"}}},
-    \\"route":{"rules":["RULE-SET,names,a","GEOSITE,TEST,a","DST-PORT,8080,b","RULE-SET,ports,b","RULE-SET,ips,b","GEOIP,TEST,a","MATCH,b"]}}
+    \\"route":{"rules":["DST-PORT,444,block","RULE-SET,names,a","GEOSITE,TEST,a","DST-PORT,8080,b","RULE-SET,ports,b","RULE-SET,ips,b","GEOIP,TEST,a","MATCH,b"]}}
 ;
 
 // mihomo convert-ruleset domain text: {m,s}.test, {n,s}.test, then the first set plus rule1..12.example.org.
@@ -134,11 +134,17 @@ fn refresh(daemon: service.Daemon, origin: Origin, a: it.Socks, b: it.Socks) !vo
 
     const geo = try Stream.proxy(addr(primary, 8083), a, null, "changing GeoIP");
     defer geo.close();
+    try daemon.expectRing(false);
+    try cwd.writeFile(daemon.io, .{ .sub_path = config, .data = "{\"log_level\":\"trace\"," ++ settings[1..] });
     const start = try service.micros();
     try Origin.reply(geo_request, false, new_ip);
     var request = try origin.request('m');
     try Origin.reply(request, false, updated);
     try daemon.expectReload(start);
+    try daemon.expectRing(true);
+    const blocked = try it.dial(addr(primary, 444), linux.SOCK.DGRAM);
+    defer _ = linux.close(blocked);
+    try it.writeBytes(blocked, "local");
     try expectCache(daemon.io, updated, new_ip);
     try it.eof(geo.client);
     (try Stream.proxy(addr(primary, 8083), b, null, "removed GeoIP")).close();
@@ -168,9 +174,11 @@ fn refresh(daemon: service.Daemon, origin: Origin, a: it.Socks, b: it.Socks) !vo
         try added.exchange();
         (try domain("n.test", a)).close();
     }
+    try cwd.writeFile(daemon.io, .{ .sub_path = config, .data = settings });
     const recovery = try service.micros();
     try Origin.reply(request, false, old);
     try daemon.expectReload(recovery);
+    try daemon.expectRing(false);
     try expectCache(daemon.io, old, new_ip);
     try it.eof(moved.client);
     try it.eof(added.client);
@@ -243,6 +251,22 @@ pub fn run(init: std.process.Init) !void {
             try expectCache(io, old, files[0].data);
             try routes(a, b);
             (try domain("m.test", a)).close();
+
+            // Hold the main loop in bootstrap while the old TCX program emits its last event.
+            try daemon.reload("{\"log_level\":\"trace\"," ++ settings[1..]);
+            try daemon.expectRing(true);
+            try cwd.deleteFile(io, files[0].path);
+            const start = try service.micros();
+            try cwd.writeFile(io, .{ .sub_path = config, .data = settings });
+            try check(linux.kill(daemon.pid, .HUP));
+            try daemon.expectReloading(start);
+            const pending = try origin.request('i');
+            const udp = try it.dial(addr(primary + 2, 444), linux.SOCK.DGRAM);
+            defer _ = linux.close(udp);
+            try it.writeBytes(udp, "before switch");
+            try Origin.reply(pending, false, files[0].data);
+            try daemon.expect("READY=1");
+            try daemon.expectRing(false);
         } else {
             try refresh(daemon, origin, a, b);
             try cwd.deleteFile(io, files[0].path);

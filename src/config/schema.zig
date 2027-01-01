@@ -1,4 +1,5 @@
 const std = @import("std");
+const log = @import("../log.zig").scoped(.config);
 const abi = @import("../net/abi.zig");
 const sniff = @import("../sniff/sniff.zig");
 const wire = @import("../dns/wire.zig");
@@ -155,7 +156,9 @@ const Paths = struct {
     }
 };
 
+const Level = @import("../log.zig").Level;
 const RawSettings = struct {
+    log_level: String = .{ .value = "info" },
     rule_sets: std.json.ArrayHashMap(RawSet) = .{},
     gateway: struct {
         lan: []const Scalar(Interface) = &.{},
@@ -208,6 +211,7 @@ const RawSettings = struct {
     fn decode(raw: *const RawSettings, a: Allocator, io: std.Io, path: Text) !Settings {
         const g = raw.gateway;
         var settings: Settings = .{
+            .log_level = std.meta.stringToEnum(Level, raw.log_level.value) orelse return error.InvalidLogLevel,
             .gateway = .{
                 .lan = try interfaces(a, g.lan),
                 .wan = try interfaces(a, g.wan),
@@ -296,6 +300,7 @@ pub const Outbound = struct {
 };
 
 pub const Settings = struct {
+    log_level: Level = .info,
     remotes: std.array_hash_map.String(Remote) = .empty,
     rule_sets: std.array_hash_map.String(RuleSet) = .empty,
     gateway: Gateway,
@@ -496,7 +501,7 @@ fn decode(arena: *Arena, io: std.Io, path: Text, data: []u8) !Settings {
     var diag: std.json.Diagnostics = .{};
     scanner.enableDiagnostics(&diag);
     const raw = std.json.parseFromTokenSourceLeaky(RawSettings, a, &scanner, .{}) catch |err| {
-        std.log.warn("{s}:{d}:{d}: {t}", .{ path, diag.getLine(), diag.getColumn(), err });
+        log.warn("{f}:{d}:{d}: {t}", .{ std.zig.fmtString(path), diag.getLine(), diag.getColumn(), err });
         return err;
     };
     const settings = try raw.decode(a, io, path);

@@ -35,6 +35,17 @@ struct engwiz_process_name {
     __u8 bytes[ENGWIZ_PROCESS_MAX];
 };
 
+enum engwiz_event_kind { ENGWIZ_DECISION, ENGWIZ_DROP };
+enum engwiz_drop_reason { ENGWIZ_FRAGMENT, ENGWIZ_BAD_PACKET, ENGWIZ_MULTI_LAN };
+
+struct engwiz_event {
+    struct engwiz_flow flow;
+    __u32 ifindex;
+    __u8 kind, reason;
+    __u16 reserved;
+    struct engwiz_process_name process;
+};
+
 #define ENGWIZ_WORDS 4
 struct engwiz_bitmap {
     __u64 words[ENGWIZ_WORDS];
@@ -102,4 +113,5 @@ struct engwiz_config {
     __u8 netkit, multi_lan, has_process_rules, hijack;
     struct engwiz_route fallback;
     struct engwiz_address dns_upstream;
+    __u8 trace;
 };

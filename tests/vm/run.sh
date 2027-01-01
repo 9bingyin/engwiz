@@ -27,6 +27,11 @@ run_vm() {
         -initrd "$tmp/initrd" -append "$args" | tr -d '\r' | tee "$tmp/log"
     grep -q "TCX active: .* link=$link " "$tmp/log"
     grep -qx 'ENGWIZ_TEST_OK' "$tmp/log"
+    if [[ update == *"$filter"* ]]; then
+        for dst in 192.168.9.2 192.168.9.4; do
+            grep -Fq " -> $dst:444 local proc=engwiz-integration block" "$tmp/log"
+        done
+    fi
 }
 
 for mode in "${modes[@]}"; do

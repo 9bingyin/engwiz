@@ -9,6 +9,13 @@ pub const Address = extern struct {
     ip: Ip,
     version: u8,
 
+    pub fn format(self: Address, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const b = self.ip.bytes;
+        if (self.version == 4) return w.print("{d}.{d}.{d}.{d}", .{ b[0], b[1], b[2], b[3] });
+        const v6: std.Io.net.Ip6Address.Unresolved = .{ .bytes = b, .interface_name = null };
+        try v6.format(w);
+    }
+
     pub fn fromIp(addr: std.Io.net.IpAddress) Address {
         const v4 = std.Io.net.Ip4Address.fromAny(addr) orelse return .{ .ip = .{ .bytes = addr.ip6.bytes }, .version = 6 };
         return .{ .ip = .{ .bytes = v4.bytes ++ @as([12]u8, @splat(0)) }, .version = 4 };
@@ -17,7 +24,14 @@ pub const Address = extern struct {
 
 pub const HijackKey = extern struct { ip: Ip, port: u16, version: u8, protocol: u8 };
 
-pub const ProcessName = extern struct { bytes: [c.ENGWIZ_PROCESS_MAX]u8 };
+pub const ProcessName = extern struct {
+    bytes: [c.ENGWIZ_PROCESS_MAX]u8,
+
+    pub fn format(self: *const ProcessName, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const name = std.mem.sliceTo(&self.bytes, 0);
+        if (name.len != 0) try w.print(" proc={f}", .{std.zig.fmtString(name)});
+    }
+};
 
 pub const Flow = extern struct {
     src: Ip,
@@ -27,6 +41,41 @@ pub const Flow = extern struct {
     version: u8,
     protocol: u8,
     reserved: u16 = 0,
+
+    pub fn format(self: Flow, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.version != 4 and self.version != 6) return w.writeAll("unknown");
+        const endpoint = @import("transparent.zig").endpoint;
+        const protocol: []const u8 = switch (self.protocol) {
+            std.os.linux.IPPROTO.TCP => "tcp",
+            std.os.linux.IPPROTO.UDP => "udp",
+            else => "unknown",
+        };
+        try w.print("{s} {f} -> {f}", .{ protocol, endpoint(self.src, self.version, self.sport), endpoint(self.dst, self.version, self.dport) });
+    }
+};
+
+pub const Event = extern struct {
+    flow: Flow,
+    ifindex: u32,
+    kind: enum(u8) { decision = c.ENGWIZ_DECISION, drop = c.ENGWIZ_DROP },
+    reason: u8,
+    reserved: u16,
+    process: ProcessName,
+
+    pub fn format(self: *const Event, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.kind == .drop) try w.writeAll("drop ");
+        try w.print("{f}", .{self.flow});
+        if (self.ifindex == 0) {
+            try w.writeAll(" local");
+            try self.process.format(w);
+        } else try w.print(" if={d}", .{self.ifindex});
+        if (self.kind == .decision) return w.writeAll(if (self.reason == c.ENGWIZ_DIRECT) " direct" else " block");
+        try w.writeAll(switch (self.reason) {
+            c.ENGWIZ_FRAGMENT => " reason=fragment",
+            c.ENGWIZ_MULTI_LAN => " reason=multi_lan",
+            else => " reason=malformed",
+        });
+    }
 };
 
 pub const CachedRoute = extern struct {
@@ -124,6 +173,7 @@ pub const Config = extern struct {
     hijack: u8 = 0,
     fallback: Route = .{},
     dns_upstream: Address = std.mem.zeroes(Address),
+    trace: u8 = 0,
 };
 
 fn checkLayout(comptime T: type, comptime C: type) !void {
@@ -142,6 +192,7 @@ test "C and Zig map and rodata layouts" {
     try checkLayout(HijackKey, c.struct_engwiz_hijack_key);
     try checkLayout(ProcessName, c.struct_engwiz_process_name);
     try checkLayout(Flow, c.struct_engwiz_flow);
+    try checkLayout(Event, c.struct_engwiz_event);
     try checkLayout(CachedRoute, c.struct_engwiz_cached_route);
     try checkLayout(Path, c.struct_engwiz_path);
     try checkLayout(Bitmap, c.struct_engwiz_bitmap);

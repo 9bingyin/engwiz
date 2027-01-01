@@ -1,4 +1,5 @@
 const std = @import("std");
+const log = @import("../log.zig").scoped(.config);
 const abi = @import("../net/abi.zig");
 const routing = @import("../route/policy.zig");
 const sniff = @import("../sniff/sniff.zig");
@@ -28,19 +29,24 @@ pub const Config = struct {
     policy: routing.Policy,
     destination_sniffers: []const sniff.Entry,
 
-    pub fn beginFlowSniff(self: *const Config, gpa: std.mem.Allocator, host: ?Text, projection: ?abi.Projection, ip: abi.Address, l4: u8, port: u16, now_ms: i64, process: ?abi.ProcessName) !?*sniff.Session {
-        if (!try self.policy.shouldSniffFlow(host, projection, ip, l4, port, process)) return null;
-        return try self.createSniffer(gpa, self.policy.sniffers, l4, port, now_ms);
+    const SniffStart = union(enum) { none, skip, started: *sniff.Session };
+
+    pub fn beginFlowSniff(self: *const Config, gpa: std.mem.Allocator, host: ?Text, projection: ?abi.Projection, ip: abi.Address, l4: u8, port: u16, now_ms: i64, process: ?abi.ProcessName) !SniffStart {
+        return switch (try self.policy.sniffDecision(host, projection, ip, l4, port, process)) {
+            .none => .none,
+            .skip => .skip,
+            .start => .{ .started = try self.createSniffer(gpa, self.policy.sniffers, l4, port, now_ms) },
+        };
     }
 
-    pub fn beginDestinationSniff(self: *const Config, gpa: std.mem.Allocator, projection: ?abi.Projection, ip: abi.Address, l4: u8, port: u16, now_ms: i64) !?*sniff.Session {
-        if (projection) |p| if (p.skip != 0) return null;
+    pub fn beginDestinationSniff(self: *const Config, gpa: std.mem.Allocator, projection: ?abi.Projection, ip: abi.Address, l4: u8, port: u16, now_ms: i64, process: ?abi.ProcessName) !SniffStart {
         for (self.destination_sniffers) |entry| {
             if (!entry.accepts(l4, port)) continue;
-            if (self.policy.matchIp(ip).skip) return null;
-            return try self.createSniffer(gpa, self.destination_sniffers, l4, port, now_ms);
+            if (projection) |p| if (p.skip != 0) return .skip;
+            if (self.policy.matchProcess(process).skip or self.policy.matchIp(ip).skip) return .skip;
+            return .{ .started = try self.createSniffer(gpa, self.destination_sniffers, l4, port, now_ms) };
         }
-        return null;
+        return .none;
     }
 
     fn createSniffer(self: *const Config, gpa: std.mem.Allocator, entries: []const sniff.Entry, l4: u8, port: u16, now_ms: i64) !*sniff.Session {
@@ -240,7 +246,7 @@ pub const Plan = struct {
         for ([_][]const Text{ settings.route.rules, settings.sniffing.skip }, [_]RuleState{ .route, .skip }) |lines, initial| {
             var state = initial;
             for (lines, 0..) |line, i| {
-                errdefer std.log.warn("{s}: {s}[{d}]: {s}", .{ path, if (initial == .skip) "sniffing.skip" else "route.rules", i, line });
+                errdefer log.warn("{f}: {s}[{d}]: {f}", .{ std.zig.fmtString(path), if (initial == .skip) "sniffing.skip" else "route.rules", i, std.zig.fmtString(line) });
                 state = try rule(arena.allocator(), settings, &plan.policy, &plan.sources, plan.matches, line, state);
             }
             if (state == .route) return error.MissingMatch;
@@ -248,7 +254,7 @@ pub const Plan = struct {
 
         for (settings.rule_sets.keys(), settings.rule_sets.values(), plan.matches) |name, set, hits| {
             if (set.path != null) continue;
-            errdefer std.log.warn("invalid rule set: {s}", .{name});
+            errdefer log.warn("invalid rule set: {f}", .{std.zig.fmtString(name)});
             try plan.addSet(set, hits, null);
         }
         if (plan.sources.ip.requests.items.len != 0 and settings.gateway.geoip == null) return error.MissingGeoIpPath;
@@ -289,7 +295,7 @@ pub const Plan = struct {
         const a = self.arena.allocator();
         for (settings.rule_sets.keys(), settings.rule_sets.values(), self.matches) |name, set, hits| {
             const path = set.path orelse continue;
-            errdefer std.log.warn("invalid rule set: {s}", .{name});
+            errdefer log.warn("invalid rule set: {f}", .{std.zig.fmtString(name)});
             const data = try inputs.read(io, gpa, path, set.limit, settings.remotes.contains(path)) orelse continue;
             defer data.deinit(gpa);
             try self.addSet(set, hits, data.bytes);

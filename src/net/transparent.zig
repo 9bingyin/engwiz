@@ -55,6 +55,15 @@ pub fn tcpFlow(fd: i32) !abi.Flow {
     return makeFlow(try socketAddress(fd, linux.getpeername), try socketAddress(fd, linux.getsockname), linux.IPPROTO.TCP);
 }
 
+const max_addr = std.mem.alignForward(usize, @sizeOf(linux.sockaddr.in6), linux.cmsg_align);
+pub const Control = [2 * (@sizeOf(linux.cmsghdr) + max_addr)]u8;
+
+pub fn destinationIp(control: []const u8, flags: u32) ?Io.net.IpAddress {
+    if (flags & linux.MSG.CTRUNC != 0) return null;
+    const dst = originalDestination(control) catch return null;
+    return endpoint(dst.ip, dst.version, dst.port);
+}
+
 fn originalDestination(control: []const u8) !Address {
     const header = @sizeOf(linux.cmsghdr);
     var rest = control;
@@ -73,8 +82,7 @@ fn originalDestination(control: []const u8) !Address {
 
 pub fn receive(fd: i32, buffer: []u8) !struct { flow: abi.Flow, data: []u8 } {
     var src: linux.sockaddr.storage = undefined;
-    const max_addr = comptime std.mem.alignForward(usize, @sizeOf(linux.sockaddr.in6), linux.cmsg_align);
-    var control: [2 * (@sizeOf(linux.cmsghdr) + max_addr)]u8 align(linux.cmsg_align) = undefined;
+    var control: Control align(linux.cmsg_align) = undefined;
     var iov: [1]std.posix.iovec = .{.{ .base = buffer.ptr, .len = buffer.len }};
     var msg: linux.msghdr = .{
         .name = @ptrCast(&src),
@@ -233,6 +241,26 @@ pub const Pool = struct {
         self.* = .{};
     }
 };
+
+test "UDP destination skips unrelated aligned cmsgs and ignores invalid or truncated control data" {
+    const t = std.testing;
+    const header = @sizeOf(linux.cmsghdr);
+    const next = comptime std.mem.alignForward(usize, header + 1, linux.cmsg_align);
+    const addr: linux.sockaddr.in = .{ .addr = std.mem.nativeToBig(u32, 0x7f000001), .port = std.mem.nativeToBig(u16, 5353) };
+    var data: [next + header + @sizeOf(@TypeOf(addr))]u8 = @splat(0);
+    var msg: linux.cmsghdr = .{ .len = header + 1, .level = linux.SOL.SOCKET, .type = linux.IP.ORIGDSTADDR };
+    @memcpy(data[0..header], std.mem.asBytes(&msg));
+    msg.len = data.len - next;
+    msg.level = linux.SOL.IP;
+    @memcpy(data[next..][0..header], std.mem.asBytes(&msg));
+    @memcpy(data[next + header ..], std.mem.asBytes(&addr));
+    try t.expectEqualDeep(Io.net.Ip4Address.loopback(5353), destinationIp(&data, 0).?.ip4);
+    try t.expect(destinationIp(&data, linux.MSG.CTRUNC) == null);
+    try t.expect(destinationIp(data[0 .. data.len - 1], 0) == null);
+    msg.level = linux.SOL.SOCKET;
+    @memcpy(data[next..][0..header], std.mem.asBytes(&msg));
+    try t.expect(destinationIp(&data, 0) == null);
+}
 
 test "mapped peer and IPv4 original destination preserve ABI bytes and ports" {
     const port = std.mem.nativeToBig(u16, 5353);

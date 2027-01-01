@@ -77,8 +77,11 @@ const resolver_ip = 0xc0a80803;
 
 const base =
     \\{"gateway":{"lan":["dns-lan","dns-wan"]},"outbounds":{"edge":{"address":"127.0.0.1:1080"}},
-    \\ "route":{"rules":["DOMAIN,a.test,edge","MATCH,direct"]},
+    \\ "route":{"rules":["DST-PORT,444,block","DOMAIN,a.test,edge","MATCH,direct"]},
     \\ "dns":{"listen":["192.168.8.1:5353"],"upstream":"resolver.test:5354"
+;
+const wan_only =
+    \\{"gateway":{"wan":["dns-wan"]},"route":{"rules":["MATCH,direct"]}}
 ;
 const plain = base ++ "}}";
 const split = base ++
@@ -87,6 +90,42 @@ const split = base ++
 const combined = base ++
     \\,"hijack":["tcp+udp://any:53"],"cache_size":8}}
 ;
+
+fn level(comptime config: []const u8, comptime name: []const u8) []const u8 {
+    return "{\"log_level\":\"" ++ name ++ "\"," ++ config[1..];
+}
+
+fn sendDrops() !void {
+    const udp = try it.dial(v4(0xc0a80902, 444), linux.SOCK.DGRAM);
+    defer _ = linux.close(udp);
+    try it.writeBytes(udp, "blocked");
+    try it.writeBytes(udp, "same flow");
+
+    // IPPROTO_RAW supplies the IPv4 checksum. MF is set; only the UDP header is present.
+    const raw = try network.descriptor(linux.socket(linux.AF.INET, linux.SOCK.RAW | linux.SOCK.CLOEXEC, linux.IPPROTO.RAW));
+    defer _ = linux.close(raw);
+    const fragment = [_]u8{
+        0x45, 0,   0, 28, 0,   1,   0x20, 0, 64,   17, 0, 0,
+        192,  168, 8, 2,  192, 168, 9,    2, 0x80, 1,  0, 53,
+        0,    16,  0, 0,
+    };
+    const n = linux.sendto(raw, &fragment, fragment.len, 0, @ptrCast(&origin), @sizeOf(linux.sockaddr.in));
+    try check(n);
+    try std.testing.expectEqual(fragment.len, n);
+
+    var syn = [_]u8{
+        0x45, 0,   0, 40, 0,   0,   0, 0, 64,   6, 0, 0,
+        192,  168, 8, 2,  192, 168, 9, 2, 0x80, 2, 1, 188,
+        0,    0,   0, 0,  0,   0,   0, 0, 0x50, 2, 0, 0,
+        0,    0,   0, 0,
+    };
+    for ([_]u8{ 1, 1, 2 }) |seq| {
+        syn[27] = seq;
+        const sent = linux.sendto(raw, &syn, syn.len, 0, @ptrCast(&origin), @sizeOf(linux.sockaddr.in));
+        try check(sent);
+        try std.testing.expectEqual(syn.len, sent);
+    }
+}
 
 const Origin = struct {
     io: std.Io,
@@ -190,28 +229,69 @@ const Hijack = struct {
     peer: Origin,
     other_lan: network.Namespace,
     socks: it.Socks,
+    stderr: std.Io.File,
+    trace_start: u64 = 0,
+    info_start: u64 = 0,
 
     fn secondLan(upstream: i32) !void {
         try forward(upstream, v4(0xc0000201, 53), false, 'd', false);
     }
 
-    fn run(self: Hijack) !void {
+    fn probe(self: Hijack, upstream: i32, comptime last: u8) !void {
+        try sendDrops();
+        var reply = wireAnswer('a', false);
+        reply[reply.len - 1] = last;
+        try exchange(upstream, origin, false, dns_request[2..], reply[2..]);
+        (try service.Stream.proxy(v4(0xc0000200 + @as(u32, last), 443), self.socks, "a.test", "domain")).close();
+    }
+
+    fn warn(self: *Hijack) !void {
+        const upstream = try it.bound(v4(resolver_ip, 5354), linux.SOCK.DGRAM);
+        defer _ = linux.close(upstream);
+        try self.probe(upstream, 102);
+        try self.daemon.reload(level(split, "trace"));
+        try self.daemon.expectRing(false);
+        try self.daemon.reload("{");
+        try self.daemon.reload(wan_only);
+        try self.probe(upstream, 101);
+    }
+
+    fn run(self: *Hijack) !void {
         const io = self.daemon.io;
         try it.ip(io, &.{ "ip", "addr", "add", "192.168.8.3/24", "dev", "client" });
         const upstream = try it.bound(v4(resolver_ip, 5354), linux.SOCK.DGRAM);
         defer _ = linux.close(upstream);
         const client_ip = 0xc0a80802;
         try Origin.direct(origin, self.peer.udp, client_ip);
-        try self.daemon.reload(split);
-        try forward(upstream, origin, false, 'a', false);
-        (try service.Stream.proxy(v4(0xc0000265, 443), self.socks, "a.test", "domain")).close();
+        try self.daemon.reload(level(split, "info"));
+        try self.daemon.expectRing(false);
+        self.trace_start = try self.stderr.length(io);
+        try self.daemon.reload(
+            \\{"log_level":"trace","gateway":{"lan":["dns-lan","dns-wan"]},
+            \\ "outbounds":{"edge":{"address":"127.0.0.1:1080"}},
+            \\ "sniffing":{"enable":true,"protocols":["tls,443"],"timeout_ms":300,"skip":["IP-CIDR,192.168.9.3/32"]},
+            \\ "route":{"rules":["DST-PORT,5355,block","MATCH,edge"]}}
+        );
+        const active = try it.bound(v4(client_ip, 15001), linux.SOCK.DGRAM);
+        defer _ = linux.close(active);
+        try check(linux.connect(active, &specific, @sizeOf(linux.sockaddr.in)));
+        try it.writeBytes(active, "blocked");
+        (try service.Stream.proxy(v4(0xc0a80903, 443), self.socks, null, "skip")).close();
+        (try service.Stream.proxy(v4(0xc0a80903, 80), self.socks, null, "other port")).close();
+        (try service.Stream.proxy(v4(0xc0a80902, 443), self.socks, null, "not TLS")).close();
+        (try service.Stream.proxy(v4(0xc0a80902, 443), self.socks, null, "\x16")).close();
+        try self.daemon.reload(level(split, "trace"));
+        try it.writeBytes(active, "direct");
+        try it.expectBytes(self.peer.specific_udp, "direct");
+        try self.daemon.expectRing(true);
+        try self.probe(upstream, 101);
         try Origin.direct(origin, self.peer.udp, resolver_ip);
         try Origin.direct(specific, self.peer.specific_udp, client_ip);
         (try service.Stream.direct(origin, self.peer.tcp)).close();
         (try service.Stream.direct(v4(0xc0a80903, 5355), self.peer.other)).close();
         try forward(upstream, specific, true, 'b', false);
 
-        try self.daemon.reload(combined);
+        try self.daemon.reload(level(combined, "trace"));
         try self.other_lan.withNetns(upstream, secondLan);
         try forward(upstream, origin, false, 'c', false);
         try forward(upstream, origin, true, 'n', true);
@@ -244,21 +324,88 @@ const Hijack = struct {
         try forward(upstream, origin, true, 'n', false);
 
         // Domain bindings survive SIGHUP, but response bytes must not.
-        try self.daemon.reload(combined);
+        try self.daemon.reload(level(combined, "info"));
+        try self.daemon.expectRing(false);
+        self.info_start = try self.stderr.length(io);
         try forward(upstream, origin, false, 'c', true);
+        try self.probe(upstream, 102);
         try self.daemon.reload(plain);
         try Origin.direct(origin, self.peer.udp, client_ip);
         (try service.Stream.direct(origin, self.peer.tcp)).close();
     }
 };
 
+fn sample(logs: []const u8, prefix: []const u8, fields: []const []const u8) ![]const u8 {
+    var lines = std.mem.tokenizeScalar(u8, logs, '\n');
+    outer: while (lines.next()) |line| {
+        const body = std.mem.cutPrefix(u8, line, prefix) orelse continue;
+        for (fields) |field| {
+            if (std.mem.find(u8, body, field) == null) continue :outer;
+        }
+        std.debug.print("{s}\n", .{line});
+        return body;
+    }
+    std.log.err("missing {s} in daemon stderr:\n{s}", .{ prefix, logs });
+    return error.MissingLog;
+}
+
+fn proxyId(body: []const u8, message: []const u8) !u64 {
+    const id, const rest = std.mem.cutScalar(u8, body, ' ') orelse return error.InvalidSession;
+    const elapsed, const text = std.mem.cut(u8, rest, "] ") orelse return error.InvalidDuration;
+    if (std.mem.cutSuffix(u8, elapsed, "ms")) |ms| {
+        _ = try std.fmt.parseInt(u64, ms, 10);
+    } else {
+        const sec = std.mem.cutSuffix(u8, elapsed, "s") orelse return error.InvalidDuration;
+        try expect(try std.fmt.parseFloat(f64, sec) >= 1);
+    }
+    try expect(std.mem.startsWith(u8, text, message));
+    return std.fmt.parseInt(u64, id, 10);
+}
+
+fn checkTrace(logs: []const u8) !void {
+    const index = @import("c").if_nametoindex("dns-lan");
+    try expect(index != 0);
+    var buf: [64]u8 = undefined;
+    inline for (.{ .{ "tcp", "53", "direct" }, .{ "udp", "444", "block" } }) |event| {
+        const suffix = try std.mem.print(&buf, " -> 192.168.9.2:" ++ event[1] ++ " if={d} " ++ event[2], .{index});
+        const body = try sample(logs, "TRACE kern: " ++ event[0] ++ " 192.168.8.2:", &.{suffix});
+        const port = std.mem.cutSuffix(u8, body, suffix) orelse return error.InvalidFlow;
+        try expect(try std.fmt.parseInt(u16, port, 10) != 0);
+        try std.testing.expectEqual(1, std.mem.count(u8, logs, body));
+    }
+    try std.testing.expectEqual(2, std.mem.count(u8, logs, "TRACE kern: tcp 192.168.8.2:32770 -> 192.168.9.2:444 "));
+    _ = try sample(logs, "TRACE kern: drop ", &.{try std.mem.print(&buf, " if={d} reason=fragment", .{index})});
+    const flow = "TRACE kern: udp 192.168.8.2:15001 -> 192.168.9.2:5355 ";
+    _ = try sample(logs, flow, &.{" block"});
+    _ = try sample(logs, flow, &.{" direct"});
+    inline for (.{ "skip", "none", "timeout" }) |reason| {
+        const suffix = "] sniff " ++ reason;
+        _ = try sample(logs, "DEBUG proxy: [", &.{suffix});
+        try std.testing.expectEqual(1, std.mem.count(u8, logs, suffix));
+    }
+    _ = try sample(logs, "DEBUG dns: udp://192.168.8.2:", &.{" -> 192.168.8.1:5353 q=c.test/A cache"});
+    _ = try sample(logs, "TRACE dns: map ", &.{ "192.0.2.101", " += ", "a.test" });
+    _ = try sample(logs, "DEBUG dns: ", &.{ "q=a.test/A ", "upstream=" });
+    const opened = try sample(logs, "INFO proxy: [", &.{ "tcp 192.168.8.2:", " -> 192.0.2.101:443" });
+    const id = try proxyId(opened, "tcp ");
+    const closed = try sample(logs, "DEBUG proxy: [", &.{ try std.mem.print(&buf, "{d} ", .{id}), "] close ", " tx=6 rx=0" });
+    try std.testing.expectEqual(id, try proxyId(closed, "close "));
+}
+
+fn noVerbose(logs: []const u8) !void {
+    try expect(std.mem.find(u8, logs, "TRACE ") == null);
+    try expect(std.mem.find(u8, logs, "DEBUG ") == null);
+}
+
 fn hijack(init: std.process.Init) !void {
     const io = init.io;
     const cwd = std.Io.Dir.cwd();
-    const config = "/tmp/dns.json";
+    const config = "/tmp/config.json";
     const notify = "/tmp/dns.sock";
-    try check(linux.unshare(linux.CLONE.NEWNS));
+    try check(linux.unshare(linux.CLONE.NEWNS | linux.CLONE.NEWNET));
     try check(linux.mount(null, "/", null, linux.MS.REC | linux.MS.PRIVATE, 0));
+    // Fail WAN preparation without affecting the LAN-only generation.
+    try check(linux.umount2("/sys/fs/cgroup", linux.MNT.DETACH));
     try check(linux.mount("tmpfs", "/tmp", "tmpfs", 0, 0));
     try cwd.writeFile(io, .{ .sub_path = "/tmp/hosts", .data = "192.168.8.3 resolver.test\n" });
     try check(linux.mount("/tmp/hosts", "/etc/hosts", null, linux.MS.BIND, 0));
@@ -277,15 +424,56 @@ fn hijack(init: std.process.Init) !void {
     defer socks.deinit();
     const fd = try service.notifySocket(notify);
     defer _ = linux.close(fd);
-    try cwd.writeFile(io, .{ .sub_path = config, .data = plain });
-    var child = try service.launch(init, config, notify);
-    defer child.kill(io);
-    const daemon: service.Daemon = .{ .io = io, .pid = child.id.?, .fd = fd, .config = config };
-    const pidfd = try network.descriptor(linux.pidfd_open(daemon.pid, 0));
-    defer _ = linux.close(pidfd);
-    try daemon.expect("READY=1");
-    try client.withNetns(Hijack{ .daemon = daemon, .peer = peer, .other_lan = server, .socks = socks }, Hijack.run);
-    try daemon.stop(&child, pidfd);
+    const path = "/tmp/dns.stderr";
+    const argv = [_][]const u8{ "/bin/engwiz", "-c", config, "-l", "warn" };
+    const Mode = enum { reload, warn, invalid, no_cgroup };
+    for (std.enums.values(Mode)) |mode| {
+        const stderr = try cwd.createFile(io, path, .{});
+        defer stderr.close(io);
+        const data: []const u8 = switch (mode) {
+            .reload => plain,
+            .warn => level(split, "trace"),
+            .invalid => "{",
+            .no_cgroup => wan_only,
+        };
+        try cwd.writeFile(io, .{ .sub_path = config, .data = data });
+        var child = try service.launchWith(init, notify, if (mode == .warn) &argv else argv[0..3], .{ .file = stderr });
+        defer child.kill(io);
+        if (mode == .invalid or mode == .no_cgroup) {
+            try expect(!(try child.wait(io)).success());
+            const errors = try cwd.readFileAlloc(io, path, init.gpa, .unlimited);
+            defer init.gpa.free(errors);
+            _ = try sample(errors, "ERROR main: ", &.{if (mode == .invalid) config else "Cgroup2NotMounted"});
+            try std.testing.expectEqual(1, std.mem.count(u8, errors, "ERROR "));
+            continue;
+        }
+
+        const daemon: service.Daemon = .{ .io = io, .pid = child.id.?, .fd = fd, .config = config };
+        const pidfd = try network.descriptor(linux.pidfd_open(daemon.pid, 0));
+        defer _ = linux.close(pidfd);
+        try daemon.expect("READY=1");
+        try daemon.expectRing(false);
+        const startup = try stderr.length(io);
+        var ctx: Hijack = .{ .daemon = daemon, .peer = peer, .other_lan = server, .socks = socks, .stderr = stderr };
+        if (mode == .warn) try client.withNetns(&ctx, Hijack.warn) else try client.withNetns(&ctx, Hijack.run);
+        try daemon.stop(&child, pidfd);
+
+        const logs = try cwd.readFileAlloc(io, path, init.gpa, .unlimited);
+        defer init.gpa.free(logs);
+        if (mode == .warn) {
+            try noVerbose(logs);
+            try expect(std.mem.find(u8, logs, "INFO ") == null);
+            _ = try sample(logs, "WARN main: ", &.{ "reload", "UnexpectedEndOfInput" });
+            _ = try sample(logs, "WARN main: ", &.{ "Cgroup2NotMounted", "keeping generation 2" });
+            try expect(std.mem.find(u8, logs, "ERROR ") == null);
+        } else {
+            try noVerbose(logs[0..ctx.trace_start]);
+            _ = try sample(logs[0..startup], "INFO ", &.{});
+            try checkTrace(logs[ctx.trace_start..ctx.info_start]);
+            try noVerbose(logs[ctx.info_start..]);
+            _ = try sample(logs[ctx.info_start..], "INFO proxy: [", &.{" -> 192.0.2.102:443"});
+        }
+    }
     std.log.info("DNS hijack, loop prevention, domain routing, reload and shared positive/negative cache passed", .{});
 }
 
