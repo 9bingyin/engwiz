@@ -17,6 +17,98 @@ with subtest("IPv6 SOCKS control connections and UDP relays to dual-stack destin
     router.succeed(f"journalctl -u mihomo | grep -F '[UDP] [{wan[1]}]:'")
     server.succeed(f"journalctl -u sing-box | grep -F 'connection from [{wan[1]}]:'")
 
+# A pending domain decision intercepts even direct traffic. A definite direct
+# route (known DNS, excluded port or skip) keeps the original LAN source instead.
+app_sniff = {"enable": True, "protocols": ["tls", "http"], "timeout_ms": 2000, "override_destination": False}
+app_paths = (("direct", wan, "direct.cdn.test"), ("m", mihomo, "a.cdn.test"), ("s", origin, "b.cdn.test"))
+
+
+def applications(mode, path, host="deny.cdn.test"):
+    for address, expected in zip(origin, path):
+        with subtest(f"apps {mode} {address} -> {expected}"):
+            print(client.succeed(
+                f"python3 /etc/probe.py apps {mode} {address} {expected} {host} {app_sniff['timeout_ms']}",
+                timeout=timedelta(seconds=20),
+            ))
+
+
+with subtest("application services and pinned OpenSSH keys"):
+    server.wait_for_unit("apps.service", timeout=ready)
+    server.wait_for_open_port(8080, timeout=ready)
+    server.wait_for_open_port(9080, timeout=ready)
+    server.wait_for_open_port(9443, timeout=ready)
+    server.wait_for_open_port(22, timeout=ready)
+    key = client.succeed("ssh-keygen -q -t ed25519 -N '' -f /run/app-key && cat /run/app-key.pub")
+    server.succeed("install -d -m700 /root/.ssh", f"printf %s {shlex.quote(key)} > /root/.ssh/authorized_keys")
+    host_key = server.succeed("cat /etc/ssh/ssh_host_ed25519_key.pub")
+    client.succeed(f"printf 'origin %s' {shlex.quote(host_key)} > /run/app-hosts")
+
+for outbound, path, _ in app_paths:
+    # A new FTPS data flow has its own SNI. STARTTLS must not reclassify
+    # the already established control flow on its inner deny.cdn.test SNI.
+    app_rules = [f"DOMAIN,data.cdn.test,{outbound}", "DOMAIN,deny.cdn.test,block",
+                 "PROTOCOL,tls,block", "PROTOCOL,http,block", f"MATCH,{outbound}"]
+    configure(routed, app_rules, sniffing=app_sniff)
+    applications("global", path)
+    definite = client_ip if outbound == "direct" else path
+    configure(routed, app_rules, sniffing={**app_sniff, "protocols": ["tls,443", "http,80"]})
+    applications("limited", definite)
+    configure(routed, app_rules, sniffing={
+        **app_sniff, "skip": ["IP-CIDR,192.168.3.4/32", "IP-CIDR6,2001:db8:3::4/128"],
+    })
+    applications("skip", definite)
+
+with subtest("TLS SNI, CONNECT authority and QUIC SNI with no IP fallback"):
+    configure(routed, [f"DOMAIN,{host},{out}" for out, _, host in app_paths] + ["MATCH,block"],
+              sniffing={**app_sniff, "protocols": ["tls", "http", "quic"]})
+    for _, path, hostname in app_paths:
+        applications("implicit", path, hostname)
+
+with subtest("SMTPS: rewrite an unroutable address to the verified SNI"):
+    configure(routed, ["DOMAIN-SUFFIX,origin.test,m", "MATCH,block"],
+              sniffing={**app_sniff, "override_destination": True})
+    for address, name, peer in zip(("192.168.3.99", "2001:db8:3::99"), ("v4", "v6"), mihomo):
+        print(client.succeed(f"python3 /etc/probe.py apps override {address} {peer} {name}.origin.test 2000"))
+
+with subtest("IMAP STARTTLS and IMAPS: IDLE across unchanged and changed routes"):
+    idle_sniff = {**app_sniff, "protocols": ["tls,993"]}
+    idle_rules = ["DST-PORT,143,m", "DOMAIN,a.cdn.test,m", "MATCH,block"]
+    configure(routed, idle_rules, sniffing=idle_sniff)
+    for mode in ("keep", "drop"):
+        units = []
+        for i, addr in enumerate(origin):
+            unit = f"imap-{mode}-{i}"
+            units.append(unit)
+            client.succeed(
+                f"systemd-run --unit={unit} -p RemainAfterExit=yes python3 /etc/probe.py "
+                f"apps {mode} {addr} {mihomo[i]} a.cdn.test 2000"
+            )
+            markers = f"test -f /run/{mode}-{addr}-143 && test -f /run/{mode}-{addr}-993"
+            client.wait_until_succeeds(f"{markers} || systemctl is-failed -q {unit}", timeout=ready)
+            client.succeed(markers)
+        if mode == "keep":
+            configure(routed, ["DST-PORT,8004,s"] + idle_rules, sniffing=idle_sniff)
+            server.succeed("touch /run/imap-push")
+        else:
+            client.succeed("touch /run/imap-reloading")
+            configure(routed, ["DST-PORT,143,s", "DOMAIN,a.cdn.test,s", "MATCH,block"], sniffing=idle_sniff)
+        for unit in units:
+            client.wait_until_succeeds(
+                f"systemctl show {unit} -p SubState --value | grep -E '^(exited|failed)$'",
+                timeout=timedelta(seconds=8),
+            )
+            client.succeed(f"test $(systemctl show {unit} -p ExecMainStatus --value) = 0")
+
+with subtest("unique DNS removes banner delay even with unrestricted sniffing"):
+    app_dns = {"listen": [f"{lan[0]}:5353", f"[{lan[1]}]:5353"], "upstream": f"tcp+udp://[{origin[1]}]:53"}
+    for outbound, path, _ in app_paths:
+        configure(routed, [f"DOMAIN-SUFFIX,origin.test,{outbound}", "MATCH,block"],
+                  sniffing={**app_sniff, "protocols": ["tls", "http", "quic"]}, dns=app_dns)
+        for name, qtype, ip, answer in zip(("v4", "v6"), ("A", "AAAA"), lan, origin):
+            query = f"dig +short +tries=1 +time=3 @{ip} -p 5353 {name}.origin.test {qtype}"
+            assert client.succeed(query).strip() == answer
+        applications("dns", client_ip if outbound == "direct" else path)
+
 with subtest("ordered CIDRs: first hit beats longest prefix"):
     configure(
         routed,

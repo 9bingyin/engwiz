@@ -27,6 +27,25 @@ let
       outbounds = [ { type = "direct"; } ];
     }
   );
+  appCaddyfile = pkgs.writeText "apps.Caddyfile" ''
+    {
+      admin off
+      auto_https off
+      servers {
+        protocols h1 h2 h2c h3
+      }
+    }
+    http://:9080 {
+      header X-Peer {remote_host}
+      respond "engwiz-frames"
+    }
+    https://:9443 {
+      tls /run/ca.pem /run/key.pem
+      header X-ALPN {http.request.tls.proto}
+      header X-Peer {remote_host}
+      respond "engwiz-frames"
+    }
+  '';
   forwarding = {
     "net.ipv4.ip_forward" = 1;
     "net.ipv6.conf.all.forwarding" = 1;
@@ -51,7 +70,13 @@ pkgs.testers.runNixOSTest {
   # The router's extra LAN interface is brought up only for the one-armed case.
   nodes.client = {
     virtualisation.vlans = [ 1 ];
-    environment.systemPackages = [ pkgs.dnsutils ];
+    environment.systemPackages = [
+      pkgs.dnsutils
+    ]
+    ++ pkgs.lib.optionals (!load) [
+      pkgs.curl
+      pkgs.openssh
+    ];
     boot.kernelModules = [ "sch_netem" ];
     boot.kernel.sysctl = {
       "net.ipv4.conf.all.accept_redirects" = 0;
@@ -87,6 +112,14 @@ pkgs.testers.runNixOSTest {
   };
   nodes.server = {
     virtualisation.vlans = [ 3 ];
+    services.openssh = {
+      enable = !load;
+      settings.PasswordAuthentication = false;
+    };
+    networking.hosts = {
+      "192.168.3.4" = [ "v4.origin.test" ];
+      "2001:db8:3::4" = [ "v6.origin.test" ];
+    };
     services.dnsmasq = {
       enable = true;
       settings = {
@@ -116,17 +149,23 @@ pkgs.testers.runNixOSTest {
       preStart = ''
         mkdir -p /run/rules
         ${pkgs.openssl}/bin/openssl req -x509 -newkey rsa:2048 -nodes \
-          -subj /CN=rules.test -addext 'subjectAltName=IP:192.168.3.4,IP:2001:db8:3::4,DNS:rules.test,DNS:*.cdn.test' \
+          -subj /CN=rules.test -addext 'subjectAltName=IP:192.168.3.4,IP:2001:db8:3::4,DNS:rules.test,DNS:*.cdn.test,DNS:*.origin.test' \
           -keyout /run/key.pem -out /run/ca.pem
       '';
       serviceConfig.ExecStart = "${pkgs.python3}/bin/python -m http.server 8443 --bind :: --directory /run/rules --tls-cert /run/ca.pem --tls-key /run/key.pem";
+    };
+    systemd.services.apps = pkgs.lib.mkIf (!load) {
+      wantedBy = [ "multi-user.target" ];
+      after = [ "rules.service" ];
+      requires = [ "rules.service" ];
+      serviceConfig.ExecStart = "${pkgs.caddy}/bin/caddy run --adapter caddyfile --config ${appCaddyfile}";
     };
     systemd.services.origin = {
       wantedBy = [ "multi-user.target" ];
       after = [ "rules.service" ];
       requires = [ "rules.service" ];
       serviceConfig = {
-        ExecStart = "${pkgs.python3}/bin/python ${./origin.py}";
+        ExecStart = "${pkgs.python3}/bin/python ${./origin.py} ${pkgs.lib.optionalString (!load) "--apps"}";
         StandardOutput = "append:/run/peers";
         StandardError = "journal";
       };

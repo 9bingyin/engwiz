@@ -12,6 +12,8 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -759,8 +761,246 @@ def sni_probe(kind, address, port, host, expected_target):
         assert time.monotonic() - t0 < 0.8, f"APNs skip stalled for {time.monotonic() - t0:.2f}s"
 
 
+SERVER_FIRST = {"smtp": 587, "imap": 143, "pop3": 110, "ftps": 21, "mysql": 3306}
+IMPLICIT = {"smtps": 465, "imaps": 993, "pop3s": 995, "dot": 853, "rediss": 6380}
+CA = "/run/test-ca.pem"
+
+
+def ssh_check(address, peer):
+    payload = bytes(range(256)) * 1024
+    start = time.monotonic()
+    with subprocess.Popen(
+        ["ssh", "-F", "/dev/null", "-i", "/run/app-key", "-oBatchMode=yes", "-oIdentitiesOnly=yes",
+         "-oHostKeyAlias=origin", "-oUserKnownHostsFile=/run/app-hosts", "-oStrictHostKeyChecking=yes",
+         "-oHostKeyAlgorithms=ssh-ed25519", f"root@{address}", 'echo "$SSH_CONNECTION"; cat'],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    ) as ssh:
+        # Cover both the blocking greeting and the full-duplex transfer.
+        timer = threading.Timer(10, ssh.kill)
+        timer.start()
+        try:
+            remote = ssh.stdout.readline()
+            first = time.monotonic() - start
+            body, _ = ssh.communicate(payload)
+        finally:
+            timer.cancel()
+    assert ssh.returncode == 0, ssh.returncode
+    assert remote.startswith(peer + b" ") and remote.endswith(b"\n"), remote
+    assert body == payload
+    return first
+
+
+def http_frames(kind, address, host, peer):
+    scheme, port, option, version = {
+        "h2c": ("http", 9080, "--http2-prior-knowledge", "2"),
+        "h2": ("https", 9443, "--http2", "2"),
+        "h3": ("https", 9443, "--http3-only", "3"),
+    }[kind]
+    ip = f"[{address}]" if ":" in address else address
+    result = subprocess.run(
+        ["curl", "-fsS", option, "--max-time", "10", "--cacert", CA, "--resolve", f"{host}:{port}:{ip}",
+         "--write-out", "%{stderr}%{http_version} %{response_code} %header{x-peer}:%header{x-alpn} %{time_starttransfer}",
+         f"{scheme}://{host}:{port}/"],
+        capture_output=True, check=False,
+    )
+    assert result.returncode == 0 and result.stdout == b"engwiz-frames", (kind, result.stderr, result.stdout)
+    status, elapsed = result.stderr.rsplit(b" ", 1)
+    alpn = b"" if kind == "h2c" else kind.encode()
+    assert status == version.encode() + b" 200 " + peer + b":" + alpn, (kind, status, peer)
+    return float(elapsed)
+
+
+def app_protocol(kind, address, host, peer, gate):
+    port = {**SERVER_FIRST, **IMPLICIT, "postgres": 5432, "connect": 8080, "redis": 6379}[kind]
+    tls = ssl.create_default_context(cafile=CA)
+    with ExitStack() as stack:
+        start = time.monotonic()
+        sock = stack.enter_context(socket.create_connection((address, port), timeout=15))
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        f = stack.enter_context(sock.makefile("rb"))
+        first = None
+
+        def upgrade(name=host):
+            nonlocal sock, f
+            f.close()
+            sock = stack.enter_context(tls.wrap_socket(sock, server_hostname=name))
+            f = stack.enter_context(sock.makefile("rb"))
+
+        def exchange(request, expected):
+            nonlocal first
+            if request:
+                sock.sendall(request)
+            actual = read_exact(f, len(expected))
+            assert actual == expected, (kind, actual, expected)
+            if first is None:
+                first = time.monotonic() - start
+
+        def command(line, reply):
+            exchange(line + b"\r\n", reply + b"\r\n")
+
+        if kind in IMPLICIT:
+            upgrade()
+        if kind in ("smtp", "smtps"):
+            exchange(None, b"220 " + peer + b" ESMTP\r\n")
+            if kind == "smtp":
+                command(b"EHLO client.test", b"250-mail.test\r\n250 STARTTLS")
+                command(b"STARTTLS", b"220 Ready")
+                upgrade()
+            command(b"EHLO client.test", b"250-mail.test\r\n250 AUTH PLAIN")
+            command(b"AUTH PLAIN " + base64.b64encode(b"\0test\0test"), b"235 Authenticated")
+            command(b"MAIL FROM:<a@test>", b"250 OK")
+            command(b"RCPT TO:<b@test>", b"250 OK")
+            command(b"DATA", b"354 Send message")
+            command(b"Subject: test\r\n\r\n..body\r\n.", b"250 Queued")
+            command(b"QUIT", b"221 Bye")
+        elif kind in ("pop3", "pop3s"):
+            exchange(None, b"+OK " + peer + b"\r\n")
+            if kind == "pop3":
+                command(b"STLS", b"+OK Ready")
+                upgrade()
+            command(b"USER test", b"+OK")
+            command(b"PASS test", b"+OK")
+            command(b"RETR 1", b"+OK\r\nSubject: test\r\n\r\nbody\r\n.")
+            command(b"QUIT", b"+OK Bye")
+        elif kind in ("imap", "imaps"):
+            exchange(None, b"* OK " + peer + b"\r\n")
+            if kind == "imap":
+                command(b"a CAPABILITY", b"* CAPABILITY IMAP4rev1 STARTTLS\r\na OK capability")
+                command(b"b STARTTLS", b"b OK Ready")
+                upgrade()
+            command(b"c LOGIN test test", b"c OK [CAPABILITY IMAP4rev1 IDLE] logged in")
+            command(b"d SELECT INBOX", b"* 0 EXISTS\r\nd OK selected")
+            tag = gate.encode() if gate else b"e"
+            command(tag + b" IDLE", b"+ idling")
+            if gate:
+                Path(f"/run/{gate}-{address}-{port}").touch()
+            if gate == "drop":
+                try:
+                    assert f.read(1) == b""
+                except (ConnectionResetError, BrokenPipeError):
+                    pass
+                assert Path("/run/imap-reloading").exists(), "IDLE closed before reload"
+                return first
+            exchange(None, b"* 1 EXISTS\r\n")
+            command(b"DONE", tag + b" OK idle ended")
+            command(b"f LOGOUT", b"* BYE\r\nf OK logout")
+        elif kind == "ftps":
+            exchange(None, b"220 " + peer + b"\r\n")
+            command(b"AUTH TLS", b"234 Ready")
+            upgrade()
+            command(b"USER test", b"331 Password")
+            command(b"PASS test", b"230 OK")
+            command(b"PBSZ 0", b"200 OK")
+            command(b"PROT P", b"200 OK")
+            command(b"TYPE I", b"200 Binary")
+            sock.sendall(b"EPSV\r\n")
+            passive = re.fullmatch(rb"229 Entering Extended Passive Mode \(\|\|\|(\d+)\|\)\r\n", f.readline())
+            assert passive and 1024 < int(passive[1]) <= 65535
+            with socket.create_connection((address, int(passive[1])), timeout=8) as raw:
+                command(b"RETR file.bin", b"150 Opening data connection")
+                with tls.wrap_socket(raw, server_hostname="data.cdn.test") as data, data.makefile("rb") as stream:
+                    assert stream.readline() == peer + b"\n"
+                    assert stream.read() == bytes(range(256)) * 256
+            exchange(None, b"226 Complete\r\n")
+            command(b"QUIT", b"221 Bye")
+        elif kind == "postgres":
+            exchange(b"\x00\x00\x00\x08\x04\xd2\x16\x2f", b"S")
+            upgrade()
+
+            def pg_message(tag):
+                assert read_exact(f, 1) == tag
+                size = int.from_bytes(read_exact(f, 4))
+                assert 4 <= size <= 1024
+                return read_exact(f, size - 4)
+
+            params = b"user\0test\0database\0test\0\0"
+            sock.sendall(struct.pack("!II", len(params) + 8, 196608) + params)
+            assert pg_message(b"R") == bytes(4) and pg_message(b"Z") == b"I"
+            query = b"SELECT inet_client_addr()\0"
+            sock.sendall(b"Q" + struct.pack("!I", len(query) + 4) + query)
+            assert pg_message(b"T").startswith(b"\0\1inet_client_addr\0")
+            assert pg_message(b"D") == struct.pack("!HI", 1, len(peer)) + peer
+            assert pg_message(b"C") == b"SELECT 1\0" and pg_message(b"Z") == b"I"
+        elif kind == "mysql":
+            def packet(seq):
+                header = read_exact(f, 4)
+                assert header[3] == seq
+                return read_exact(f, int.from_bytes(header[:3], "little"))
+
+            hello = packet(0)
+            first = time.monotonic() - start
+            assert hello[0] == 10 and hello.endswith(b"mysql_native_password\0")
+            flags = hello.index(0) + 14
+            assert int.from_bytes(hello[flags:flags + 2], "little") & 0x800
+            request = struct.pack("<IIB23x", 0x88A00, 1 << 24, 45)
+            sock.sendall(b"\x20\0\0\1" + request)
+            upgrade()
+            login = request + b"test\0\0mysql_native_password\0"
+            sock.sendall(len(login).to_bytes(3, "little") + b"\2" + login)
+            assert packet(3) == b"\0\0\0\2\0\0\0"
+            sock.sendall(b"\1\0\0\0\x0e")
+            assert packet(1) == b"\0\0\0\2\0\0\0" + peer
+        elif kind == "connect":
+            command(f"CONNECT {host}:443 HTTP/1.1\r\nHost: tunnel.test\r\n".encode(), b"HTTP/1.1 200 Connection Established\r\n")
+            upgrade("inner.cdn.test")
+            exchange(b"GET / HTTP/1.1\r\nHost: inner.cdn.test\r\n\r\n",
+                     b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(peer) + peer)
+        elif kind == "dot":
+            for txid in (1, 0x1234, 65535):
+                header = struct.pack("!6H", txid, 0x100, 1, 0, 0, 0)
+                question = b"\3who\4test\0\0\x10\0\1"
+                answer = struct.pack("!HHHIH", 0xC00C, 16, 1, 60, len(peer) + 1) + vector(peer, 1)
+                exchange(vector(header + question), vector(struct.pack("!6H", txid, 0x8180, 1, 1, 0, 0) + question + answer))
+        else:
+            assert kind in ("redis", "rediss")
+            commands = [(b"PING",), (b"SET", b"k", b"a\0b"), (b"GET", b"k"), (b"GET", b"peer")]
+            pipeline = b"".join(b"*%d\r\n" % len(args) + b"".join(b"$%d\r\n%s\r\n" % (len(v), v) for v in args)
+                                for args in commands)
+            exchange(pipeline, b"+PONG\r\n+OK\r\n$3\r\na\0b\r\n$%d\r\n%s\r\n" % (len(peer), peer))
+        return first
+
+
+def applications(mode, address, expected, host, timeout_ms):
+    peer = expected.encode()
+    deadline = int(timeout_ms) / 1000
+    gate = mode if mode in ("keep", "drop") else ""
+    if mode == "global":
+        kinds = [*SERVER_FIRST, "postgres", "redis", "h2c", "ssh"]
+    elif mode in ("implicit", "dns"):
+        kinds = [*IMPLICIT, "connect", "h2", "h3"]
+        if mode == "dns":
+            kinds.extend(SERVER_FIRST)
+    elif mode == "override":
+        kinds = ["smtps"]
+    elif gate:
+        kinds = ["imap", "imaps"]
+    else:
+        assert mode in ("limited", "skip")
+        kinds = list(SERVER_FIRST)
+
+    def run(kind):
+        start = time.monotonic()
+        if kind == "ssh":
+            first = ssh_check(address, peer)
+        elif kind in ("h2", "h2c", "h3"):
+            first = http_frames(kind, address, host, peer)
+        else:
+            first = app_protocol(kind, address, host, peer, gate)
+        total = time.monotonic() - start
+        print(f"APP {mode} {kind} {address} {expected} first={first:.4f} total={total:.4f}", flush=True)
+        if mode == "global" and kind in SERVER_FIRST:
+            assert deadline * 0.9 <= first < deadline * 2, (kind, first)
+        elif kind in SERVER_FIRST or kind in ("postgres", "redis", "h2c", "ssh"):
+            assert first < deadline / 2, (kind, first)
+
+    with ThreadPoolExecutor(max_workers=len(kinds)) as pool:
+        list(pool.map(run, kinds))
+
+
 if __name__ == "__main__":
-    if sys.argv[1] == "https":
+    if sys.argv[1] == "apps":
+        applications(*sys.argv[2:])
+    elif sys.argv[1] == "https":
         https(sys.argv[2])
     elif sys.argv[1] == "banner":
         banner_check(sys.argv[2], sys.argv[3], sys.argv[4])
