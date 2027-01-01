@@ -1,5 +1,6 @@
 const std = @import("std");
 const linux = std.os.linux;
+const check = @import("../errors.zig").check;
 const abi = @import("../net/abi.zig");
 const config = @import("../config/compile.zig");
 const sniff = @import("../sniff/sniff.zig");
@@ -10,7 +11,7 @@ const Session = session.Session;
 const Queue = session.Queue;
 const Datagram = session.Datagram;
 
-fn testSession(l4: u8, port: u16, outbound: u32) Session {
+pub fn testSession(l4: u8, port: u16, outbound: u32) Session {
     var flow = std.mem.zeroes(abi.Flow);
     flow.version = 4;
     flow.dst.bytes[0..4].* = .{ 203, 0, 113, 1 };
@@ -20,6 +21,7 @@ fn testSession(l4: u8, port: u16, outbound: u32) Session {
         .id = 4,
         .opened_ms = 0,
         .flow = flow,
+        .transport = if (l4 == linux.IPPROTO.TCP) .{ .tcp = .{} } else .{ .udp = .{} },
         .target = .{ .ip = transparent.endpoint(flow.dst, flow.version, flow.dport) },
         .intercepted = .{ .action = .proxy, .outbound = outbound },
     };
@@ -325,6 +327,91 @@ test "destination sniff requires both enable and override_destination" {
         try t.expectEqual(cfg.policy.fallback, (try s.prepare(&cfg, arena.allocator(), 0)).?);
         try t.expect(s.sniffer == null);
     }
+}
+
+pub fn streamPair() ![2]i32 {
+    var pair: [2]i32 = undefined;
+    try check(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK, 0, &pair));
+    errdefer for (pair) |fd| {
+        _ = linux.close(fd);
+    };
+    for (pair) |fd|
+        try std.posix.setsockopt(fd, linux.SOL.SOCKET, linux.SO.SNDBUF, std.mem.asBytes(&@as(i32, 128 * 1024)));
+    return pair;
+}
+
+test "TCP relay moves a full scratch buffer without allocating" {
+    const t = std.testing;
+    const pair = try streamPair();
+    defer for (pair) |fd| {
+        _ = linux.close(fd);
+    };
+    var d: session.Duplex = .{};
+    var sent: u64 = 0;
+    var scratch: Datagram = undefined;
+    const payload: Datagram = @splat(0x5a);
+    try t.expectEqual(payload.len, linux.write(pair[1], &payload, payload.len));
+    try t.expect(try d.up.move(t.failing_allocator, pair[0], pair[0], &scratch, &sent));
+    try t.expectEqual(payload.len, sent);
+    try t.expectEqual(0, d.up.pending.len);
+    @memset(&scratch, 0);
+    try t.expectEqual(payload.len, linux.read(pair[1], &scratch, scratch.len));
+    try t.expectEqualSlices(u8, &payload, &scratch);
+}
+
+test "TCP relay owns only the unsent tail across partial writes and EAGAIN" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkBackpressure, .{});
+}
+
+fn checkBackpressure(gpa: std.mem.Allocator) !void {
+    const t = std.testing;
+    const pair = try streamPair();
+    defer for (pair) |fd| {
+        _ = linux.close(fd);
+    };
+    try std.posix.setsockopt(pair[0], linux.SOL.SOCKET, linux.SO.SNDBUF, std.mem.asBytes(&@as(i32, 4096)));
+    var d: session.Duplex = .{};
+    defer d.up.clear(gpa);
+    defer d.down.clear(gpa);
+    var sent: u64 = 0;
+    var scratch: Datagram = undefined;
+    var payload: Datagram = undefined;
+    for (&payload, 0..) |*byte, i| byte.* = @truncate(i);
+    try t.expectEqual(payload.len, linux.write(pair[1], &payload, payload.len));
+    try t.expect(try d.up.move(gpa, pair[0], pair[0], &scratch, &sent));
+    try t.expect(sent > 0 and sent < payload.len);
+    @memset(&scratch, 0);
+    try t.expectEqualSlices(u8, payload[sent..], d.up.pending);
+    try t.expectEqual(0, d.up.events(&d.down));
+    try t.expect(d.down.events(&d.up) & linux.EPOLL.OUT != 0);
+    try t.expect(!try d.up.move(gpa, pair[0], pair[0], &scratch, &sent));
+
+    // The same full send buffer forces EAGAIN on a fresh read, not just a retry.
+    try t.expectEqual(4, linux.write(pair[1], "next", 4));
+    try check(linux.shutdown(pair[1], linux.SHUT.WR));
+    var other: u64 = 0;
+    try t.expect(try d.down.move(gpa, pair[0], pair[0], &scratch, &other));
+    try t.expectEqual(0, other);
+    try t.expectEqualStrings("next", d.down.pending);
+    d.down.clear(gpa);
+
+    var received: usize = 0;
+    while (received < payload.len) {
+        const n = linux.read(pair[1], &scratch, scratch.len);
+        try check(n);
+        try t.expect(n > 0);
+        try t.expectEqualSlices(u8, payload[received..][0..n], scratch[0..n]);
+        received += n;
+        try t.expectEqual(received, sent);
+        if (received < payload.len) try t.expect(try d.up.move(gpa, pair[0], pair[0], &scratch, &sent));
+    }
+    try t.expectEqual(0, d.up.pending.len);
+    try t.expectEqual(0, d.up.start);
+    try t.expectEqual(linux.EPOLL.IN, d.up.events(&d.down));
+    try t.expectEqual(linux.EPOLL.IN, d.down.events(&d.up));
+    try t.expect(try d.up.move(gpa, pair[0], pair[0], &scratch, &sent));
+    try t.expect(d.up.eof);
+    try t.expectEqual(0, linux.read(pair[1], &scratch, scratch.len));
 }
 
 test "pending UDP preserves the last packet across byte and count thresholds" {

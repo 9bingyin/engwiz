@@ -103,8 +103,7 @@ pub const Session = struct {
     projection: ?abi.Projection = null,
     outbound: u32 = 0,
     sniffer: ?*sniff.Session = null,
-    stream: ?*Duplex = null,
-    queue: Queue = .{},
+    transport: union(enum) { tcp: Duplex, udp: Queue },
 
     pub const RouteLog = struct {
         session: *const Session,
@@ -243,24 +242,34 @@ pub const Session = struct {
         if (self.back.fd >= 0) _ = linux.close(self.back.fd);
         if (self.claimed) proxy.release(self.flow);
         self.stopSniff(gpa);
-        if (self.stream) |stream| gpa.destroy(stream);
-        self.queue.clear(gpa);
+        switch (self.transport) {
+            .tcp => |*stream| {
+                stream.up.clear(gpa);
+                stream.down.clear(gpa);
+            },
+            .udp => |*queue| queue.clear(gpa),
+        }
         self.releaseGeneration();
         gpa.destroy(self);
     }
 };
 
 const Pipe = struct {
-    bytes: [16 * 1024]u8 = undefined,
-    start: usize = 0,
-    end: usize = 0,
+    pending: []u8 = &.{},
+    start: u16 = 0,
+    end: u16 = 0,
     eof: bool = false,
 
-    pub fn move(self: *Pipe, src: i32, dst: i32, transferred: *u64) !bool {
+    pub fn clear(self: *Pipe, gpa: Allocator) void {
+        gpa.free(self.pending);
+        self.* = .{};
+    }
+
+    pub fn move(self: *Pipe, gpa: Allocator, src: i32, dst: i32, scratch: *Datagram, transferred: *u64) !bool {
         if (self.eof) return false;
-        const reading = self.end == 0;
-        if (reading) {
-            const n = linux.read(src, &self.bytes, self.bytes.len);
+        const reading = self.pending.len == 0;
+        const data = if (reading) blk: {
+            const n = linux.read(src, scratch, scratch.len);
             if (retry(n)) return false;
             try errors.check(n);
             if (n == 0) {
@@ -269,25 +278,32 @@ const Pipe = struct {
                 if (linux.errno(rc) != .NOTCONN) try errors.check(rc);
                 return true;
             }
-            self.end = n;
+            break :blk scratch[0..n];
+        } else self.pending[self.start..self.end];
+
+        const rc = linux.sendto(dst, data.ptr, data.len, linux.MSG.NOSIGNAL, null, 0);
+        const sent = if (retry(rc)) 0 else blk: {
+            try errors.check(rc);
+            if (rc == 0) return error.ShortWrite;
+            break :blk rc;
+        };
+        transferred.* += sent;
+        if (reading) {
+            if (sent < data.len) {
+                self.pending = try gpa.dupe(u8, data[sent..]);
+                self.end = @intCast(self.pending.len);
+            }
+        } else if (sent == data.len) {
+            self.clear(gpa);
+        } else {
+            self.start += @intCast(sent);
         }
-        const data = self.bytes[self.start..self.end];
-        const n = linux.sendto(dst, data.ptr, data.len, linux.MSG.NOSIGNAL, null, 0);
-        if (retry(n)) return reading;
-        try errors.check(n);
-        if (n == 0) return error.ShortWrite;
-        transferred.* += n;
-        self.start += n;
-        if (self.start == self.end) {
-            self.start = 0;
-            self.end = 0;
-        }
-        return true;
+        return reading or sent != 0;
     }
 
     pub fn events(read: *const Pipe, write: *const Pipe) u32 {
-        var mask: u32 = if (!read.eof and read.end == 0) EP.IN else 0;
-        if (write.end != 0) mask |= EP.OUT;
+        var mask: u32 = if (!read.eof and read.pending.len == 0) EP.IN else 0;
+        if (write.pending.len != 0) mask |= EP.OUT;
         return mask;
     }
 };
