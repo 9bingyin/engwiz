@@ -490,6 +490,10 @@ test "libbpf opens embedded BTF and recognizes TCX hooks and maps" {
     var self = try open(std.testing.allocator);
     defer self.deinit();
     try std.testing.expect(c.bpf_object__btf(self.object) != null);
+    inline for (.{ "engwiz_flow_process", "engwiz_syn" }) |name|
+        try std.testing.expectEqual(8192, c.bpf_map__max_entries(try self.map(name)));
+    inline for (.{ "engwiz_paths", "engwiz_routes", "engwiz_udp" }) |name|
+        try std.testing.expectEqual(65536, c.bpf_map__max_entries(try self.map(name)));
     inline for (.{ "iface_ingress", "peer_ingress", "host_ingress", "iface_egress" }, 0..) |name, i| {
         const prog = c.bpf_object__find_program_by_name(self.object, name) orelse return error.MissingProgram;
         try std.testing.expect(c.bpf_program__expected_attach_type(prog) == if (i == 3) c.BPF_TCX_EGRESS else c.BPF_TCX_INGRESS);

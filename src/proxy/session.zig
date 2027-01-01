@@ -185,10 +185,11 @@ pub const Session = struct {
         return cfg.policy.matchFlow(self.target.domain orelse self.route_host, self.projection, self.address(), self.flow.protocol, self.target.ip.getPort(), protocol, self.process_name);
     }
 
-    pub fn stopSniff(self: *Session, gpa: Allocator) void {
+    pub fn stopSniff(self: *Session, proxy: *Proxy) void {
         const state = self.sniffer orelse return;
-        state.deinit(gpa);
-        gpa.destroy(state);
+        proxy.buffered_bytes -= state.engine.bufferedBytes();
+        state.deinit(proxy.gpa);
+        proxy.gpa.destroy(state);
         self.sniffer = null;
     }
 
@@ -241,13 +242,13 @@ pub const Session = struct {
         if (self.front.fd >= 0) _ = linux.close(self.front.fd);
         if (self.back.fd >= 0) _ = linux.close(self.back.fd);
         if (self.claimed) proxy.release(self.flow);
-        self.stopSniff(gpa);
+        self.stopSniff(proxy);
         switch (self.transport) {
             .tcp => |*stream| {
-                stream.up.clear(gpa);
-                stream.down.clear(gpa);
+                stream.up.clear(proxy);
+                stream.down.clear(proxy);
             },
-            .udp => |*queue| queue.clear(gpa),
+            .udp => |*queue| queue.clear(proxy),
         }
         self.releaseGeneration();
         gpa.destroy(self);
@@ -260,16 +261,20 @@ const Pipe = struct {
     end: u16 = 0,
     eof: bool = false,
 
-    pub fn clear(self: *Pipe, gpa: Allocator) void {
-        gpa.free(self.pending);
+    pub fn clear(self: *Pipe, proxy: *Proxy) void {
+        proxy.buffered_bytes -= self.pending.len;
+        proxy.gpa.free(self.pending);
         self.* = .{};
     }
 
-    pub fn move(self: *Pipe, gpa: Allocator, src: i32, dst: i32, scratch: *Datagram, transferred: *u64) !bool {
+    pub fn move(self: *Pipe, proxy: *Proxy, src: i32, dst: i32, scratch: *Datagram, transferred: *u64) !bool {
         if (self.eof) return false;
         const reading = self.pending.len == 0;
         const data = if (reading) blk: {
-            const n = linux.read(src, scratch, scratch.len);
+            // Reserve enough room to keep the entire read if send returns EAGAIN.
+            const limit = @min(scratch.len, proxy.room());
+            if (limit == 0) return false;
+            const n = linux.read(src, scratch, limit);
             if (retry(n)) return false;
             try errors.check(n);
             if (n == 0) {
@@ -290,11 +295,12 @@ const Pipe = struct {
         transferred.* += sent;
         if (reading) {
             if (sent < data.len) {
-                self.pending = try gpa.dupe(u8, data[sent..]);
+                self.pending = try proxy.gpa.dupe(u8, data[sent..]);
+                proxy.buffered_bytes += self.pending.len;
                 self.end = @intCast(self.pending.len);
             }
         } else if (sent == data.len) {
-            self.clear(gpa);
+            self.clear(proxy);
         } else {
             self.start += @intCast(sent);
         }
@@ -312,14 +318,14 @@ pub const Duplex = struct { up: Pipe = .{}, down: Pipe = .{} };
 
 pub const Queue = struct {
     const max_packets = @import("../sniff/fragments.zig").max_ranges;
-    pub const max_metadata = std.ArrayList([]u8).growCapacity(max_packets) * @sizeOf([]u8);
 
     packets: std.ArrayList([]u8) = .empty,
     bytes: usize = 0,
 
-    pub fn clear(self: *Queue, gpa: Allocator) void {
-        for (self.packets.items) |data| gpa.free(data);
-        self.packets.deinit(gpa);
+    pub fn clear(self: *Queue, proxy: *Proxy) void {
+        proxy.buffered_bytes -= self.bytes + self.packets.capacity * @sizeOf([]u8);
+        for (self.packets.items) |data| proxy.gpa.free(data);
+        self.packets.deinit(proxy.gpa);
         self.* = .{};
     }
 
@@ -328,11 +334,20 @@ pub const Queue = struct {
         return self.packets.items.len >= limit or self.bytes >= @sizeOf(Datagram);
     }
 
-    pub fn append(self: *Queue, gpa: Allocator, data: []const u8, sniffing: bool) !bool {
+    pub fn append(self: *Queue, proxy: *Proxy, data: []const u8, sniffing: bool) !bool {
         // Admit the complete datagram that reaches the byte budget, then stop.
-        if (self.full(sniffing)) return false;
-        try self.packets.ensureUnusedCapacity(gpa, 1);
-        self.packets.appendAssumeCapacity(try gpa.dupe(u8, data));
+        if (self.full(sniffing) or proxy.room() == 0) return false;
+        const old = self.packets.capacity;
+        const capacity = if (self.packets.items.len == old)
+            @min(max_packets, std.ArrayList([]u8).growCapacity(old + 1))
+        else
+            old;
+        const growth = (capacity - old) * @sizeOf([]u8);
+        if (growth + data.len > proxy.room()) return false;
+        try self.packets.ensureTotalCapacityPrecise(proxy.gpa, capacity);
+        proxy.buffered_bytes += growth;
+        self.packets.appendAssumeCapacity(try proxy.gpa.dupe(u8, data));
+        proxy.buffered_bytes += data.len;
         self.bytes += data.len;
         return true;
     }

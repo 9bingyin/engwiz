@@ -69,17 +69,27 @@ pub const Session = struct {
     }
 
     pub fn feed(self: *Session, gpa: Allocator, now_ms: i64, bytes: []const u8) !Result {
+        return self.feedLimited(gpa, now_ms, bytes, std.math.maxInt(usize));
+    }
+
+    pub fn feedLimited(self: *Session, gpa: Allocator, now_ms: i64, bytes: []const u8, room: usize) !Result {
         if (now_ms >= self.deadline_ms) return .not_applicable;
-        return self.engine.feed(gpa, self.entries, self.l4, self.port, bytes);
+        return self.engine.feedLimited(gpa, self.entries, self.l4, self.port, bytes, room);
     }
 };
 
 pub const Engine = struct {
     const Dtls = struct { seq: u16, len: u24, body: Fragments = .{} };
-    pub const reassembly_size = @max(@sizeOf(Quic), @sizeOf(Dtls));
 
     datagram: union(enum) { none, quic: *Quic, dtls: *Dtls } = .none,
     name: [HostName.max_len]u8 = undefined,
+
+    pub fn bufferedBytes(self: *const Engine) usize {
+        return switch (self.datagram) {
+            .none => 0,
+            inline else => |state| @sizeOf(@TypeOf(state.*)),
+        };
+    }
 
     pub fn deinit(self: *Engine, gpa: Allocator) void {
         switch (self.datagram) {
@@ -89,7 +99,7 @@ pub const Engine = struct {
         self.datagram = .none;
     }
 
-    fn quic(self: *Engine, gpa: Allocator, bytes: []const u8) !Result {
+    fn quic(self: *Engine, gpa: Allocator, bytes: []const u8, room: usize) !Result {
         var first: Quic = .{};
         const state = switch (self.datagram) {
             .dtls => return .not_applicable,
@@ -100,6 +110,7 @@ pub const Engine = struct {
             .hello => |body| return self.hello(.quic, body) catch .not_applicable,
             .need_more => {
                 if (state == &first) {
+                    if (room < @sizeOf(Quic)) return error.ReassemblyLimit;
                     const saved = try gpa.create(Quic);
                     saved.* = first;
                     self.datagram = .{ .quic = saved };
@@ -122,6 +133,10 @@ pub const Engine = struct {
     // Feed the cumulative TCP prefix or one UDP datagram. A domain borrows
     // the input or this flow's state until the next feed.
     pub fn feed(self: *Engine, gpa: Allocator, entries: []const Entry, l4: u8, port: u16, bytes: []const u8) !Result {
+        return self.feedLimited(gpa, entries, l4, port, bytes, std.math.maxInt(usize));
+    }
+
+    fn feedLimited(self: *Engine, gpa: Allocator, entries: []const Entry, l4: u8, port: u16, bytes: []const u8, room: usize) !Result {
         for (entries) |entry| {
             if (!entry.accepts(l4, port)) continue;
             const result: Result = switch (entry.protocol) {
@@ -129,8 +144,12 @@ pub const Engine = struct {
                     error.Incomplete => .need_more,
                     error.Invalid => .not_applicable,
                 },
-                .quic => try self.quic(gpa, bytes),
-                .dtls => dtls(self, gpa, bytes) catch |err| switch (err) {
+                .quic => self.quic(gpa, bytes, room) catch |err| switch (err) {
+                    error.ReassemblyLimit => return .not_applicable,
+                    error.OutOfMemory => return err,
+                },
+                .dtls => dtls(self, gpa, bytes, room) catch |err| switch (err) {
+                    error.ReassemblyLimit => return .not_applicable,
                     error.OutOfMemory => return err,
                     error.Invalid, error.Incomplete => .not_applicable,
                 },
@@ -225,7 +244,7 @@ fn tls(bytes: []const u8, scratch: []u8) ParseError!Result {
     return parseHello(.tls, stream, scratch);
 }
 
-fn dtls(engine: *Engine, gpa: Allocator, bytes: []const u8) !Result {
+fn dtls(engine: *Engine, gpa: Allocator, bytes: []const u8, room: usize) !Result {
     if (bytes.len < 13 + 12 + 1 or bytes[0] != 22) return error.Invalid;
     var first: Engine.Dtls = .{ .seq = 0, .len = 0 };
     const state = switch (engine.datagram) {
@@ -261,6 +280,7 @@ fn dtls(engine: *Engine, gpa: Allocator, bytes: []const u8) !Result {
     const joined = state.body.contiguous();
     if (joined.len == state.len) return engine.hello(.dtls, joined);
     if (state == &first) {
+        if (room < @sizeOf(Engine.Dtls)) return error.ReassemblyLimit;
         const saved = try gpa.create(Engine.Dtls);
         saved.* = first;
         engine.datagram = .{ .dtls = saved };

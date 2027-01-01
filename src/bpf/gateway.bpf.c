@@ -32,6 +32,7 @@ struct {
 
 // Key/value budgets exclude kernel bookkeeping.
 #define ENGWIZ_FLOW_CAPACITY (64 * 1024)
+#define ENGWIZ_AUX_FLOW_CAPACITY (8 * 1024)
 #define ENGWIZ_LOCAL_CAPACITY (32 * 1024 / (sizeof(struct engwiz_address) + sizeof(__u8)))
 #define ENGWIZ_UDP_IDLE_NS (30ULL * 1000000000) // Linux's default unreplied UDP timeout.
 
@@ -42,7 +43,7 @@ struct { ENGWIZ_MAP(LRU_HASH, ENGWIZ_FLOW_CAPACITY, struct engwiz_flow, struct e
 // Live multi-LAN sessions retain their ingress even if both LRUs are evicted.
 struct { ENGWIZ_LAZY_MAP(HASH, ENGWIZ_FLOW_CAPACITY, struct engwiz_flow, __u32); } engwiz_owners SEC(".maps");
 struct { ENGWIZ_MAP(LRU_HASH, ENGWIZ_FLOW_CAPACITY, struct engwiz_flow, __u64); } engwiz_udp SEC(".maps");
-struct { ENGWIZ_MAP(LRU_HASH, ENGWIZ_FLOW_CAPACITY, struct engwiz_flow, __be32); } engwiz_syn SEC(".maps");
+struct { ENGWIZ_MAP(LRU_HASH, ENGWIZ_AUX_FLOW_CAPACITY, struct engwiz_flow, __be32); } engwiz_syn SEC(".maps");
 struct { ENGWIZ_MAP(ARRAY, ENGWIZ_WORDS * 64, __u32, struct engwiz_route); } engwiz_actions SEC(".maps");
 struct {
     ENGWIZ_LAZY_MAP(HASH, 1, struct engwiz_service, struct engwiz_service_rules);
@@ -70,7 +71,7 @@ struct {
     ENGWIZ_LAZY_MAP(HASH, 1, struct engwiz_process_name, struct engwiz_projection);
 } engwiz_processes SEC(".maps");
 struct {
-    ENGWIZ_MAP(LRU_HASH, ENGWIZ_FLOW_CAPACITY, struct engwiz_flow, struct engwiz_process_name);
+    ENGWIZ_MAP(LRU_HASH, ENGWIZ_AUX_FLOW_CAPACITY, struct engwiz_flow, struct engwiz_process_name);
 } engwiz_flow_process SEC(".maps");
 
 struct mm_struct {

@@ -6,6 +6,7 @@ const config = @import("../config/compile.zig");
 const sniff = @import("../sniff/sniff.zig");
 const transparent = @import("../net/transparent.zig");
 const session = @import("session.zig");
+const Proxy = @import("proxy.zig");
 const Generation = session.Generation;
 const Session = session.Session;
 const Queue = session.Queue;
@@ -164,7 +165,8 @@ test "in-flight sniff keeps old regex and arena alive, then revalidates direct T
         s.gen = old.retain();
     }
     defer s.releaseGeneration();
-    defer s.stopSniff(t.allocator);
+    var proxy = Proxy.init(t.io, t.allocator, undefined, undefined);
+    defer s.stopSniff(&proxy);
     const result = try s.sniffer.?.feed(t.allocator, 1, "GET / HTTP/1.1\r\nHost: old.test\r\n\r\n");
     try t.expectEqual(.direct, (try s.finishSniff(&s.gen.?.cfg, result)).action);
     try t.expect(s.target.domain == null);
@@ -346,12 +348,13 @@ test "TCP relay moves a full scratch buffer without allocating" {
     defer for (pair) |fd| {
         _ = linux.close(fd);
     };
+    var proxy = Proxy.init(t.io, t.failing_allocator, undefined, undefined);
     var d: session.Duplex = .{};
     var sent: u64 = 0;
     var scratch: Datagram = undefined;
     const payload: Datagram = @splat(0x5a);
     try t.expectEqual(payload.len, linux.write(pair[1], &payload, payload.len));
-    try t.expect(try d.up.move(t.failing_allocator, pair[0], pair[0], &scratch, &sent));
+    try t.expect(try d.up.move(&proxy, pair[0], pair[0], &scratch, &sent));
     try t.expectEqual(payload.len, sent);
     try t.expectEqual(0, d.up.pending.len);
     @memset(&scratch, 0);
@@ -371,29 +374,31 @@ fn checkBackpressure(gpa: std.mem.Allocator) !void {
     };
     try std.posix.setsockopt(pair[0], linux.SOL.SOCKET, linux.SO.SNDBUF, std.mem.asBytes(&@as(i32, 4096)));
     var d: session.Duplex = .{};
-    defer d.up.clear(gpa);
-    defer d.down.clear(gpa);
+    var proxy = Proxy.init(t.io, gpa, undefined, undefined);
+    defer d.up.clear(&proxy);
+    defer d.down.clear(&proxy);
     var sent: u64 = 0;
     var scratch: Datagram = undefined;
     var payload: Datagram = undefined;
     for (&payload, 0..) |*byte, i| byte.* = @truncate(i);
     try t.expectEqual(payload.len, linux.write(pair[1], &payload, payload.len));
-    try t.expect(try d.up.move(gpa, pair[0], pair[0], &scratch, &sent));
+    try t.expect(try d.up.move(&proxy, pair[0], pair[0], &scratch, &sent));
     try t.expect(sent > 0 and sent < payload.len);
     @memset(&scratch, 0);
     try t.expectEqualSlices(u8, payload[sent..], d.up.pending);
+    try t.expectEqual(payload.len - sent, proxy.buffered_bytes);
     try t.expectEqual(0, d.up.events(&d.down));
     try t.expect(d.down.events(&d.up) & linux.EPOLL.OUT != 0);
-    try t.expect(!try d.up.move(gpa, pair[0], pair[0], &scratch, &sent));
+    try t.expect(!try d.up.move(&proxy, pair[0], pair[0], &scratch, &sent));
 
     // The same full send buffer forces EAGAIN on a fresh read, not just a retry.
     try t.expectEqual(4, linux.write(pair[1], "next", 4));
     try check(linux.shutdown(pair[1], linux.SHUT.WR));
     var other: u64 = 0;
-    try t.expect(try d.down.move(gpa, pair[0], pair[0], &scratch, &other));
+    try t.expect(try d.down.move(&proxy, pair[0], pair[0], &scratch, &other));
     try t.expectEqual(0, other);
     try t.expectEqualStrings("next", d.down.pending);
-    d.down.clear(gpa);
+    d.down.clear(&proxy);
 
     var received: usize = 0;
     while (received < payload.len) {
@@ -403,36 +408,58 @@ fn checkBackpressure(gpa: std.mem.Allocator) !void {
         try t.expectEqualSlices(u8, payload[received..][0..n], scratch[0..n]);
         received += n;
         try t.expectEqual(received, sent);
-        if (received < payload.len) try t.expect(try d.up.move(gpa, pair[0], pair[0], &scratch, &sent));
+        if (received < payload.len) try t.expect(try d.up.move(&proxy, pair[0], pair[0], &scratch, &sent));
     }
     try t.expectEqual(0, d.up.pending.len);
     try t.expectEqual(0, d.up.start);
+    try t.expectEqual(0, proxy.buffered_bytes);
     try t.expectEqual(linux.EPOLL.IN, d.up.events(&d.down));
     try t.expectEqual(linux.EPOLL.IN, d.down.events(&d.up));
-    try t.expect(try d.up.move(gpa, pair[0], pair[0], &scratch, &sent));
+    try t.expect(try d.up.move(&proxy, pair[0], pair[0], &scratch, &sent));
     try t.expect(d.up.eof);
     try t.expectEqual(0, linux.read(pair[1], &scratch, scratch.len));
 }
 
+test "UDP queue rejects metadata and payload growth before allocation" {
+    const t = std.testing;
+    var proxy = Proxy.init(t.io, t.allocator, undefined, undefined);
+    var q: Queue = .{};
+    defer q.clear(&proxy);
+    try t.expect(try q.append(&proxy, "first", true));
+    const used = q.packets.capacity * @sizeOf([]u8) + "first".len;
+    try t.expectEqual(used, proxy.buffered_bytes);
+    proxy.high = used + 1;
+    try t.expect(!try q.append(&proxy, "xx", true));
+    while (q.packets.items.len < q.packets.capacity) try t.expect(try q.append(&proxy, "", true));
+    try t.expect(!try q.append(&proxy, "", true));
+    try t.expectEqual(used, proxy.buffered_bytes);
+    try t.expectEqualStrings("first", q.packets.items[0]);
+    q.clear(&proxy);
+    try t.expectEqual(0, proxy.buffered_bytes);
+}
+
 test "pending UDP preserves the last packet across byte and count thresholds" {
     const t = std.testing;
+    var proxy = Proxy.init(t.io, t.allocator, undefined, undefined);
     var q: Queue = .{};
-    defer q.clear(t.allocator);
+    defer q.clear(&proxy);
     const payload: Datagram = @splat(7);
-    try t.expect(try q.append(t.allocator, payload[0 .. payload.len - 1], false));
-    try t.expect(try q.append(t.allocator, "last", false));
-    try t.expect(!try q.append(t.allocator, "overflow", true));
+    try t.expect(try q.append(&proxy, payload[0 .. payload.len - 1], false));
+    try t.expect(try q.append(&proxy, "last", false));
+    try t.expect(!try q.append(&proxy, "overflow", true));
     try t.expectEqualStrings("last", q.packets.items[1]);
-    q.clear(t.allocator);
+    q.clear(&proxy);
 
-    for (0..8) |i| try t.expect(try q.append(t.allocator, payload[0..i], false));
-    try t.expect(!try q.append(t.allocator, "", false));
-    try t.expectError(error.OutOfMemory, q.append(t.failing_allocator, "ninth", true));
-    try t.expect(try q.append(t.allocator, "ninth", true));
+    for (0..8) |i| try t.expect(try q.append(&proxy, payload[0..i], false));
+    try t.expect(!try q.append(&proxy, "", false));
+    proxy.gpa = t.failing_allocator;
+    try t.expectError(error.OutOfMemory, q.append(&proxy, "ninth", true));
+    proxy.gpa = t.allocator;
+    try t.expect(try q.append(&proxy, "ninth", true));
     for (q.packets.items[0..8], 0..) |packet, i| try t.expectEqual(i, packet.len);
     try t.expectEqualStrings("ninth", q.packets.items[8]);
-    try t.expect(!try q.append(t.allocator, "", false));
-    for (9..64) |_| try t.expect(try q.append(t.allocator, "", true));
-    try t.expect(!try q.append(t.allocator, "overflow", true));
+    try t.expect(!try q.append(&proxy, "", false));
+    for (9..64) |_| try t.expect(try q.append(&proxy, "", true));
+    try t.expect(!try q.append(&proxy, "overflow", true));
     try t.expectEqual(28 + "ninth".len, q.bytes);
 }

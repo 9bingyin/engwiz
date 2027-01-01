@@ -25,6 +25,8 @@ const half_close_idle_ms = std.time.ms_per_min;
 const session = @import("session.zig");
 const Session = session.Session;
 const sniff_prefix_limit = 16 * 1024;
+const buffer_high = 128 * 1024 * 1024;
+const buffer_low = buffer_high / 2;
 const Datagram = session.Datagram;
 const never = session.never;
 pub const Generation = session.Generation;
@@ -48,6 +50,11 @@ thread: ?std.Thread = null,
 wake: i32 = -1,
 epoll: i32 = -1,
 limit: usize = 0,
+buffered_bytes: usize = 0,
+high: usize = buffer_high,
+low: usize = buffer_low,
+overloaded: bool = false,
+pressure_dirty: bool = false,
 // IDs, unlike fds and pointers, cannot be reused within an epoll batch.
 next_id: u64 = 4,
 sessions: Map.Auto(u64, *Session) = .empty,
@@ -73,16 +80,20 @@ pub fn start(self: *Proxy) !void {
     self.publish(self.current);
 }
 
+fn sessionLimit(budget: usize) usize {
+    // Two sockets and a cached reply fd per flow. Leave 8x headroom in engwiz_paths.
+    const static_limit = 128 * 1024 * 1024 / (@sizeOf(Session) + @sizeOf(sniff.Session));
+    return @min((budget -| 4) / 3, static_limit, 8192);
+}
+
+pub fn room(self: *const Proxy) usize {
+    return if (self.overloaded) 0 else self.high - self.buffered_bytes;
+}
+
 fn launch(self: *Proxy) !void {
     const net = self.net;
-    // Reserve half the fd budget for DNS and the control plane. At most two
-    // sockets per session plus a cached reply socket; bound live storage to 128 MiB.
     const budget = (try std.posix.getrlimit(.NOFILE)).cur / 2;
-    // Two TCP tails (including any sniff prefix) or a UDP queue plus its last datagram.
-    const per_flow = @sizeOf(Session) + @sizeOf(sniff.Session) + 2 * @sizeOf(Datagram) + session.Queue.max_metadata;
-    // Only the current flow can cross the queue byte limit before releasing reassembly.
-    const storage = 128 * 1024 * 1024 - sniff.Engine.reassembly_size;
-    self.limit = @min((budget -| 4) / 3, storage / per_flow);
+    self.limit = sessionLimit(budget);
     if (self.limit == 0) return error.EMFILE;
     self.wake = try descriptor(linux.eventfd(0, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC));
     errdefer self.closePoller();
@@ -214,6 +225,9 @@ fn clearSessions(self: *Proxy, reason: anyerror) void {
         s.destroy(self);
     }
     self.sessions.clearAndFree(self.gpa);
+    std.debug.assert(self.buffered_bytes == 0);
+    self.updatePressure();
+    self.pressure_dirty = false;
     self.datagrams.clearAndFree(self.gpa);
     self.owners.clearAndFree(self.gpa);
 }
@@ -234,8 +248,12 @@ fn run(self: *Proxy) void {
 }
 
 fn waitTimeout(self: *Proxy) i32 {
+    self.refreshInterests();
     const time = self.now();
-    if (time >= self.next_deadline) self.expire(time);
+    if (time >= self.next_deadline) {
+        self.expire(time);
+        self.refreshInterests();
+    }
     const deadline = @min(self.next_deadline, self.pool.expire(time) orelse never);
     if (deadline == never) return -1;
     return @intCast(std.math.clamp(deadline - self.now(), 0, std.math.maxInt(i32)));
@@ -267,6 +285,7 @@ fn serve(self: *Proxy) !void {
                     _ = self.handoff(false);
                 },
                 1, 2 => {
+                    if (id == 1 and self.overloaded) continue;
                     if (ev.events & (EP.ERR | EP.HUP) != 0) return error.ListenerFailed;
                     // Bound each listener to one epoll batch so established flows get a turn.
                     for (0..events.len) |_| {
@@ -334,6 +353,7 @@ fn schedule(self: *Proxy, s: *Session, deadline: i64) void {
 }
 
 fn expire(self: *Proxy, time: i64) void {
+    defer self.updatePressure();
     self.next_deadline = never;
     var i = self.sessions.count();
     while (i > 0) {
@@ -361,6 +381,7 @@ fn remove(self: *Proxy, s: *Session) void {
     _ = self.sessions.swapRemove(s.id);
     if (self.sessions.count() == 0) self.next_deadline = never;
     s.destroy(self);
+    self.updatePressure();
 }
 
 fn create(self: *Proxy, flow: abi.Flow, client: i32, intercepted: abi.Route) !*Session {
@@ -443,7 +464,7 @@ fn route(self: *Proxy, s: *Session, result: sniff.Result, time: i64) !void {
         });
     }
     const action = try s.finishSniff(&s.gen.?.cfg, result);
-    s.stopSniff(self.gpa);
+    s.stopSniff(self);
     try self.dial(s, action);
 }
 
@@ -498,7 +519,7 @@ fn dial(self: *Proxy, s: *Session, action: abi.Route) !void {
 }
 
 fn block(self: *Proxy, s: *Session) void {
-    s.transport.udp.clear(self.gpa);
+    s.transport.udp.clear(self);
     s.releaseGeneration();
     s.phase = .blocked;
     self.schedule(s, self.now() + idle_ms);
@@ -507,20 +528,25 @@ fn block(self: *Proxy, s: *Session) void {
 fn ready(self: *Proxy, s: *Session, back: bool, packet: *Datagram) !void {
     switch (s.phase) {
         .sniffing => {
+            defer self.updatePressure();
             const up = &s.transport.tcp.up;
-            const n = linux.read(s.front.fd, packet, sniff_prefix_limit - up.end);
+            const limit = @min(sniff_prefix_limit, up.pending.len + self.room());
+            if (self.overloaded or up.end == limit) return self.route(s, .not_applicable, self.now());
+            const n = linux.read(s.front.fd, packet, limit - up.end);
             if (retry(n)) return;
             try errors.check(n);
             const end = up.end + n;
             if (end > up.pending.len) {
-                const capacity = @min(sniff_prefix_limit, @max(end, 2 * up.pending.len));
+                const old = up.pending.len;
+                const capacity = @min(limit, @max(end, 2 * old));
                 up.pending = try self.gpa.realloc(up.pending, capacity);
+                self.buffered_bytes += capacity - old;
             }
             @memcpy(up.pending[up.end..end], packet[0..n]);
             up.end = @intCast(end);
             const time = self.now();
             const result = try s.sniffer.?.feed(self.gpa, time, up.pending[0..end]);
-            if (result == .need_more and n != 0 and end < sniff_prefix_limit) return;
+            if (result == .need_more and n != 0 and end < sniff_prefix_limit and self.room() != 0) return;
             return self.route(s, result, time);
         },
         .connecting => {
@@ -621,13 +647,63 @@ fn streamReady(self: *Proxy, s: *Session, packet: *Datagram) !void {
 
 fn pump(self: *Proxy, s: *Session, packet: *Datagram) !void {
     const d = &s.transport.tcp;
-    const up = try d.up.move(self.gpa, s.front.fd, s.back.fd, packet, &s.tx_bytes);
-    const down = try d.down.move(self.gpa, s.back.fd, s.front.fd, packet, &s.rx_bytes);
+    const up = try d.up.move(self, s.front.fd, s.back.fd, packet, &s.tx_bytes);
+    self.updatePressure();
+    const down = try d.down.move(self, s.back.fd, s.front.fd, packet, &s.rx_bytes);
     if (d.up.eof and d.down.eof) return error.EndOfStream;
     if ((d.up.eof or d.down.eof) and (up or down))
         self.schedule(s, self.now() + half_close_idle_ms);
-    try s.front.interest(self, s.id, d.up.events(&d.down));
-    try s.back.interest(self, s.id + 1, d.down.events(&d.up));
+    self.updatePressure();
+    try self.relayInterest(s);
+}
+
+fn relayInterest(self: *Proxy, s: *Session) !void {
+    const d = &s.transport.tcp;
+    if ((d.up.eof or d.down.eof) and d.up.pending.len == 0 and d.down.pending.len == 0) {
+        // A paused reader cannot show progress. Stalled writers still time out.
+        if (self.overloaded) {
+            s.deadline = never;
+        } else if (s.deadline == never) {
+            self.schedule(s, self.now() + half_close_idle_ms);
+        }
+    }
+    const mask: u32 = if (self.overloaded) EP.OUT else EP.IN | EP.OUT;
+    try s.front.interest(self, s.id, d.up.events(&d.down) & mask);
+    try s.back.interest(self, s.id + 1, d.down.events(&d.up) & mask);
+}
+
+fn updatePressure(self: *Proxy) void {
+    // Stop before the remaining budget forces short reads on every stream.
+    const reserve = @min(@sizeOf(Datagram), self.high - self.low);
+    const overloaded = if (self.overloaded) self.buffered_bytes > self.low else self.high - self.buffered_bytes < reserve;
+    if (overloaded == self.overloaded) return;
+    self.overloaded = overloaded;
+    self.pressure_dirty = true;
+    if (self.net.tcp >= 0) {
+        self.watch(self.net.tcp, if (overloaded) EP.CTL_DEL else EP.CTL_ADD, EP.IN, 1) catch |err| {
+            log.err("flow control: {t}", .{err});
+            network.signal(self.wake);
+        };
+    }
+}
+
+// Only between batches: a failed registration can remove any session, and
+// releasing its buffers can cross the low watermark during this pass.
+fn refreshInterests(self: *Proxy) void {
+    while (self.pressure_dirty) {
+        self.pressure_dirty = false;
+        var i = self.sessions.count();
+        while (i != 0) {
+            i -= 1;
+            const s = self.sessions.values()[i];
+            if (s.transport != .tcp) continue;
+            switch (s.phase) {
+                .relay => self.relayInterest(s) catch |err| self.fail(s, err),
+                .sniffing => if (self.overloaded) self.schedule(s, 0),
+                else => {},
+            }
+        }
+    }
 }
 
 fn receive(self: *Proxy, packet: *Datagram, active: *?*Session) !void {
@@ -651,12 +727,18 @@ fn receive(self: *Proxy, packet: *Datagram, active: *?*Session) !void {
         try self.begin(new, cached.ifindex, process);
         break :blk new;
     };
-    const data = incoming.data;
+    try self.handleDatagram(s, incoming.data);
+}
+
+fn handleDatagram(self: *Proxy, s: *Session, data: []const u8) !void {
+    defer self.updatePressure();
     // The datagram completing reassembly still belongs to the sniffing window.
     const sniffing = s.sniffer != null;
     if (s.sniffer) |state| {
         const time = self.now();
-        const result = try state.feed(self.gpa, time, data);
+        const before = state.engine.bufferedBytes();
+        const result = try state.feedLimited(self.gpa, time, data, self.room());
+        self.buffered_bytes += state.engine.bufferedBytes() - before;
         if (result != .need_more) try self.route(s, result, time);
     }
     switch (s.phase) {
@@ -666,9 +748,10 @@ fn receive(self: *Proxy, packet: *Datagram, active: *?*Session) !void {
         },
         .blocked => self.schedule(s, self.now() + idle_ms),
         else => {
-            if (!try s.transport.udp.append(self.gpa, data, sniffing))
-                self.drop(error.PendingQueueFull);
-            if (s.phase == .sniffing and s.transport.udp.full(true)) try self.route(s, .not_applicable, self.now());
+            const queued = try s.transport.udp.append(self, data, sniffing);
+            if (!queued) self.drop(error.PendingQueueFull);
+            if (s.phase == .sniffing and (!queued or s.transport.udp.full(true)))
+                try self.route(s, .not_applicable, self.now());
         },
     }
 }
@@ -684,7 +767,8 @@ fn associate(self: *Proxy, s: *Session, peer: IpAddress) !void {
     s.phase = .relay;
     self.schedule(s, self.now() + idle_ms);
     for (s.transport.udp.packets.items) |data| try self.sendDatagram(s, data);
-    s.transport.udp.clear(self.gpa);
+    s.transport.udp.clear(self);
+    self.updatePressure();
 }
 
 fn sendDatagram(self: *Proxy, s: *Session, data: []const u8) !void {
@@ -740,6 +824,269 @@ fn reply(self: *Proxy, s: *Session, packet: *Datagram) !void {
     self.schedule(s, time + idle_ms);
 }
 
+test "session capacity reserves half NOFILE without charging unused buffers" {
+    const t = std.testing;
+    try t.expectEqual(0, sessionLimit(6));
+    try t.expectEqual(1, sessionLimit(7));
+    try t.expectEqual(2729, sessionLimit(16384 / 2));
+    try t.expectEqual(8192, sessionLimit(65536 / 2));
+}
+
+fn fillSendBuffer(fd: i32, packet: *Datagram) !usize {
+    try std.posix.setsockopt(fd, linux.SOL.SOCKET, linux.SO.SNDBUF, std.mem.asBytes(&@as(i32, 4096)));
+    @memset(packet, 0);
+    var count: usize = 0;
+    while (true) {
+        const n = linux.write(fd, packet, packet.len);
+        if (linux.errno(n) == .AGAIN) return count;
+        try errors.check(n);
+        count += n;
+    }
+}
+
+test "TCP pressure pauses only idle half-close readers and isolates a failed epoll registration" {
+    const t = std.testing;
+    const fixtures = @import("proxy_test.zig");
+    var net: network.Network = undefined;
+    net.tcp = -1;
+    var proxy = init(t.io, t.allocator, &net, undefined);
+    proxy.limit = 3;
+    proxy.high = @sizeOf(Datagram) + 5;
+    proxy.low = 4;
+    proxy.epoll = try descriptor(linux.epoll_create1(EP.CLOEXEC));
+    defer _ = linux.close(proxy.epoll);
+    defer proxy.clearSessions(error.Stopped);
+
+    var packet: Datagram = undefined;
+    const key = fixtures.testSession(linux.IPPROTO.TCP, 443, 0).flow;
+    const front = try fixtures.streamPair();
+    defer _ = linux.close(front[1]);
+    const reader = try proxy.create(key, front[0], .{});
+    const back = try fixtures.streamPair();
+    defer _ = linux.close(back[1]);
+    reader.back.fd = back[0];
+    reader.phase = .relay;
+    try errors.check(linux.shutdown(front[1], linux.SHUT.WR));
+    try proxy.pump(reader, &packet);
+    try t.expect(reader.transport.tcp.up.eof and reader.deadline != never);
+
+    const src = try fixtures.streamPair();
+    defer _ = linux.close(src[1]);
+    const writer = try proxy.create(key, src[0], .{});
+    const dst = try fixtures.streamPair();
+    defer _ = linux.close(dst[1]);
+    writer.back.fd = dst[0];
+    writer.phase = .relay;
+    _ = try fillSendBuffer(dst[0], &packet);
+    try errors.check(linux.shutdown(dst[1], linux.SHUT.WR));
+    try t.expectEqual(5, linux.write(src[1], "stall", 5));
+    try proxy.pump(writer, &packet);
+    try t.expectEqual(@sizeOf(Datagram), proxy.room());
+    try t.expect(writer.transport.tcp.down.eof and writer.deadline != never);
+
+    // One byte less than a full read must stop new reads before expiry runs.
+    proxy.high -= 1;
+    proxy.updatePressure();
+    proxy.schedule(reader, 0);
+    try t.expectEqual(5, linux.write(back[1], "reply", 5));
+    _ = proxy.waitTimeout();
+    try t.expect(proxy.overloaded);
+    try t.expectEqual(2, proxy.sessions.count());
+    try t.expectEqual(never, reader.deadline);
+    try t.expectEqual(0, reader.back.events);
+    try t.expectEqual(EP.OUT, writer.back.events);
+    try proxy.pump(reader, &packet);
+    try t.expectEqual(0, reader.rx_bytes);
+
+    // /dev/null rejects EPOLL_CTL_ADD before the healthy reader is restored.
+    const fd = try descriptor(linux.open("/dev/null", .{ .CLOEXEC = true }, 0));
+    const broken = try proxy.create(key, fd, .{});
+    broken.phase = .relay;
+    const resumed_at = proxy.now();
+    proxy.expire(writer.deadline);
+    _ = proxy.waitTimeout();
+    try t.expect(!proxy.overloaded);
+    try t.expectEqual(1, proxy.sessions.count());
+    try t.expectEqual(0, proxy.buffered_bytes);
+    try t.expectEqual(EP.IN, reader.back.events);
+    try t.expect(reader.deadline >= resumed_at + half_close_idle_ms and reader.deadline != never);
+    try proxy.pump(reader, &packet);
+    try t.expectEqual(5, linux.read(front[1], &packet, packet.len));
+    try t.expectEqualStrings("reply", packet[0..5]);
+}
+
+test "TCP pressure pauses listener and relays until draining or removing pending writes" {
+    const t = std.testing;
+    const fixtures = @import("proxy_test.zig");
+    const gen = try Generation.load(t.io, t.allocator, 1, "pressure",
+        \\{"gateway":{"lan":["lan"]},"route":{"rules":["MATCH,direct"]}}
+    );
+    defer gen.release();
+    const next = try Generation.load(t.io, t.allocator, 2, "reload",
+        \\{"gateway":{"lan":["lan"]},"route":{"rules":["DST-PORT,444,block","MATCH,direct"]}}
+    );
+    defer next.release();
+    var controller: Controller = undefined;
+    controller.guard = false;
+    next.controller = &controller;
+    const address: IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    const client = try listener.socket.address.connect(t.io, .{ .mode = .stream });
+    defer client.close(t.io);
+    var net: network.Network = undefined;
+    net.tcp = listener.socket.handle;
+    for ([_]enum { drain, remove, reload }{ .drain, .remove, .reload }) |recovery| {
+        var proxy = init(t.io, t.allocator, &net, gen);
+        proxy.limit = 3;
+        proxy.high = 12;
+        proxy.low = 4;
+        proxy.epoll = try descriptor(linux.epoll_create1(EP.CLOEXEC));
+        defer _ = linux.close(proxy.epoll);
+        defer proxy.clearSessions(error.Stopped);
+        try proxy.watch(net.tcp, EP.CTL_ADD, EP.IN, 1);
+        var events: [4]linux.epoll_event = undefined;
+        try t.expectEqual(1, linux.epoll_wait(proxy.epoll, &events, events.len, 0));
+
+        var packet: Datagram = undefined;
+        var flows: [3]*Session = undefined;
+        var fronts: [3]i32 = @splat(-1);
+        var backs: [3]i32 = @splat(-1);
+        defer for (fronts, backs) |front, back| {
+            if (front >= 0) _ = linux.close(front);
+            if (back >= 0) _ = linux.close(back);
+        };
+        for (&flows, &fronts, &backs, 0..) |*flow, *front, *back, i| {
+            const key = fixtures.testSession(linux.IPPROTO.TCP, @intCast(443 + i), 0).flow;
+            const f = try fixtures.streamPair();
+            front.* = f[1];
+            const s = try proxy.create(key, f[0], .{});
+            flow.* = s;
+            s.index = 1;
+            s.phase = .connecting;
+            s.gen = gen.retain();
+            const b = try fixtures.streamPair();
+            s.back.fd = b[0];
+            back.* = b[1];
+            if (i < 2) try proxy.streamReady(s, &packet);
+        }
+        const first, const second, const late = flows;
+        try t.expectEqual(5, linux.write(fronts[2], "GET /", 5));
+
+        // Fill the send queues before feeding the relay so the entire read stays pending.
+        var filled: [2]usize = .{ 0, 0 };
+        for (flows[0..2], fronts[0..2], &filled, [_][]const u8{ "1234", "abcdefgh!" }) |s, fd, *count, data| {
+            count.* = try fillSendBuffer(s.back.fd, &packet);
+            try t.expectEqual(data.len, linux.write(fd, data.ptr, data.len));
+            try proxy.pump(s, &packet);
+        }
+        _ = proxy.waitTimeout();
+        try t.expect(proxy.overloaded);
+        try t.expectEqual(proxy.high, proxy.buffered_bytes);
+        try t.expectEqualStrings("abcdefgh", second.transport.tcp.up.pending);
+        for (flows[0..2]) |s| {
+            try t.expectEqual(0, s.front.events);
+            try t.expectEqual(EP.OUT, s.back.events);
+        }
+        try proxy.streamReady(late, &packet);
+        try t.expectEqual(0, late.front.events | late.back.events);
+        try t.expectEqual(0, linux.epoll_wait(proxy.epoll, &events, events.len, 0));
+
+        if (recovery != .drain) {
+            if (recovery == .reload) proxy.apply(next) else proxy.remove(second);
+            try t.expectEqual(2, proxy.sessions.count());
+            try t.expectEqual(proxy.low, proxy.buffered_bytes);
+        } else {
+            for (flows[0..2], backs[0..2], filled, [_][]const u8{ "1234", "abcdefgh" }, 0..) |s, fd, count, data, i| {
+                try t.expectEqual(count, linux.read(fd, &packet, packet.len));
+                try t.expectEqual(1, linux.epoll_wait(proxy.epoll, &events, events.len, 0));
+                try t.expectEqual(s.id + 1, events[0].data.u64);
+                try proxy.ready(s, true, &packet);
+                try t.expectEqual(data.len, linux.read(fd, &packet, packet.len));
+                try t.expectEqualStrings(data, packet[0..data.len]);
+                if (i == 0) {
+                    try t.expectEqual(8, proxy.buffered_bytes);
+                    try t.expect(proxy.overloaded);
+                    try t.expectEqual(0, first.front.events | first.back.events);
+                }
+            }
+        }
+        _ = proxy.waitTimeout();
+        try t.expect(!proxy.overloaded);
+        try t.expectEqual(EP.IN, late.front.events);
+        try t.expectEqual(EP.IN, late.back.events);
+        const n = linux.epoll_wait(proxy.epoll, &events, events.len, 0);
+        try errors.check(n);
+        var resumed = false;
+        for (events[0..n]) |ev| {
+            if (ev.data.u64 == 1) resumed = true;
+            if (ev.data.u64 == late.id) try proxy.ready(late, false, &packet);
+        }
+        try t.expect(resumed);
+        try t.expectEqual(5, linux.read(backs[2], &packet, packet.len));
+        try t.expectEqualStrings("GET /", packet[0..5]);
+        if (recovery == .drain) {
+            try proxy.pump(second, &packet);
+            try t.expectEqual(1, linux.read(backs[1], &packet, packet.len));
+            try t.expectEqual('!', packet[0]);
+        }
+        proxy.remove(first);
+        try t.expectEqual(0, proxy.buffered_bytes);
+    }
+}
+
+test "UDP pressure accounts for reassembly and queued packets through OOM, rejection and teardown" {
+    const t = std.testing;
+    const gen = try Generation.load(t.io, t.allocator, 1, "pressure",
+        \\{"gateway":{"lan":["lan"]},"route":{"rules":["MATCH,block"]}}
+    );
+    defer gen.release();
+    gen.enabled = true;
+    try t.checkAllAllocationFailures(t.allocator, checkDatagramPressure, .{gen});
+}
+
+fn checkDatagramPressure(gpa: Allocator, gen: *Generation) !void {
+    const t = std.testing;
+    const Quic = @import("../sniff/quic.zig");
+    const key = @import("proxy_test.zig").testSession(linux.IPPROTO.UDP, 443, 0).flow;
+    var buf: [1200]u8 = undefined;
+    const chunk = Quic.testing.packet(&buf, 1, 1, 60, "tail");
+    const queued = std.ArrayList([]u8).growCapacity(1) * @sizeOf([]u8) + chunk.len;
+    const total = @sizeOf(Quic) + queued;
+    var net: network.Network = undefined;
+    net.tcp = -1;
+    for ([_]usize{ @sizeOf(Quic) - 1, total - 1, total }) |high| {
+        var tracked = t.FailingAllocator.init(gpa, .{});
+        var proxy = init(t.io, tracked.allocator(), &net, gen);
+        proxy.limit = 1;
+        proxy.high = high;
+        proxy.low = high / 2;
+        errdefer proxy.clearSessions(error.Stopped);
+        const s = try proxy.create(key, -1, .{});
+        s.gen = gen.retain();
+        s.sniffer = try proxy.gpa.create(sniff.Session);
+        s.sniffer.?.* = .{ .entries = &.{.{ .protocol = .quic }}, .l4 = linux.IPPROTO.UDP, .port = 443, .deadline_ms = never };
+        const before = tracked.allocated_bytes;
+        try proxy.handleDatagram(s, chunk);
+        if (high == total) {
+            try t.expect(proxy.overloaded);
+            try t.expectEqual(high, proxy.buffered_bytes);
+            try t.expectEqual(@sizeOf(Quic), s.sniffer.?.engine.bufferedBytes());
+            try t.expectEqualStrings(chunk, s.transport.udp.packets.items[0]);
+        } else {
+            const queue_rejected = high == total - 1;
+            try t.expectEqual(if (queue_rejected) @sizeOf(Quic) else @as(usize, 0), tracked.allocated_bytes - before);
+            try t.expectEqual(queue_rejected, proxy.drop_warning.next.load(.monotonic) != 0);
+            try t.expect(s.phase == .blocked and s.sniffer == null);
+            try t.expectEqual(0, s.transport.udp.packets.capacity);
+        }
+        proxy.clearSessions(error.Stopped);
+        try t.expect(!proxy.overloaded);
+        try t.expectEqual(0, proxy.buffered_bytes);
+        try t.expectEqual(tracked.allocated_bytes, tracked.freed_bytes);
+    }
+}
+
 test "reload counts retained UDP sessions and only closures made during apply" {
     const t = std.testing;
     const gen = try Generation.load(t.io, t.allocator, 2, "disabled",
@@ -769,19 +1116,23 @@ test "reload counts retained UDP sessions and only closures made during apply" {
     try t.expectEqual(0, proxy.closed);
 }
 
-test "TCP sniffing stops at EOF or 16 KiB without consuming later bytes" {
+test "TCP sniffing stops at EOF, pressure or 16 KiB without consuming later bytes" {
     const t = std.testing;
     const gen = try Generation.load(t.io, t.allocator, 1, "prefix",
         \\{"gateway":{"lan":["lan"]},"route":{"rules":["MATCH,block"]}}
     );
     defer gen.release();
-    for ([_]bool{ true, false }) |eof|
-        try t.checkAllAllocationFailures(t.allocator, checkPrefix, .{ gen, eof });
+    for (std.enums.values(PrefixStop)) |reason|
+        try t.checkAllAllocationFailures(t.allocator, checkPrefix, .{ gen, reason });
 }
 
-fn checkPrefix(gpa: Allocator, gen: *Generation, eof: bool) !void {
+const PrefixStop = enum { eof, pressure, full };
+
+fn checkPrefix(gpa: Allocator, gen: *Generation, reason: PrefixStop) !void {
     const t = std.testing;
-    var proxy = init(t.io, gpa, undefined, gen);
+    var net: network.Network = undefined;
+    net.tcp = -1;
+    var proxy = init(t.io, gpa, &net, gen);
     proxy.limit = 1;
     defer proxy.clearSessions(error.Stopped);
     var pair: [2]i32 = undefined;
@@ -803,18 +1154,27 @@ fn checkPrefix(gpa: Allocator, gen: *Generation, eof: bool) !void {
         try t.expectEqual(chunk.len, linux.write(pair[1], chunk.ptr, chunk.len));
         try proxy.ready(s, false, &scratch);
     }
-    if (eof) {
+    if (reason == .pressure) {
+        proxy.high = proxy.buffered_bytes;
+        proxy.low = proxy.high / 2;
+        proxy.updatePressure();
+        proxy.refreshInterests();
+        try t.expectEqual(0, s.deadline);
+    }
+    const rest = if (reason == .eof) "" else data[9001..];
+    if (reason == .eof) {
         try errors.check(linux.shutdown(pair[1], linux.SHUT.WR));
     } else {
-        const rest = data[9001..];
         try t.expectEqual(rest.len, linux.write(pair[1], rest.ptr, rest.len));
     }
     try t.expectError(error.Blocked, proxy.ready(s, false, &scratch));
     const up = &s.transport.tcp.up;
-    try t.expectEqual(if (eof) @as(usize, 9001) else sniff_prefix_limit, up.end);
+    try t.expectEqual(if (reason == .full) sniff_prefix_limit else @as(usize, 9001), up.end);
+    try t.expectEqual(up.pending.len, proxy.buffered_bytes);
+    try t.expect(s.sniffer == null);
     try t.expect(up.pending.len <= sniff_prefix_limit);
     try t.expectEqualSlices(u8, data[0..up.end], up.pending[0..up.end]);
-    try t.expectEqual(@intFromBool(!eof), linux.read(pair[0], &scratch, scratch.len));
+    try t.expectEqual(9001 + rest.len - up.end, linux.read(pair[0], &scratch, scratch.len));
 }
 
 test "TCP pump drains simultaneous backpressure independently through epoll" {
@@ -839,8 +1199,8 @@ test "TCP pump drains simultaneous backpressure independently through epoll" {
     s.front.fd = front[0];
     s.back.fd = back[0];
     const d = &s.transport.tcp;
-    defer d.up.clear(t.allocator);
-    defer d.down.clear(t.allocator);
+    defer d.up.clear(&proxy);
+    defer d.down.clear(&proxy);
     var packet: Datagram = undefined;
     var upload: Datagram = undefined;
     var download: [32 * 1024]u8 = undefined;
@@ -929,7 +1289,7 @@ test "TCP flushes the sniff prefix before new data and expires half-close only a
     const up = &s.transport.tcp.up;
     try t.expect(up.pending.len > up.end);
     try t.expectEqualStrings(prefix, up.pending[0..up.end]);
-    s.stopSniff(t.allocator);
+    s.stopSniff(&proxy);
     const rest = "mple.org\r\n\r\n";
     try t.expectEqual(rest.len, linux.write(front[1], rest, rest.len));
     try proxy.streamReady(s, &packet);

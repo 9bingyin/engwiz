@@ -291,7 +291,12 @@ fn checkReassembly(gpa: std.mem.Allocator) !void {
         };
         defer session.deinit(gpa);
         try t.expect(try session.feed(gpa, 0, chunk) == .need_more);
-        try t.expect(try session.feed(t.failing_allocator, 0, chunk) == .need_more);
+        const size = session.engine.bufferedBytes();
+        try t.expect(try session.feedLimited(t.failing_allocator, 0, chunk, 0) == .need_more);
+        session.deinit(gpa);
+        try t.expect(try session.feedLimited(t.failing_allocator, 0, chunk, size - 1) == .not_applicable);
+        try t.expectEqual(0, session.engine.bufferedBytes());
+        try t.expect(try session.feedLimited(gpa, 0, chunk, size) == .need_more);
     }
 }
 
