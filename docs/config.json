@@ -1,0 +1,190 @@
+// Engwiz reference configuration (JSONC: //, /* */, and trailing commas are supported).
+// Validate with: engwiz check docs/config.json
+// Reload live config without dropping unaffected TCP flows: kill -HUP <pid>
+{
+  // Log level: error | warn | info | debug | trace (default: "info").
+  // Overridden by CLI `-l/--log-level`. "trace" also enables eBPF ringbuf event logging.
+  "log_level": "info",
+
+  "gateway": {
+    // LAN interfaces carrying forwarded client traffic. At least one of `lan` or `wan` is required.
+    "lan": ["eth0"],
+
+    // WAN interfaces carrying local host traffic (enables PROCESS-NAME matching).
+    // The same interface may appear in both `lan` and `wan` for single-arm setups.
+    // "wan": ["eth0"],
+
+    // Internal redirect link mode: "auto" (prefers netkit, falls back to veth) | "veth" (default: "auto").
+    // Cannot be changed across SIGHUP reload.
+    "link": "auto",
+
+    // Base directory for relative `geoip`, `geosite`, and `rule_sets.*.path` paths
+    // (default: directory of this config file).
+    "data_dir": "/var/lib/engwiz",
+
+    // V2Ray GeoIP database: a local path string, or an auto-updating remote object.
+    // Remote defaults: interval_sec=86400, outbound="direct", size_limit=67108864 (64 MiB).
+    // Local example: "geoip": "geoip.dat",
+    "geoip": {
+      "path": "geoip.dat",
+      "url": "https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geoip.dat",
+      "interval_sec": 86400,
+      "outbound": "direct",
+      // "size_limit": 67108864,
+      // "headers": { "User-Agent": "engwiz" },
+    },
+
+    // V2Ray GeoSite database: same local string or remote object syntax as `geoip`.
+    // Local example: "geosite": "geosite.dat",
+    "geosite": {
+      "path": "geosite.dat",
+      "url": "https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geosite.dat",
+      "interval_sec": 86400,
+      "outbound": "direct",
+    },
+  },
+
+  // Optional built-in DNS forwarder and domain-to-IP projection table.
+  // Omit or set to null to disable DNS handling.
+  "dns": {
+    // Explicit DNS listeners: [udp://|tcp://|tcp+udp://]<ip>:<port> (default transport: tcp+udp).
+    // At least one of `listen` or `hijack` is required when `dns` is configured.
+    "listen": [
+      "tcp+udp://192.168.1.2:53",
+      "tcp+udp://[fd00::2]:53",
+    ],
+
+    // Transparently hijack matching DNS packets on `lan`/`wan`:
+    // [udp://|tcp://|tcp+udp://](any|<ip>):<port> (default transport: udp).
+    // "hijack": [
+    //   "any:53",
+    //   "tcp://any:53",
+    // ],
+
+    // Upstream DNS server: [udp://|tcp://|tcp+udp://]<host-or-ip>:<port> (default transport: udp).
+    "upstream": "udp://192.168.1.1:53",
+
+    // Maximum cached DNS entries (default: 0, disabled).
+    // Preserves upstream TTL and caches negative NXDOMAIN/NODATA answers per RFC 2308.
+    "cache_size": 0,
+
+    // Immediately answer matching query types with NODATA instead of forwarding.
+    // Supported: A, NS, CNAME, SOA, PTR, MX, TXT, AAAA, SRV, NAPTR, DNAME,
+    //            DS, RRSIG, DNSKEY, TLSA, SVCB, HTTPS, ANY, CAA.
+    "reject_qtypes": ["HTTPS"],
+  },
+
+  // SOCKS5 outbounds. Names "direct" and "block" are reserved.
+  "outbounds": {
+    "proxy": {
+      "address": "127.0.0.1:1080",
+      // Optional RFC 1929 credentials (both must be set if used).
+      // "username": "user",
+      // "password": "secret",
+      // Enable SOCKS5 UDP ASSOCIATE (default: true).
+      "udp": true,
+    },
+    "japan": {
+      "address": "127.0.0.1:1082",
+      "udp": true,
+    },
+  },
+
+  // Protocol and domain sniffing for connections not uniquely resolved by DNS.
+  "sniffing": {
+    "enable": true,
+
+    // Send the sniffed domain name (instead of destination IP) to SOCKS5 outbounds (default: true).
+    "override_destination": true,
+
+    // Maximum wait for initial client bytes before falling back (default: 30 ms).
+    "timeout_ms": 30,
+
+    // Enabled sniffers: "<protocol>[,<port|start-end>,...]" (required when `enable` is true).
+    // Supported protocols: tls, http, quic, dtls, bittorrent, stun, ntp.
+    // Omitting ports matches all ports for that protocol.
+    "protocols": [
+      "tls,443",
+      "http,80,8080",
+      "quic,443",
+      // "dtls",
+      // "bittorrent",
+      // "stun",
+      // "ntp,123",
+    ],
+
+    // Conditions (without target action) that bypass sniffing.
+    // Supported: DOMAIN, DOMAIN-SUFFIX, DOMAIN-KEYWORD, DOMAIN-REGEX, GEOSITE,
+    //            IP-CIDR, IP-CIDR6, GEOIP, PROCESS-NAME, RULE-SET.
+    "skip": [
+      "DOMAIN-SUFFIX,push.apple.com",
+      "GEOIP,telegram",
+      "IP-CIDR,5.28.192.0/21",
+    ],
+  },
+
+  // Reusable rule providers referenced by `RULE-SET,<name>,<target>`.
+  // type:     "file" | "http" | "inline"
+  // behavior: "domain" | "ipcidr" | "classical"
+  // format:   "text" | "yaml" | "mrs" ("mrs" supports only "domain" and "ipcidr"; "inline" uses "text")
+  "rule_sets": {
+    // Remote binary MRS rule set (cached locally under `gateway.data_dir`).
+    "ads": {
+      "type": "http",
+      "behavior": "domain",
+      "format": "mrs",
+      "path": "rules/ads.mrs",
+      "url": "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ads-all.mrs",
+      "interval_sec": 86400,
+      "outbound": "direct",
+    },
+
+    // Local text or YAML rule set:
+    // "lan_ips": {
+    //   "type": "file",
+    //   "behavior": "ipcidr",
+    //   "format": "text",
+    //   "path": "rules/lan.txt",
+    //   "size_limit": 67108864,
+    // },
+
+    // Inline classical rule set (no file or network access).
+    "custom": {
+      "type": "inline",
+      "behavior": "classical",
+      "payload": [
+        "DOMAIN,example.com",
+        "DOMAIN-SUFFIX,example.org",
+        "IP-CIDR,198.51.100.0/24",
+      ],
+    },
+  },
+
+  // Ordered routing rules; first match wins. Targets: "direct", "block", or an outbound name.
+  // Conditions: DOMAIN, DOMAIN-SUFFIX, DOMAIN-KEYWORD, DOMAIN-REGEX (PCRE2),
+  //             GEOSITE (<tag>[@[!]attr]), IP-CIDR, IP-CIDR6, GEOIP,
+  //             DST-PORT (<port|start-end>), NETWORK (tcp|udp),
+  //             PROTOCOL (<enabled-sniffer>), PROCESS-NAME, RULE-SET, MATCH.
+  // The final rule must be `MATCH,<target>`.
+  "route": {
+    "rules": [
+      "GEOIP,private,direct",
+      "RULE-SET,ads,block",
+      "RULE-SET,custom,proxy",
+      "GEOSITE,abema,japan",
+      "GEOIP,cn,direct",
+      "GEOSITE,microsoft@cn,direct",
+      "GEOSITE,microsoft,proxy",
+      "GEOSITE,gfw,proxy",
+      "DOMAIN-KEYWORD,algolia,proxy",
+      "DOMAIN-REGEX,^api-[0-9]+\\.example\\.net$,proxy",
+      "IP-CIDR,160.79.104.0/23,proxy",
+      "IP-CIDR6,2607:6bc0::/48,proxy",
+      "DST-PORT,8080-8089,direct",
+      "NETWORK,udp,direct",
+      "PROTOCOL,quic,proxy",
+      // "PROCESS-NAME,NetworkManager,direct", // Requires `gateway.wan` for local traffic.
+      "MATCH,direct",
+    ],
+  },
+}
