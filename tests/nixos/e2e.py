@@ -798,4 +798,83 @@ with subtest("DNS-backed APNs skip, Cloudflare ECH outer SNI vs real DNS, and Do
     for addr in origin:
         client.succeed(f"python3 /etc/probe.py sni-probe tg {addr} 8005 front.test domain:real.test:8005", timeout=timedelta(seconds=12))
 
+with subtest("dual-stack IPv4/IPv6: GUA vs ULA preference and SOCKS5 domain vs raw IPv6"):
+    def x_peer(cmd):
+        out = client.succeed(f"{cmd} -fsS -D - -o /dev/null --max-time 8")
+        for line in out.splitlines():
+            if line.lower().startswith("x-peer:"):
+                return line.split(":", 1)[1].strip()
+        raise AssertionError(f"missing X-Peer header:\n{out}")
+
+    def check_direct(preferred, expected_peer):
+        code = """
+import socket
+import urllib.request
+
+addresses = [addr[0] for *_, addr in socket.getaddrinfo("real.test", 9080, type=socket.SOCK_STREAM)]
+print(*addresses)
+with urllib.request.urlopen("http://real.test:9080", timeout=8) as response:
+    print(response.headers["X-Peer"])
+"""
+        resolved, peer = client.succeed(f"python3 -c {shlex.quote(code)}").splitlines()
+        addresses = resolved.split()
+        assert set(addresses) == set(origin), (addresses, origin)
+        assert addresses[0] == preferred, (addresses, preferred)
+        assert peer == expected_peer, (peer, expected_peer)
+
+    dns53 = {
+        "listen": [f"{lan[0]}:53", f"[{lan[1]}]:53"],
+        "upstream": f"tcp+udp://[{origin[1]}]:53",
+        "reject_qtypes": ["HTTPS"],
+    }
+    gateway.succeed("systemctl stop engwiz")
+    configure(
+        side,
+        [
+            "DOMAIN,real.test,direct",
+            "DOMAIN-SUFFIX,origin.test,m",
+            "IP-CIDR6,2001:db8:3::4/128,m",
+            "MATCH,block",
+        ],
+        sniffing={"enable": True, "protocols": ["http,9080"], "timeout_ms": 500, "override_destination": True},
+        dns=dns53,
+    )
+    saved_resolv = client.succeed("cat /etc/resolv.conf 2>/dev/null || true")
+    ula_client, ula_gw, ula_router = "fd66:177b:5cd:ae86::1", "fd66:177b:5cd:ae86::2", "fd66:177b:5cd:ae86::3"
+    try:
+        client.succeed(f"printf 'nameserver %s\\n' {lan[0]} > /etc/resolv.conf")
+        # Both families have matching labels, so IPv6 wins on precedence (RFC 6724 Rule 6).
+        check_direct(origin[1], client_ip[1])
+
+        # With a ULA source and a GUA destination, only IPv4 has matching labels (RFC 6724 Rule 5).
+        gateway.succeed(f"ip -6 addr add {ula_gw}/64 dev eth1 nodad")
+        router.succeed(f"ip -6 addr add {ula_router}/64 dev side nodad")
+        client.succeed(
+            f"ip -6 addr add {ula_client}/64 dev eth1 nodad",
+            f"ip -6 addr del {client_ip[1]}/64 dev eth1",
+            f"ip -6 route replace default via {ula_gw}",
+        )
+        check_direct(origin[0], client_ip[0])
+        peer = x_peer("curl -6 http://real.test:9080")
+        assert peer == ula_client, (peer, ula_client)
+
+        # SOCKS5 domain override decouples outbound family from client family; raw IPv6 stays IPv6.
+        # Clear real.test's unique DNS direct projection before testing sniff-based proxy routing on the same origin IPs.
+        gateway.succeed("systemctl restart engwiz")
+        peer = x_peer(f"curl -6 --resolve v4.origin.test:9080:[{origin[1]}] http://v4.origin.test:9080")
+        assert peer == mihomo[0], (peer, mihomo[0])
+        peer = x_peer(f"curl -4 --resolve v6.origin.test:9080:{origin[0]} http://v6.origin.test:9080")
+        assert peer == mihomo[1], (peer, mihomo[1])
+        peer = x_peer(f"curl -6 http://[{origin[1]}]:9080")
+        assert peer == mihomo[1], (peer, mihomo[1])
+    finally:
+        client.succeed(
+            f"ip -6 addr replace {client_ip[1]}/64 dev eth1 nodad",
+            f"ip -6 addr del {ula_client}/64 dev eth1 2>/dev/null || true",
+            f"ip -6 route replace default via {lan[1]}",
+            f"printf %s {shlex.quote(saved_resolv)} > /etc/resolv.conf",
+        )
+        gateway.succeed(f"ip -6 addr del {ula_gw}/64 dev eth1 2>/dev/null || true")
+        router.succeed(f"ip -6 addr del {ula_router}/64 dev side 2>/dev/null || true")
+
 gateway.succeed("systemctl stop engwiz", "! ip link show engwiz-host")
