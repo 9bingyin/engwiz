@@ -329,13 +329,18 @@ pub fn refreshAddresses(self: *Controller) !void {
 }
 
 pub fn init(gpa: std.mem.Allocator, net: *const Network, policy: *const Policy) !Controller {
-    var self = try prepare(gpa, net, &net.ifaces, policy, null);
+    var self = try prepare(gpa, net, &net.ifaces, policy, .{}, null);
     errdefer self.deinit();
     try self.commit(net, null);
     return self;
 }
 
-pub fn prepare(gpa: std.mem.Allocator, net: *const Network, interfaces: *const network.Interfaces, policy: *const Policy, previous: ?*const Controller) !Controller {
+pub const Hijack = struct {
+    keys: []const abi.HijackKey = &.{},
+    upstream: abi.Address = std.mem.zeroes(abi.Address),
+};
+
+pub fn prepare(gpa: std.mem.Allocator, net: *const Network, interfaces: *const network.Interfaces, policy: *const Policy, hijack: Hijack, previous: ?*const Controller) !Controller {
     var self = try open(gpa);
     errdefer self.deinit();
     self.guard = interfaces.multi_lan and policy.usesProxy();
@@ -363,8 +368,12 @@ pub fn prepare(gpa: std.mem.Allocator, net: *const Network, interfaces: *const n
         .has_process_rules = @intFromBool(interfaces.wan and policy.processes.count() != 0),
         .proxy_mark = network.proxy_mark,
         .bypass_mark = network.bypass_mark,
+        .hijack = @intFromBool(hijack.keys.len != 0),
+        .dns_upstream = hijack.upstream,
         .fallback = policy.fallback,
     };
+    const dns = try self.map("engwiz_hijack");
+    try errors.check(c.bpf_map__set_max_entries(dns, @intCast(@max(1, hijack.keys.len))));
     const ifaces = try self.map("engwiz_ifaces");
     const count = std.math.cast(u32, interfaces.roles.count()) orelse return error.TooManyInterfaces;
     try errors.check(c.bpf_map__set_max_entries(ifaces, count));
@@ -393,10 +402,11 @@ pub fn prepare(gpa: std.mem.Allocator, net: *const Network, interfaces: *const n
     try errors.check(c.bpf_map__set_max_entries(try self.map("engwiz_v6"), @max(1, v6)));
     try errors.check(c.bpf_object__load(self.object));
     try self.install(policy);
+    for (hijack.keys) |key| try updateMap(dns, key, @as(u8, 1));
     if (previous == null) {
         try self.syncAddresses(first);
-        try self.update("engwiz_sockets", abi.Slot.tcp, @as(u64, @intCast(net.tcp)));
-        try self.update("engwiz_sockets", abi.Slot.udp, @as(u64, @intCast(net.udp)));
+        inline for (comptime std.meta.fieldNames(abi.Slot)) |name|
+            try self.update("engwiz_sockets", @field(abi.Slot, name), @as(u64, @intCast(@field(net, name))));
     }
     try self.links.ensureTotalCapacity(gpa, 2 + 2 * interfaces.roles.count() + cgroup_hooks.len);
     try self.plan(.peer_ingress, config.peer_index);
@@ -454,6 +464,7 @@ test "libbpf opens embedded BTF and recognizes TCX hooks and maps" {
         .{ "engwiz_udp", c.BPF_MAP_TYPE_LRU_HASH, abi.Flow, u64 },
         .{ "engwiz_ifaces", c.BPF_MAP_TYPE_HASH, u32, abi.Iface },
         .{ "engwiz_local", c.BPF_MAP_TYPE_HASH, abi.Address, u8 },
+        .{ "engwiz_hijack", c.BPF_MAP_TYPE_HASH, abi.HijackKey, u8 },
         .{ "engwiz_v4", c.BPF_MAP_TYPE_LPM_TRIE, abi.Cidr4, abi.Projection },
         .{ "engwiz_v6", c.BPF_MAP_TYPE_LPM_TRIE, abi.Cidr6, abi.Projection },
         .{ "engwiz_services", c.BPF_MAP_TYPE_HASH, abi.Service, abi.ServiceRules },

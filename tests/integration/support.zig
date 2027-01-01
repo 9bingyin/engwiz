@@ -115,7 +115,7 @@ pub fn writeBytes(fd: i32, bytes: []const u8) !void {
     try std.testing.expectEqual(bytes.len, n);
 }
 
-fn readExact(fd: i32, buf: []u8) !void {
+pub fn readExact(fd: i32, buf: []u8) !void {
     var pos: usize = 0;
     while (pos < buf.len) {
         try readable(fd);
@@ -391,7 +391,7 @@ pub fn dnsVerdict(controller: *Controller, last: u8, port: u16, expected: abi.Ro
     try verdict(controller, &frame, switch (expected.action) {
         .direct => c.TCX_NEXT,
         .block => c.TCX_DROP,
-        .proxy => c.TCX_REDIRECT,
+        .proxy, .dns => c.TCX_REDIRECT,
     }, .{});
     try std.testing.expectEqual(expected, (try controller.lookup(flow(src, dst, linux.IPPROTO.UDP))).?);
 }

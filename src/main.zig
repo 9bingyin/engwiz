@@ -168,9 +168,9 @@ const Live = struct {
         errdefer self.updates.deinit();
         self.dns = try .initWithResolver(net.io, net.gpa, &gen.cfg, bootstrap);
         errdefer self.dns.stop();
-        self.controller = try .prepare(net.gpa, net, ifaces, &gen.cfg.policy, if (old) |prev| &prev.controller else null);
+        self.controller = try .prepare(net.gpa, net, ifaces, &gen.cfg.policy, self.dns.hijack(), if (old) |prev| &prev.controller else null);
         errdefer self.controller.deinit();
-        try self.dns.prepare(&self.controller, if (old) |prev| &prev.dns else null);
+        try self.dns.prepare(net, &self.controller, if (old) |prev| &prev.dns else null);
         gen.controller = &self.controller;
         gen.table = if (gen.cfg.settings.dns != null) &self.dns.handler.table else null;
         return self;

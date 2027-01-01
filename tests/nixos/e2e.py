@@ -613,6 +613,48 @@ with subtest("LAN-only router ignores local traffic"):
     probe(gateway, wan, 8003)
     probe(client, origin, 8002)
 
+def hijack_dns(interfaces):
+    dns = {
+        "listen": [f"{lan[0]}:53", f"[{lan[1]}]:53"],
+        "hijack": ["tcp+udp://any:53"],
+        "upstream": f"tcp+udp://[{origin[1]}]:53",
+        "reject_qtypes": ["TXT"],
+        "cache_size": 8,
+    }
+    configure(interfaces, ["DOMAIN-SUFFIX,origin.test,m", "MATCH,block"], dns=dns)
+
+    # The transit router has no DNS server. Its addresses are reachable on both topologies.
+    def query(node, dst, transport, name, qtype, expected):
+        result = node.succeed(
+            f"dig +tries=1 +time=3 +noedns +ignore +noall +comments +answer {transport} @{dst} {name} {qtype}"
+        )
+        assert "status: NOERROR" in result and f"ANSWER: {len(expected)}," in result, result
+        flags = result.split("flags: ", 1)[1].split(";", 1)[0].split()
+        assert "tc" not in flags, result
+        answers = [line.split()[-1] for line in result.splitlines() if line.strip() and not line.startswith(";")]
+        assert answers == expected, result
+
+    for ip in mihomo:
+        for transport in ("+tcp", "+notcp"):
+            query(client, ip, transport, "big.test", "TXT", [])
+    for ip, name, qtype, answer, transport in zip(mihomo, ("v4", "v6"), ("A", "AAAA"), origin, ("+notcp", "+tcp")):
+        query(client, ip, transport, f"{name}.origin.test", qtype, [answer])
+    probe(client, mihomo, 8005)
+
+    server.succeed("systemctl stop dnsmasq")
+    try:
+        for ip, listener, name, qtype, answer in zip(mihomo, lan, ("v4", "v6"), ("A", "AAAA"), origin):
+            for transport in ("+tcp", "+notcp"):
+                for node, dst in ((client, listener), (client, ip), (gateway, ip)):
+                    query(node, dst, transport, f"{name}.origin.test", qtype, [answer])
+    finally:
+        server.succeed("systemctl start dnsmasq")
+        server.wait_for_open_port(53, timeout=ready)
+
+
+with subtest("dual-stack transparent DNS, shared cache and learned routes on LAN and WAN"):
+    hijack_dns(routed)
+
 with subtest("one-armed gateway: primary router returns directly to client"):
     gateway.succeed(
         "systemctl stop engwiz", "ip link set eth2 down", "sysctl -w net.ipv4.conf.eth1.send_redirects=0"
@@ -648,6 +690,11 @@ with subtest("clients using the primary router bypass Engwiz"):
     probe(client, client_ip, 8001, "udp")
     route(client, ("default", "default"), lan)
     probe(client, mihomo, 8001)
+
+
+with subtest("one-armed DNS hijack and local listener share cached answers"):
+    hijack_dns(side)
+    gateway.succeed("systemctl stop engwiz")
 
 
 def resolve(name, transport):

@@ -4,8 +4,8 @@
 static const __u8 engwiz_host_mac[6] = { 2, 0, 0, 0, 0, 1 };
 static const __u8 engwiz_peer_mac[6] = { 2, 0, 0, 0, 0, 2 };
 
-enum engwiz_action { ENGWIZ_DIRECT, ENGWIZ_BLOCK, ENGWIZ_PROXY };
-enum engwiz_slot { ENGWIZ_TCP, ENGWIZ_UDP };
+enum engwiz_action { ENGWIZ_DIRECT, ENGWIZ_BLOCK, ENGWIZ_PROXY, ENGWIZ_DNS };
+enum engwiz_slot { ENGWIZ_TCP, ENGWIZ_UDP, ENGWIZ_DNS_TCP, ENGWIZ_DNS_UDP };
 
 // Addresses and flow ports are network order. IPv4 uses the first four bytes.
 struct engwiz_ip {
@@ -15,6 +15,12 @@ struct engwiz_ip {
 struct engwiz_address {
     struct engwiz_ip ip;
     __u8 version;
+};
+
+struct engwiz_hijack_key {
+    struct engwiz_ip ip;
+    __be16 port;
+    __u8 version, protocol;
 };
 
 struct engwiz_flow {
@@ -93,6 +99,7 @@ struct engwiz_config {
     __u32 peer_nsid;
     __u32 host_index, peer_index;
     __u32 proxy_mark, bypass_mark;
-    __u8 netkit, multi_lan, has_process_rules, reserved;
+    __u8 netkit, multi_lan, has_process_rules, hijack;
     struct engwiz_route fallback;
+    struct engwiz_address dns_upstream;
 };

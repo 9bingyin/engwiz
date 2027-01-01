@@ -35,6 +35,9 @@ const Edns = struct {
     extended_rcode: u8,
     version: u8,
     dnssec_ok: bool,
+    start: usize,
+    end: usize,
+    has_options: bool,
 };
 
 pub const Question = struct {
@@ -42,10 +45,23 @@ pub const Question = struct {
     qtype: u16,
     class: u16,
     rd: bool,
+    cd: bool,
+    ad: bool,
+    extra_records: bool = false,
     end: usize,
     edns: ?Edns = null,
     host: [253]u8 = undefined,
     len: u8 = 0,
+
+    pub fn wantsAd(self: *const Question) bool {
+        return self.ad or (self.edns != null and self.edns.?.dnssec_ok);
+    }
+
+    pub fn cacheable(self: *const Question) bool {
+        if (!self.rd or self.cd or self.extra_records) return false;
+        const edns = self.edns orelse return true;
+        return edns.version == 0 and !edns.has_options;
+    }
 
     pub fn udpLimit(self: *const Question) usize {
         return if (self.edns) |edns| @max(512, edns.payload) else 512;
@@ -56,9 +72,20 @@ pub const Question = struct {
     }
 };
 
+pub fn ttlSeconds(raw: u32) u32 {
+    return if (raw > 0x7fffffff) 0 else raw;
+}
+
 pub const Record = struct {
     address: @import("../net/abi.zig").Address,
     ttl: u32,
+};
+
+pub const CacheInfo = struct {
+    ttl_offsets: std.ArrayList(u16) = .empty,
+    ttl: u32 = 0,
+    opt_start: ?usize = null,
+    has_soa: bool = false,
 };
 
 const Answers = std.array_hash_map.String(struct {
@@ -75,18 +102,17 @@ fn addAnswer(a: Allocator, answers: *Answers, owner: []const u8, kind: Type, ttl
         entry.value_ptr.* = .{};
     }
     const node = entry.value_ptr;
-    const seconds = if (ttl > 0x7fffffff) 0 else ttl;
     if (kind == .CNAME) {
         if (node.records.items.len != 0) return error.InvalidDns;
         if (node.target) |old| {
             if (!std.mem.eql(u8, old, data)) return error.InvalidDns;
         } else node.target = try a.dupe(u8, data);
-        node.ttl = @min(node.ttl, seconds);
+        node.ttl = @min(node.ttl, ttl);
     } else {
         if (node.target != null) return error.InvalidDns;
         var record: Record = .{
             .address = .{ .version = if (kind == .A) 4 else 6, .ip = .{ .bytes = @splat(0) } },
-            .ttl = seconds,
+            .ttl = ttl,
         };
         @memcpy(record.address.ip.bytes[0..data.len], data);
         try node.records.append(a, record);
@@ -156,6 +182,8 @@ const Parser = struct {
             .qtype = std.mem.readInt(u16, fields[0..2], .big),
             .class = std.mem.readInt(u16, fields[2..4], .big),
             .rd = self.flags & 0x0100 != 0,
+            .cd = self.flags & 0x0010 != 0,
+            .ad = self.flags & 0x0020 != 0,
             .end = self.pos,
         };
         var rest = wire;
@@ -190,15 +218,26 @@ const Parser = struct {
         return owner;
     }
 
-    fn records(self: *Parser, output: ?struct { arena: Allocator, map: *Answers }) !void {
+    fn records(self: *Parser, output: ?struct {
+        arena: Allocator,
+        map: ?*Answers,
+        cache: ?*CacheInfo,
+        class: u16,
+    }) !void {
+        const cache = if (output) |out| out.cache else null;
+        const negative = self.flags & 15 == 3 or self.answers == 0;
+        var minimum: u32 = 0x7fffffff;
         const before_extra = @as(usize, self.answers) + self.authority;
         for (0..before_extra + self.additional) |i| {
+            const start = self.pos;
             var owner_buf: [255]u8 = undefined;
             const owner = try self.readName(&owner_buf);
             const fields = try self.take(10);
             const kind: Type = @fromBackingInt(std.mem.readInt(u16, fields[0..2], .big));
             const class = std.mem.readInt(u16, fields[2..4], .big);
-            const ttl = std.mem.readInt(u32, fields[4..8], .big);
+            const raw_ttl = std.mem.readInt(u32, fields[4..8], .big);
+            const ttl = ttlSeconds(raw_ttl);
+            const ttl_offset: u16 = @intCast(self.pos - 6);
             const size = std.mem.readInt(u16, fields[8..10], .big);
             const end = self.pos + size;
             var target_buf: [255]u8 = undefined;
@@ -208,7 +247,14 @@ const Parser = struct {
                 .SOA => {
                     _ = try self.readName(&target_buf);
                     _ = try self.readName(&target_buf);
-                    _ = try self.take(20);
+                    const soa = try self.take(20);
+                    if (cache) |info| {
+                        if (negative and i >= self.answers and i < before_extra and class == output.?.class) {
+                            const seconds = ttlSeconds(std.mem.readInt(u32, soa[16..20], .big));
+                            minimum = @min(minimum, seconds, 3600);
+                            info.has_soa = true;
+                        }
+                    }
                 },
                 .MX, .SRV => {
                     _ = try self.take(if (kind == .MX) 2 else 6);
@@ -220,7 +266,10 @@ const Parser = struct {
                         .payload = class,
                         .extended_rcode = fields[4],
                         .version = fields[5],
-                        .dnssec_ok = ttl & 0x8000 != 0,
+                        .dnssec_ok = raw_ttl & 0x8000 != 0,
+                        .start = start,
+                        .end = end,
+                        .has_options = size != 0,
                     };
                     while (self.pos < end) {
                         const option = try self.take(4);
@@ -230,13 +279,27 @@ const Parser = struct {
                 else => data = try self.take(size),
             }
             if (self.pos != end) return error.InvalidDns;
+            if (kind == opt_type) continue;
+            if (cache) |info| {
+                try info.ttl_offsets.append(output.?.arena, ttl_offset);
+                minimum = @min(minimum, ttl);
+            }
             if (class != 1) continue;
             if ((kind == .A and size != 4) or (kind == .AAAA and size != 16)) return error.InvalidDns;
-            const answers = output orelse continue;
+            const out = output orelse continue;
+            const answers = out.map orelse continue;
             if (i < self.answers and (kind == .A or kind == .AAAA or kind == .CNAME))
-                try addAnswer(answers.arena, answers.map, owner, kind, ttl, data);
+                try addAnswer(out.arena, answers, owner, kind, ttl, data);
         }
         if (self.pos != self.packet.len) return error.InvalidDns;
+        if (cache) |info| {
+            if (negative and !info.has_soa) return;
+            if (self.edns) |edns| {
+                if (edns.extended_rcode != 0 or edns.version != 0 or edns.end != self.pos) return;
+                info.opt_start = edns.start;
+            }
+            info.ttl = minimum;
+        }
     }
 };
 
@@ -247,6 +310,8 @@ pub fn query(packet: []const u8) !Question {
     var buf: [255]u8 = undefined;
     var q = try p.question(try p.readName(&buf));
     try p.records(null);
+    // Additional records other than OPT (e.g. TSIG) are not part of the cache key.
+    q.extra_records = p.additional > @as(u16, @intFromBool(p.edns != null));
     if (p.edns) |edns| {
         if (edns.extended_rcode != 0) return error.InvalidDns;
         q.edns = edns;
@@ -259,17 +324,20 @@ fn minimal(packet: []u8, q: *const Question, flags: u16, extended_rcode: u8) usi
     const qr_rd: u16 = if (q.rd) 0x8100 else 0x8000;
     std.mem.writeInt(u16, packet[2..4], qr_rd | flags, .big);
     @memset(packet[6..12], 0);
-    const edns = q.edns orelse return q.end;
+    return appendOpt(packet, q.end, q, extended_rcode);
+}
 
-    // The original OPT always provides room for an empty OPT (RFC 6891 §7).
-    packet[11] = 1;
-    const rr = packet[q.end..][0..11];
+pub fn appendOpt(packet: []u8, end: usize, q: *const Question, extended_rcode: u8) usize {
+    const edns = q.edns orelse return end;
+    const count = std.mem.readInt(u16, packet[10..12], .big);
+    std.mem.writeInt(u16, packet[10..12], count + 1, .big);
+    const rr = packet[end..][0..11];
     @memset(rr, 0);
     std.mem.writeInt(u16, rr[1..3], @backingInt(opt_type), .big);
     std.mem.writeInt(u16, rr[3..5], @intCast(q.udpLimit()), .big);
     rr[5] = extended_rcode;
     if (edns.dnssec_ok) rr[7] = 0x80;
-    return q.end + rr.len;
+    return end + rr.len;
 }
 
 pub fn nodata(packet: []u8, q: *const Question) usize {
@@ -290,31 +358,54 @@ pub fn isTruncated(q: *const Question, packet: []const u8) !bool {
     return true;
 }
 
-pub fn validateReply(q: *const Question, reply: []const u8) !Parser {
+pub fn validateReply(q: *const Question, reply: []const u8) !u8 {
     var p = try Parser.init(reply);
     var buf: [255]u8 = undefined;
     _ = try p.replyQuestion(q, &buf);
     try p.records(null);
-    return p;
+    return if (p.edns) |edns| edns.extended_rcode else 0;
 }
 
-pub fn truncated(packet: []u8, q: *const Question, reply: []const u8) usize {
-    const p = validateReply(q, reply) catch return servfail(packet, q);
-    const ext = if (p.edns) |edns| edns.extended_rcode else 0;
+fn truncated(packet: []u8, q: *const Question, reply: []const u8) usize {
+    const ext = validateReply(q, reply) catch return servfail(packet, q);
+    return truncatedValidated(packet, q, reply, ext);
+}
+
+pub fn truncatedValidated(packet: []u8, q: *const Question, reply: []const u8, ext: u8) usize {
     if (ext != 0 and q.edns == null) return servfail(packet, q);
+    const flags = std.mem.readInt(u16, reply[2..4], .big);
     // Preserve AA, RA, AD, CD and the low RCODE; RD comes from the request.
-    return minimal(packet, q, 0x0200 | (p.flags & 0x04bf), ext);
+    return minimal(packet, q, 0x0200 | (flags & 0x04bf), ext);
 }
 
 pub fn response(a: Allocator, q: *const Question, packet: []const u8) ![]const Record {
+    return (try parseResponse(a, q, packet, null)).records;
+}
+
+const Response = struct {
+    records: []const Record = &.{},
+    extended_rcode: u8 = 0,
+};
+
+pub fn parseResponse(a: Allocator, q: *const Question, packet: []const u8, cache: ?*CacheInfo) !Response {
     var p = try Parser.init(packet);
     var buf: [255]u8 = undefined;
     var owner = try p.replyQuestion(q, &buf);
 
     var answers: Answers = .empty;
     const project = q.class == 1 and p.flags & 0x020f == 0;
-    try p.records(if (project) .{ .arena = a, .map = &answers } else null);
-    if (!project or (p.edns != null and p.edns.?.extended_rcode != 0)) return &.{};
+    const collect = owner.len != 0 and switch (p.flags & 0x020f) {
+        0, 3 => true,
+        else => false,
+    };
+    try p.records(.{
+        .arena = a,
+        .map = if (project) &answers else null,
+        .cache = if (collect) cache else null,
+        .class = q.class,
+    });
+    const ext = if (p.edns) |edns| edns.extended_rcode else 0;
+    if (!project or ext != 0) return .{ .extended_rcode = ext };
 
     var ttl: u32 = 0x7fffffff;
     while (answers.getPtr(owner)) |node| {
@@ -335,9 +426,9 @@ pub fn response(a: Allocator, q: *const Question, packet: []const u8) ![]const R
         for (node.records.items) |*record| {
             record.ttl = if (record.address.version == 4) a_ttl else aaaa_ttl;
         }
-        return node.records.items;
+        return .{ .records = node.records.items };
     }
-    return &.{};
+    return .{};
 }
 
 const testing = std.testing;

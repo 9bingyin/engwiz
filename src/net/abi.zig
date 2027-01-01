@@ -1,11 +1,21 @@
 const std = @import("std");
 const c = @import("c");
 
-pub const Action = enum(u32) { direct = c.ENGWIZ_DIRECT, block = c.ENGWIZ_BLOCK, proxy = c.ENGWIZ_PROXY };
-pub const Slot = enum(u32) { tcp = c.ENGWIZ_TCP, udp = c.ENGWIZ_UDP };
+pub const Action = enum(u32) { direct = c.ENGWIZ_DIRECT, block = c.ENGWIZ_BLOCK, proxy = c.ENGWIZ_PROXY, dns = c.ENGWIZ_DNS };
+pub const Slot = enum(u32) { tcp = c.ENGWIZ_TCP, udp = c.ENGWIZ_UDP, dns_tcp = c.ENGWIZ_DNS_TCP, dns_udp = c.ENGWIZ_DNS_UDP };
 pub const Ip = extern struct { bytes: [16]u8 };
 
-pub const Address = extern struct { ip: Ip, version: u8 };
+pub const Address = extern struct {
+    ip: Ip,
+    version: u8,
+
+    pub fn fromIp(addr: std.Io.net.IpAddress) Address {
+        const v4 = std.Io.net.Ip4Address.fromAny(addr) orelse return .{ .ip = .{ .bytes = addr.ip6.bytes }, .version = 6 };
+        return .{ .ip = .{ .bytes = v4.bytes ++ @as([12]u8, @splat(0)) }, .version = 4 };
+    }
+};
+
+pub const HijackKey = extern struct { ip: Ip, port: u16, version: u8, protocol: u8 };
 
 pub const ProcessName = extern struct { bytes: [c.ENGWIZ_PROCESS_MAX]u8 };
 
@@ -111,8 +121,9 @@ pub const Config = extern struct {
     netkit: u8,
     multi_lan: u8,
     has_process_rules: u8 = 0,
-    reserved: u8 = 0,
+    hijack: u8 = 0,
     fallback: Route = .{},
+    dns_upstream: Address = std.mem.zeroes(Address),
 };
 
 fn checkLayout(comptime T: type, comptime C: type) !void {
@@ -128,6 +139,7 @@ fn checkLayout(comptime T: type, comptime C: type) !void {
 test "C and Zig map and rodata layouts" {
     try checkLayout(Ip, c.struct_engwiz_ip);
     try checkLayout(Address, c.struct_engwiz_address);
+    try checkLayout(HijackKey, c.struct_engwiz_hijack_key);
     try checkLayout(ProcessName, c.struct_engwiz_process_name);
     try checkLayout(Flow, c.struct_engwiz_flow);
     try checkLayout(CachedRoute, c.struct_engwiz_cached_route);

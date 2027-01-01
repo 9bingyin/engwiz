@@ -91,6 +91,7 @@ pkgs.testers.runNixOSTest {
       2
     ];
     boot.kernel.sysctl = forwarding;
+    environment.systemPackages = pkgs.lib.optional (!load) pkgs.dnsutils;
     environment.etc."names.mrs".source = ../fixtures/domain.mrs;
     systemd.services.engwiz.path = [ pkgs.iproute2 ];
     systemd.services.engwiz.serviceConfig = {

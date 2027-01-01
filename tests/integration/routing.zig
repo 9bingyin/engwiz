@@ -357,7 +357,7 @@ fn ordered(controller: *Controller, rules: *const Policy) !void {
         try it.verdict(controller, &frame, switch (expected.action) {
             .direct => c.TCX_NEXT,
             .block => c.TCX_DROP,
-            .proxy => c.TCX_REDIRECT,
+            .proxy, .dns => c.TCX_REDIRECT,
         }, .{});
         try std.testing.expectEqual(expected, (try controller.lookup(it.flow(src, dst, linux.IPPROTO.UDP))).?);
     }
@@ -544,7 +544,7 @@ fn ownerCapacity(controller: *const Controller) !u32 {
 }
 
 fn failedReplacement(net: *const network.Network, old: *Controller, fail_restore: bool) !void {
-    var next = try Controller.prepare(net.gpa, net, &net.ifaces, &.{ .fallback = .{ .action = .block } }, old);
+    var next = try Controller.prepare(net.gpa, net, &net.ifaces, &.{ .fallback = .{ .action = .block } }, .{}, old);
     defer next.deinit();
     // A cgroup program cannot replace a TCX program. Fail the final egress
     // update after all previously retained links have actually switched.
@@ -649,7 +649,7 @@ fn interfaces(init: std.process.Init, first: network.Namespace, rules: *const Po
             try it.verdict(&controller, &tcp, c.TCX_DROP, .{ .egress = true });
             var one = try network.Interfaces.init(init.gpa, &.{}, names[0..1]);
             defer one.deinit(init.gpa);
-            var next = try Controller.prepare(init.gpa, &net, &one, &.{ .fallback = .{} }, &controller);
+            var next = try Controller.prepare(init.gpa, &net, &one, &.{ .fallback = .{} }, .{}, &controller);
             defer next.deinit();
             try next.commit(&net, &controller);
             tcp[47] = 0x10;

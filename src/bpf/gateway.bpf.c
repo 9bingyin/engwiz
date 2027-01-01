@@ -31,7 +31,7 @@ const volatile struct engwiz_config engwiz_cfg SEC(".rodata.cfg");
 #define ENGWIZ_UDP_IDLE_NS (30ULL * 1000000000) // Linux's default unreplied UDP timeout.
 
 struct { ENGWIZ_LAZY_MAP(HASH, 1, __u32, struct engwiz_iface); } engwiz_ifaces SEC(".maps");
-struct { ENGWIZ_MAP(SOCKMAP, 2, __u32, __u64); } engwiz_sockets SEC(".maps");
+struct { ENGWIZ_MAP(SOCKMAP, 4, __u32, __u64); } engwiz_sockets SEC(".maps");
 struct { ENGWIZ_MAP(LRU_HASH, ENGWIZ_FLOW_CAPACITY, struct engwiz_flow, struct engwiz_path); } engwiz_paths SEC(".maps");
 struct { ENGWIZ_MAP(LRU_HASH, ENGWIZ_FLOW_CAPACITY, struct engwiz_flow, struct engwiz_cached_route); } engwiz_routes SEC(".maps");
 // Live multi-LAN sessions retain their ingress even if both LRUs are evicted.
@@ -41,6 +41,9 @@ struct { ENGWIZ_MAP(ARRAY, ENGWIZ_WORDS * 64, __u32, struct engwiz_route); } eng
 struct {
     ENGWIZ_LAZY_MAP(HASH, 1, struct engwiz_service, struct engwiz_service_rules);
 } engwiz_services SEC(".maps");
+struct {
+    ENGWIZ_LAZY_MAP(HASH, 1, struct engwiz_hijack_key, __u8);
+} engwiz_hijack SEC(".maps");
 struct {
     ENGWIZ_LAZY_MAP(HASH, ENGWIZ_LOCAL_CAPACITY, struct engwiz_address, __u8);
 } engwiz_local SEC(".maps");
@@ -340,10 +343,33 @@ static __always_inline void engwiz_service_hits(struct engwiz_service_rules *rul
         rules->domain_slot = service->domain_slot;
 }
 
+static __always_inline int engwiz_dns_match(const struct engwiz_flow *flow)
+{
+    if (flow->version == engwiz_cfg.dns_upstream.version) {
+        __u8 diff = 0;
+#pragma unroll
+        for (int i = 0; i < 16; i++)
+            diff |= flow->src.bytes[i] ^ engwiz_cfg.dns_upstream.ip.bytes[i];
+        if (!diff)
+            return 0;
+    }
+    struct engwiz_hijack_key key = {
+        .ip = flow->dst, .port = flow->dport, .version = flow->version, .protocol = flow->protocol,
+    };
+    if (bpf_map_lookup_elem(&engwiz_hijack, &key))
+        return 1;
+    // Version zero is "any", distinct from either family's unspecified address.
+    key.version = 0;
+    __builtin_memset(&key.ip, 0, sizeof(key.ip));
+    return bpf_map_lookup_elem(&engwiz_hijack, &key) != NULL;
+}
+
 static __always_inline struct engwiz_route engwiz_classify(const struct engwiz_flow *flow,
                                                            const struct engwiz_address *dst,
                                                            const struct engwiz_process_name *process)
 {
+    if (engwiz_cfg.hijack && engwiz_dns_match(flow))
+        return (struct engwiz_route){ .action = ENGWIZ_DNS };
     struct engwiz_service_rules rules = {
         .protocol_slot = ENGWIZ_NO_CONFLICT, .domain_slot = ENGWIZ_NO_CONFLICT,
     };
@@ -578,7 +604,7 @@ static __always_inline int engwiz_route_packet(struct __sk_buff *skb, int local,
             .route = route, .ifindex = local ? 0 : skb->ifindex, .seen_ns = now,
         };
         if (bpf_map_update_elem(&engwiz_routes, flow, &entry, guard && !cached ? BPF_NOEXIST : BPF_ANY) &&
-            route.action == ENGWIZ_PROXY)
+            (route.action == ENGWIZ_PROXY || route.action == ENGWIZ_DNS))
             return TCX_DROP;
     }
     if (route.action == ENGWIZ_DIRECT) {
@@ -586,7 +612,7 @@ static __always_inline int engwiz_route_packet(struct __sk_buff *skb, int local,
             skb->mark = route.mark;
         return TCX_NEXT;
     }
-    if (route.action != ENGWIZ_PROXY)
+    if (route.action != ENGWIZ_PROXY && route.action != ENGWIZ_DNS)
         return TCX_DROP;
 
     struct engwiz_path path = {
@@ -659,12 +685,17 @@ int peer_ingress(struct __sk_buff *skb)
         (engwiz_cfg.netkit && skb->mark != engwiz_cfg.proxy_mark) ||
         bpf_skb_load_bytes(skb, 0, &eth, sizeof(eth)) ||
         !engwiz_mac(eth.h_source, engwiz_host_mac) || !engwiz_mac(eth.h_dest, engwiz_peer_mac) ||
-        engwiz_parse(skb, 1, &pkt, 0) != ENGWIZ_PARSED || !bpf_map_lookup_elem(&engwiz_paths, &pkt.flow))
+        engwiz_parse(skb, 1, &pkt, 0) != ENGWIZ_PARSED)
+        return TCX_DROP;
+    const struct engwiz_path *path = bpf_map_lookup_elem(&engwiz_paths, &pkt.flow);
+    if (!path)
         return TCX_DROP;
     skb->mark = engwiz_cfg.proxy_mark;
     if (pkt.flow.protocol == IPPROTO_TCP && !pkt.syn)
         return TCX_PASS;
     __u32 slot = pkt.syn ? ENGWIZ_TCP : ENGWIZ_UDP;
+    if (path->route.action == ENGWIZ_DNS)
+        slot = pkt.syn ? ENGWIZ_DNS_TCP : ENGWIZ_DNS_UDP;
     struct bpf_sock *sk = bpf_map_lookup_elem(&engwiz_sockets, &slot);
     if (!sk)
         return TCX_DROP;

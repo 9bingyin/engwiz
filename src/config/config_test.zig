@@ -116,6 +116,11 @@ test "reject incomplete, ambiguous and malformed policies" {
         .{ error.InvalidRegex, rules ++ "DOMAIN-REGEX,ok,block\",\"DOMAIN-REGEX,(,direct" ++ end },
         .{ error.InvalidCredentials, start ++ "\"outbounds\":{\"x\":{\"address\":\"a:1\",\"username\":\"u\"}}," ++ final },
         .{ error.InvalidPort, start ++ "\"dns\":{\"listen\":[\"[::1]:0\"],\"upstream\":\"127.0.0.1:53\"}," ++ final },
+        .{ error.MissingDnsListener, start ++ "\"dns\":{\"upstream\":\"127.0.0.1:53\"}," ++ final },
+        .{ error.InvalidPort, start ++ "\"dns\":{\"hijack\":[\"any:0\"],\"upstream\":\"127.0.0.1:53\"}," ++ final },
+        .{ error.Overflow, start ++ "\"dns\":{\"hijack\":[\"any:65536\"],\"upstream\":\"127.0.0.1:53\"}," ++ final },
+        .{ error.InvalidAddress, start ++ "\"dns\":{\"hijack\":[\"udp://dns.test:53\"],\"upstream\":\"127.0.0.1:53\"}," ++ final },
+        .{ error.InvalidDnsTransport, start ++ "\"dns\":{\"hijack\":[\"tls://any:53\"],\"upstream\":\"127.0.0.1:53\"}," ++ final },
         .{ error.DuplicateField, start ++ "\"route\":{\"rules\":[],\"rules\":[]}}" },
         .{ error.MissingField, start ++ "\"route\":{}}" },
         .{ error.UnknownOutbound, rules ++ "MATCH,missing\"]}}" },
@@ -320,6 +325,28 @@ test "parent lookup backtracks across siblings, including /0 and non-byte-aligne
         const addr: abi.Address = .{ .version = 6, .ip = .{ .bytes = (try std.Io.net.Ip6Address.parse(case[0], 0)).bytes } };
         try t.expectEqual(case[1], (try cfg.policy.matchFlow(null, null, addr, tcp, 1, null, null)).action);
     }
+}
+
+test "DNS hijack compiles wildcard and literal destinations in network order without listen" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var cfg = try config.parse(&arena, t.io, "dns",
+        \\{"gateway":{"lan":["eth"]},"route":{"rules":["MATCH,block"]},
+        \\ "dns":{"hijack":["any:53","tcp://203.0.113.7:65535","tcp+udp://[2001:db8::1]:1","udp://any:5353"],
+        \\ "cache_size":4096,"upstream":"dns.test:53"}}
+    );
+    defer cfg.deinit();
+    const dns = cfg.settings.dns.?;
+    try t.expectEqual(0, dns.listen.len);
+    try t.expectEqual(4096, dns.cache_size);
+    try t.expectEqual(5, dns.hijack.len);
+    for (dns.hijack, [_]u8{ 0, 4, 6, 6, 0 }, [_]u8{ udp, tcp, udp, tcp, udp }, [_]u16{ 53, 65535, 1, 1, 5353 }) |key, version, protocol, port| {
+        try t.expectEqual(version, key.version);
+        try t.expectEqual(protocol, key.protocol);
+        try t.expectEqual(std.mem.nativeToBig(u16, port), key.port);
+    }
+    try t.expectEqual(ip.ip, dns.hijack[1].ip);
+    try t.expectEqual((try std.Io.net.IpAddress.parse("2001:db8::1", 0)).ip6.bytes, dns.hijack[2].ip.bytes);
 }
 
 test "DNS endpoint transport defaults and explicit protocols" {

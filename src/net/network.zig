@@ -140,7 +140,7 @@ fn index(name: [:0]const u8) !u32 {
     return value;
 }
 
-fn listener(slot: abi.Slot) !i32 {
+fn listener(slot: enum { tcp, udp }) !i32 {
     const kind: u32 = if (slot == .tcp) linux.SOCK.STREAM else linux.SOCK.DGRAM;
     const sock = try descriptor(linux.socket(linux.AF.INET6, kind | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0));
     errdefer _ = linux.close(sock);
@@ -206,6 +206,8 @@ pub const Network = struct {
     netkit: bool,
     tcp: i32,
     udp: i32,
+    dns_tcp: i32,
+    dns_udp: i32,
 
     // ip must fork synchronously on the calling OS thread inside withNetns (std.Io.Threaded).
     pub fn init(io: Io, gpa: std.mem.Allocator, lan: []const Interface, wan: []const Interface, mode: LinkMode) !Network {
@@ -238,6 +240,8 @@ pub const Network = struct {
             .netkit = netkit,
             .tcp = undefined,
             .udp = undefined,
+            .dns_tcp = undefined,
+            .dns_udp = undefined,
         };
         try ns.withNetns(Setup{ .net = &net, .io = io }, Setup.run);
         return net;
@@ -265,6 +269,10 @@ pub const Network = struct {
             net.tcp = try listener(.tcp);
             errdefer _ = linux.close(net.tcp);
             net.udp = try listener(.udp);
+            errdefer _ = linux.close(net.udp);
+            net.dns_tcp = try listener(.tcp);
+            errdefer _ = linux.close(net.dns_tcp);
+            net.dns_udp = try listener(.udp);
         }
     };
 
@@ -277,6 +285,8 @@ pub const Network = struct {
 
     pub fn deinit(net: *Network, io: Io) void {
         net.ifaces.deinit(net.gpa);
+        _ = linux.close(net.dns_udp);
+        _ = linux.close(net.dns_tcp);
         _ = linux.close(net.udp);
         _ = linux.close(net.tcp);
         // Namespace destruction is asynchronous; allow an immediate restart.

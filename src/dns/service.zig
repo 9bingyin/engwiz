@@ -6,6 +6,7 @@ const routing = @import("../route/policy.zig");
 const Policy = routing.Policy;
 const wire = @import("wire.zig");
 const Server = @import("io.zig");
+const Cache = @import("cache.zig");
 const Allocator = std.mem.Allocator;
 const Map = std.array_hash_map;
 
@@ -123,12 +124,17 @@ pub const DomainTable = struct {
         defer self.mutex.unlock(self.io);
         const bucket = self.entries.getPtr(address) orelse return .{};
         const now = std.Io.Clock.boot.now(self.io).toMilliseconds();
-        const projection = if (bucket.next_expiry <= now or bucket.retry) self.sync(address, bucket, now) else bucket.projected;
+        const projection = self.syncIfDue(address, bucket, now);
         const count = bucket.names.count();
         if (count != 1) return .{ .count = count, .projection = projection };
         const name = bucket.names.keys()[0];
         @memcpy(buf[0..name.len], name);
         return .{ .count = count, .host = buf[0..name.len], .projection = projection };
+    }
+
+    fn syncIfDue(self: *DomainTable, address: abi.Address, bucket: *Bucket, now: i64) ?abi.Projection {
+        if (bucket.next_expiry <= now or bucket.retry) return self.sync(address, bucket, now);
+        return bucket.projected;
     }
 
     fn sync(self: *DomainTable, address: abi.Address, bucket: *Bucket, now: i64) ?abi.Projection {
@@ -214,15 +220,24 @@ pub const DomainTable = struct {
         self.victim = i + 1;
     }
 
-    fn remember(self: *DomainTable, host: []const u8, records: []const wire.Record) !void {
+    pub fn remember(self: *DomainTable, host: []const u8, records: []const wire.Record, stored_at_ms: i64, source: enum { upstream, cache }) !void {
         if (records.len == 0 or host.len == 0) return;
         const hits = try self.policy.domainHits(host);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         // A retiring worker may already have received its upstream answer.
-        if (self.successor) |next| return next.remember(host, records);
+        if (self.successor) |next| return next.remember(host, records, stored_at_ms, source);
         const now = std.Io.Clock.boot.now(self.io).toMilliseconds();
         for (records) |record| {
+            const expires = stored_at_ms + @as(i64, record.ttl) * std.time.ms_per_s;
+            if (source == .cache) {
+                if (expires <= now) continue;
+                if (self.entries.getPtr(record.address)) |bucket| {
+                    _ = self.syncIfDue(record.address, bucket, now);
+                    // Other cache keys can share this binding. Never overwrite a live one.
+                    if (bucket.names.contains(host)) continue;
+                }
+            }
             if (record.ttl == 0 or self.bindings >= self.capacity or self.entries.count() >= self.capacity) {
                 const current = self.entries.getPtr(record.address);
                 if (current == null or !current.?.names.contains(host)) {
@@ -237,7 +252,6 @@ pub const DomainTable = struct {
                 entry.value_ptr.deinit(self.gpa);
                 _ = self.entries.swapRemove(record.address);
             };
-            const expires = now + @as(i64, record.ttl) * std.time.ms_per_s;
             const before = entry.value_ptr.names.count();
             try entry.value_ptr.update(self.gpa, host, .{ .expires = expires, .hits = hits });
             self.bindings += entry.value_ptr.names.count() - before;
@@ -253,7 +267,7 @@ pub const DomainTable = struct {
         while (i > 0) {
             i -= 1;
             const bucket = &self.entries.values()[i];
-            if (bucket.next_expiry <= now or bucket.retry) _ = self.sync(self.entries.keys()[i], bucket, now);
+            _ = self.syncIfDue(self.entries.keys()[i], bucket, now);
             if (bucket.names.count() == 0 and !bucket.retry) {
                 bucket.deinit(self.gpa);
                 self.entries.swapRemoveAt(i);
@@ -331,7 +345,7 @@ test "reload reprojects live names and retries a partial shadow update without c
 
     // A worker already waiting for the old lock must refresh the new TTL.
     old.successor = &next;
-    try old.remember("a.test", &.{.{ .address = first, .ttl = 600 }});
+    try old.remember("a.test", &.{.{ .address = first, .ttl = 600 }}, std.Io.Clock.boot.now(t.io).toMilliseconds(), .upstream);
     try t.expect(next.entries.get(first).?.next_expiry > expires + 100);
     try t.expectEqual(expires + 100, old.entries.get(first).?.names.get("a.test").?.expires);
 }
@@ -339,12 +353,23 @@ test "reload reprojects live names and retries a partial shadow update without c
 pub const Handler = struct {
     table: DomainTable,
     rejected: []const u16,
+    cache: ?Cache = null,
 
-    pub fn answer(self: *Handler, q: *const wire.Question, reply: []const u8) !void {
+    pub fn deinit(self: *Handler) void {
+        if (self.cache) |*cache| cache.deinit();
+        self.table.deinit();
+    }
+
+    pub fn forwarded(self: *Handler, q: *const wire.Question, reply: []const u8, store: bool) !u8 {
         var arena = std.heap.ArenaAllocator.init(self.table.gpa);
         defer arena.deinit();
-        const records = try wire.response(arena.allocator(), q, reply);
-        try self.table.remember(q.name(), records);
+        var info: wire.CacheInfo = .{};
+        const parsed = try wire.parseResponse(arena.allocator(), q, reply, if (store) &info else null);
+        const now = std.Io.Clock.boot.now(self.table.io).toMilliseconds();
+        const stored = if (store) self.cache.?.put(q, reply, &info, parsed.records, now) else {};
+        try self.table.remember(q.name(), parsed.records, now, .upstream);
+        try stored;
+        return parsed.extended_rcode;
     }
 };
 
@@ -362,22 +387,28 @@ pub const Service = struct {
         return .{ .server = try Server.init(io, gpa, &cfg.settings, conf), .cfg = cfg };
     }
 
+    pub fn hijack(self: *const Service) Controller.Hijack {
+        const dns = self.cfg.settings.dns orelse return .{};
+        return .{ .keys = dns.hijack, .upstream = abi.Address.fromIp(self.server.upstream) };
+    }
+
     pub fn start(self: *Service, controller: *const Controller) !void {
-        try self.prepare(controller, null);
+        try self.prepare(null, controller, null);
         self.activate();
     }
 
-    pub fn prepare(self: *Service, controller: *const Controller, old: ?*Service) !void {
+    pub fn prepare(self: *Service, net: ?*const @import("../net/network.zig").Network, controller: *const Controller, old: ?*Service) !void {
         if (self.server.failureFd() >= 0) return error.AlreadyStarted;
         const cfg = self.cfg;
-        if (cfg.settings.dns == null) return;
+        const dns = cfg.settings.dns orelse return;
         const io = self.server.io;
         const gpa = self.server.gpa;
         self.handler = .{
             .table = .{ .io = io, .gpa = gpa, .controller = controller, .policy = &cfg.policy },
-            .rejected = cfg.settings.dns.?.reject_qtypes,
+            .rejected = dns.reject_qtypes,
+            .cache = if (dns.cache_size == 0) null else .{ .io = io, .gpa = gpa, .capacity = dns.cache_size },
         };
-        try self.server.prepare(&cfg.settings, &self.handler, if (old) |service| &service.server else null);
+        try self.server.prepare(net, &cfg.settings, &self.handler, if (old) |service| &service.server else null);
         errdefer self.stop();
         if (old) |prev| if (prev.server.failureFd() >= 0) try self.handler.table.preload(&prev.handler.table);
     }
@@ -414,6 +445,6 @@ pub const Service = struct {
         if (self.server.failureFd() < 0) return;
         self.thaw();
         self.server.stop();
-        self.handler.table.deinit();
+        self.handler.deinit();
     }
 };

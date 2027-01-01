@@ -167,6 +167,7 @@ pub const Session = struct {
         const host = dns_host orelse if (sniffed) self.route_host else null;
         const action = try policy.matchFlow(host, snapshot.projection, self.address(), self.flow.protocol, port, if (sniffed) self.detected_protocol else null, self.process_name);
         switch (action.action) {
+            .dns => unreachable,
             .block => return error.Blocked,
             .direct => if (self.outbound != 0) return error.Blocked,
             .proxy => {

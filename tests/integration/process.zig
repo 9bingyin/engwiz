@@ -48,7 +48,7 @@ fn queuedReload(init: std.process.Init) !void {
     const next = try Proxy.Generation.load(init.io, init.gpa, 2, "next", rules);
     defer next.release();
     try next.resolve(init.io, next.resolver, -1);
-    var second = try Controller.prepare(init.gpa, &net, &net.ifaces, &next.cfg.policy, &first);
+    var second = try Controller.prepare(init.gpa, &net, &net.ifaces, &next.cfg.policy, .{}, &first);
     defer second.deinit();
     next.controller = &second;
     const disabled = try Proxy.Generation.load(init.io, init.gpa, 3, "disabled", prefix ++ "\"MATCH,block\"]}}");
@@ -94,7 +94,7 @@ fn queuedReload(init: std.process.Init) !void {
     try expect(try std.posix.poll(&relay, 0) == 0);
 
     proxy.stop();
-    var last = try Controller.prepare(init.gpa, &net, &net.ifaces, &disabled.cfg.policy, &second);
+    var last = try Controller.prepare(init.gpa, &net, &net.ifaces, &disabled.cfg.policy, .{}, &second);
     defer last.deinit();
     disabled.controller = &last;
     try proxy.start();

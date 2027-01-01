@@ -166,7 +166,9 @@ const RawSettings = struct {
         geosite: ?Geo = null,
     },
     dns: ?struct {
-        listen: []const String,
+        listen: []const String = &.{},
+        hijack: []const String = &.{},
+        cache_size: Scalar(u32) = .{ .value = 0 },
         upstream: String,
         reject_qtypes: []const String = &.{},
     } = null,
@@ -215,6 +217,8 @@ const RawSettings = struct {
             },
             .dns = if (raw.dns) |dns| .{
                 .listen = try strings(a, dns.listen),
+                .hijack = try parseHijack(a, dns.hijack),
+                .cache_size = dns.cache_size.value,
                 .upstream = dns.upstream.value,
                 .reject_qtypes = blk: {
                     const codes = try a.alloc(u16, dns.reject_qtypes.len);
@@ -295,7 +299,13 @@ pub const Settings = struct {
     remotes: std.array_hash_map.String(Remote) = .empty,
     rule_sets: std.array_hash_map.String(RuleSet) = .empty,
     gateway: Gateway,
-    dns: ?struct { listen: []const Text, upstream: Text, reject_qtypes: []const u16 },
+    dns: ?struct {
+        listen: []const Text = &.{},
+        hijack: []const abi.HijackKey = &.{},
+        cache_size: u32 = 0,
+        upstream: Text,
+        reject_qtypes: []const u16,
+    },
     outbounds: std.array_hash_map.String(Outbound) = .empty,
     sniffing: struct {
         enable: bool,
@@ -331,7 +341,7 @@ pub const Settings = struct {
             }
         }
         if (self.dns) |dns| {
-            if (dns.listen.len == 0) return error.MissingDnsListener;
+            if (dns.listen.len == 0 and dns.hijack.len == 0) return error.MissingDnsListener;
             for (dns.listen) |addr| _ = try DnsEndpoint.parse(addr, .listen);
             _ = try DnsEndpoint.parse(dns.upstream, .upstream);
         }
@@ -350,16 +360,45 @@ pub const DnsEndpoint = struct {
     transport: Transport,
     address: Text,
 
-    pub fn parse(s: Text, role: enum { listen, upstream }) !DnsEndpoint {
+    fn split(s: Text, default: Transport) !DnsEndpoint {
         const parts = std.mem.cut(u8, s, "://");
         const transport: Transport = if (parts) |pair|
             std.meta.stringToEnum(Transport, pair[0]) orelse return error.InvalidDnsTransport
-        else if (role == .listen) .@"tcp+udp" else .udp;
-        const address = if (parts) |pair| pair[1] else s;
-        try endpoint(address, if (role == .listen) .bind else .connect);
-        return .{ .transport = transport, .address = address };
+        else
+            default;
+        return .{ .transport = transport, .address = if (parts) |pair| pair[1] else s };
+    }
+
+    pub fn parse(s: Text, role: enum { listen, upstream }) !DnsEndpoint {
+        const spec = try split(s, if (role == .listen) .@"tcp+udp" else .udp);
+        try endpoint(spec.address, if (role == .listen) .bind else .connect);
+        return spec;
     }
 };
+
+fn parseHijack(a: Allocator, lines: []const String) ![]const abi.HijackKey {
+    var keys = try std.ArrayList(abi.HijackKey).initCapacity(a, lines.len * 2);
+    for (lines) |line| {
+        const spec = try DnsEndpoint.split(line.value, .udp);
+        const parts = std.mem.cutScalarLast(u8, spec.address, ':') orelse return error.InvalidEndpoint;
+        const port = try number(parts[1]);
+        if (port == 0) return error.InvalidPort;
+        const addr = if (eql(u8, parts[0], "any"))
+            std.mem.zeroes(abi.Address)
+        else
+            abi.Address.fromIp(try std.Io.net.IpAddress.parseLiteral(spec.address));
+        var key: abi.HijackKey = .{
+            .ip = addr.ip,
+            .version = addr.version,
+            .port = std.mem.nativeToBig(u16, port),
+            .protocol = std.os.linux.IPPROTO.UDP,
+        };
+        if (spec.transport != .tcp) keys.appendAssumeCapacity(key);
+        key.protocol = std.os.linux.IPPROTO.TCP;
+        if (spec.transport != .udp) keys.appendAssumeCapacity(key);
+    }
+    return keys.items;
+}
 
 fn endpoint(s: Text, role: enum { bind, connect }) !void {
     const parts = std.mem.cutScalarLast(u8, s, ':') orelse return error.InvalidEndpoint;

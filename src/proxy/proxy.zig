@@ -404,6 +404,7 @@ fn dial(self: *Proxy, s: *Session, action: abi.Route) !void {
     const udp = s.stream == null;
     var peer = s.target.ip;
     switch (action.action) {
+        .dns => unreachable,
         .block => {
             if (!udp or !self.current.enabled) return error.Blocked;
             return self.block(s);

@@ -66,6 +66,227 @@ pub fn run(init: std.process.Init) !void {
     try bootstrap(init);
     try unknownDomain(init);
     try dnsProjection(init);
+    try hijack(init);
+}
+
+const service = @import("daemon.zig");
+const v4 = service.addr;
+const origin = v4(0xc0a80902, 53);
+const specific = v4(0xc0a80902, 5355);
+const resolver_ip = 0xc0a80803;
+
+const base =
+    \\{"gateway":{"lan":["dns-lan","dns-wan"]},"outbounds":{"edge":{"address":"127.0.0.1:1080"}},
+    \\ "route":{"rules":["DOMAIN,a.test,edge","MATCH,direct"]},
+    \\ "dns":{"listen":["192.168.8.1:5353"],"upstream":"resolver.test:5354"
+;
+const plain = base ++ "}}";
+const split = base ++
+    \\,"hijack":["any:53","tcp://192.168.9.2:5355"]}}
+;
+const combined = base ++
+    \\,"hijack":["tcp+udp://any:53"],"cache_size":8}}
+;
+
+const Origin = struct {
+    io: std.Io,
+    udp: i32 = -1,
+    tcp: i32 = -1,
+    other: i32 = -1,
+    specific_udp: i32 = -1,
+
+    fn open(self: *Origin) !void {
+        try it.ip(self.io, &.{ "ip", "addr", "add", "192.168.9.3/24", "dev", "client" });
+        self.udp = try it.bound(origin, linux.SOCK.DGRAM);
+        errdefer _ = linux.close(self.udp);
+        self.tcp = try it.bound(origin, linux.SOCK.STREAM);
+        errdefer _ = linux.close(self.tcp);
+        self.other = try it.bound(v4(0, 5355), linux.SOCK.STREAM);
+        errdefer _ = linux.close(self.other);
+        self.specific_udp = try it.bound(specific, linux.SOCK.DGRAM);
+    }
+
+    fn direct(dst: linux.sockaddr.in, server: i32, src: u32) !void {
+        const fd = try it.bound(v4(src, 0), linux.SOCK.DGRAM);
+        defer _ = linux.close(fd);
+        try check(linux.connect(fd, &dst, @sizeOf(linux.sockaddr.in)));
+        try it.writeBytes(fd, dns_request[2..]);
+        var peer: linux.sockaddr.in = undefined;
+        try it.dnsRead(server, false, dns_request[2..], &peer);
+        try std.testing.expectEqual(be(u32, src), peer.addr);
+        try std.testing.expectEqual((try it.source(fd, linux.sockaddr.in)).port, peer.port);
+    }
+};
+
+const cache_ttl = 4;
+const positive = "\xc0\x0c\x00\x01\x00\x01\x00\x00\x00" ++ [_]u8{cache_ttl} ++ "\x00\x04\xc0\x00\x02\x65";
+// NXDOMAIN: the SOA's MINIMUM, not its 60-second RR TTL, limits negative caching.
+const negative = "\xc0\x0e\x00\x06\x00\x01\x00\x00\x00\x3c\x00\x18\xc0\x0e\xc0\x0e" ++
+    @as([19]u8, @splat(0)) ++ [_]u8{cache_ttl};
+
+fn question(name: u8) [dns_request.len]u8 {
+    var q = dns_request.*;
+    q[15] = name;
+    return q;
+}
+
+fn wireAnswer(comptime name: u8, comptime nx: bool) [dns_request.len + (if (nx) negative.len else positive.len)]u8 {
+    var q = question(name);
+    q[4..6].* = .{ 0x81, if (nx) 0x83 else 0x80 };
+    q[if (nx) 11 else 9] = 1;
+    const rr = if (nx) negative else positive;
+    q[1] += rr.len;
+    return q ++ rr.*;
+}
+
+fn forward(upstream: i32, dst: linux.sockaddr.in, tcp: bool, comptime name: u8, comptime nx: bool) !void {
+    const q = question(name);
+    const reply = wireAnswer(name, nx);
+    const start: usize = if (tcp) 0 else 2;
+    try exchange(upstream, dst, tcp, q[start..], reply[start..]);
+}
+
+fn exchange(upstream: i32, dst: linux.sockaddr.in, tcp: bool, request: []const u8, reply: []const u8) !void {
+    const fd = try it.dial(dst, if (tcp) linux.SOCK.STREAM else linux.SOCK.DGRAM);
+    defer _ = linux.close(fd);
+    try it.writeBytes(fd, request);
+    const prefix: usize = if (tcp) 2 else 0;
+    var peer: linux.sockaddr.in = undefined;
+    try it.dnsRead(upstream, false, request[prefix..], &peer);
+    const body = reply[prefix..];
+    const sent = linux.sendto(upstream, body.ptr, body.len, 0, @ptrCast(&peer), @sizeOf(linux.sockaddr.in));
+    try check(sent);
+    try std.testing.expectEqual(body.len, sent);
+    try it.dnsRead(fd, tcp, reply, null);
+}
+
+fn cached(upstream: i32, comptime name: u8, comptime nx: bool) !void {
+    const fd = try it.dial(v4(0xc0a80801, 5353), linux.SOCK.DGRAM);
+    defer _ = linux.close(fd);
+    var q = question(name);
+    q[3] += 1;
+    try it.writeBytes(fd, q[2..]);
+    var fds = [_]linux.pollfd{
+        .{ .fd = upstream, .events = linux.POLL.IN },
+        .{ .fd = fd, .events = linux.POLL.IN },
+    };
+    try expect(try std.posix.poll(&fds, 3000) == 1 and fds[0].revents == 0);
+    var expected = wireAnswer(name, nx);
+    expected[3] = q[3];
+    var buf: [512]u8 = undefined;
+    const n = linux.read(fd, &buf, buf.len);
+    try check(n);
+    try std.testing.expectEqual(expected.len - 2, n);
+    const ttl = dns_request.len - 2 + 6;
+    const remaining = std.mem.readInt(u32, buf[ttl..][0..4], .big);
+    const original = std.mem.readInt(u32, expected[ttl + 2 ..][0..4], .big);
+    try expect(remaining < original and original - remaining < cache_ttl);
+    @memcpy(expected[ttl + 2 ..][0..4], buf[ttl..][0..4]);
+    try std.testing.expectEqualSlices(u8, expected[2..], buf[0..n]);
+}
+
+const Hijack = struct {
+    daemon: service.Daemon,
+    peer: Origin,
+    other_lan: network.Namespace,
+    socks: it.Socks,
+
+    fn secondLan(upstream: i32) !void {
+        try forward(upstream, v4(0xc0000201, 53), false, 'd', false);
+    }
+
+    fn run(self: Hijack) !void {
+        const io = self.daemon.io;
+        try it.ip(io, &.{ "ip", "addr", "add", "192.168.8.3/24", "dev", "client" });
+        const upstream = try it.bound(v4(resolver_ip, 5354), linux.SOCK.DGRAM);
+        defer _ = linux.close(upstream);
+        const client_ip = 0xc0a80802;
+        try Origin.direct(origin, self.peer.udp, client_ip);
+        try self.daemon.reload(split);
+        try forward(upstream, origin, false, 'a', false);
+        (try service.Stream.proxy(v4(0xc0000265, 443), self.socks, "a.test", "domain")).close();
+        try Origin.direct(origin, self.peer.udp, resolver_ip);
+        try Origin.direct(specific, self.peer.specific_udp, client_ip);
+        (try service.Stream.direct(origin, self.peer.tcp)).close();
+        (try service.Stream.direct(v4(0xc0a80903, 5355), self.peer.other)).close();
+        try forward(upstream, specific, true, 'b', false);
+
+        try self.daemon.reload(combined);
+        try self.other_lan.withNetns(upstream, secondLan);
+        try forward(upstream, origin, false, 'c', false);
+        try forward(upstream, origin, true, 'n', true);
+        const expiry = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .boot, .raw = .fromSeconds(cache_ttl) });
+        {
+            const udp = try it.dial(origin, linux.SOCK.DGRAM);
+            defer _ = linux.close(udp);
+            const tcp = try it.dial(origin, linux.SOCK.STREAM);
+            defer _ = linux.close(tcp);
+            try it.writeBytes(udp, "not DNS");
+            try it.writeBytes(tcp, "\x00\x07not DNS");
+            it.eof(tcp) catch |err| if (err != error.ECONNRESET) return err;
+            var fds = [_]linux.pollfd{
+                .{ .fd = udp, .events = linux.POLL.IN },
+                .{ .fd = upstream, .events = linux.POLL.IN },
+                .{ .fd = self.peer.udp, .events = linux.POLL.IN },
+            };
+            try expect(try std.posix.poll(&fds, std.time.ms_per_s) == 0);
+        }
+        // An opaque TSIG RR must reach the upstream unchanged even with a warm cache.
+        const signed = question('c');
+        const request = signed[2..13] ++ "\x01" ++ signed[14..] ++
+            "\x03key\x00\x00\xfa\x00\xff\x00\x00\x00\x00\x00\x11\x00" ++ @as([16]u8, @splat(0));
+        const negative_reply = wireAnswer('c', true);
+        try exchange(upstream, origin, false, request, negative_reply[2..]);
+        try cached(upstream, 'c', false);
+        try cached(upstream, 'n', true);
+        try expiry.wait(io);
+        try forward(upstream, origin, false, 'c', false);
+        try forward(upstream, origin, true, 'n', false);
+
+        // Domain bindings survive SIGHUP, but response bytes must not.
+        try self.daemon.reload(combined);
+        try forward(upstream, origin, false, 'c', true);
+        try self.daemon.reload(plain);
+        try Origin.direct(origin, self.peer.udp, client_ip);
+        (try service.Stream.direct(origin, self.peer.tcp)).close();
+    }
+};
+
+fn hijack(init: std.process.Init) !void {
+    const io = init.io;
+    const cwd = std.Io.Dir.cwd();
+    const config = "/tmp/dns.json";
+    const notify = "/tmp/dns.sock";
+    try check(linux.unshare(linux.CLONE.NEWNS));
+    try check(linux.mount(null, "/", null, linux.MS.REC | linux.MS.PRIVATE, 0));
+    try check(linux.mount("tmpfs", "/tmp", "tmpfs", 0, 0));
+    try cwd.writeFile(io, .{ .sub_path = "/tmp/hosts", .data = "192.168.8.3 resolver.test\n" });
+    try check(linux.mount("/tmp/hosts", "/etc/hosts", null, linux.MS.BIND, 0));
+    const client = try it.topology(io, "dns-lan", "8");
+    defer client.deinit();
+    const server = try it.topology(io, "dns-wan", "9");
+    defer server.deinit();
+    try cwd.writeFile(io, .{ .sub_path = "/proc/sys/net/ipv4/ip_forward", .data = "1" });
+    var peer: Origin = .{ .io = io };
+    try server.withNetns(&peer, Origin.open);
+    defer _ = linux.close(peer.udp);
+    defer _ = linux.close(peer.tcp);
+    defer _ = linux.close(peer.other);
+    defer _ = linux.close(peer.specific_udp);
+    const socks = try it.Socks.init(v4(0x7f000001, 1080), false);
+    defer socks.deinit();
+    const fd = try service.notifySocket(notify);
+    defer _ = linux.close(fd);
+    try cwd.writeFile(io, .{ .sub_path = config, .data = plain });
+    var child = try service.launch(init, config, notify);
+    defer child.kill(io);
+    const daemon: service.Daemon = .{ .io = io, .pid = child.id.?, .fd = fd, .config = config };
+    const pidfd = try network.descriptor(linux.pidfd_open(daemon.pid, 0));
+    defer _ = linux.close(pidfd);
+    try daemon.expect("READY=1");
+    try client.withNetns(Hijack{ .daemon = daemon, .peer = peer, .other_lan = server, .socks = socks }, Hijack.run);
+    try daemon.stop(&child, pidfd);
+    std.log.info("DNS hijack, loop prevention, domain routing, reload and shared positive/negative cache passed", .{});
 }
 
 fn unknownDomain(init: std.process.Init) !void {
@@ -86,9 +307,10 @@ fn unknownDomain(init: std.process.Init) !void {
 }
 
 fn dnsTransports(init: std.process.Init, cfg: *engwiz.config.Config, controller: *Controller) !void {
-    const original = cfg.settings.dns.?.upstream;
-    defer cfg.settings.dns.?.upstream = original;
+    const original = cfg.settings.dns.?;
+    defer cfg.settings.dns = original;
     for ([_]bool{ true, false }) |tcp| {
+        if (!tcp) cfg.settings.dns.?.cache_size = 1;
         cfg.settings.dns.?.upstream = if (tcp) "127.0.0.1:5354" else "tcp://127.0.0.1:5354";
         var dns = try engwiz.dns.Service.init(init.io, init.gpa, cfg);
         try dns.start(controller);
@@ -139,11 +361,25 @@ fn dnsTransports(init: std.process.Init, cfg: *engwiz.config.Config, controller:
         const len = dns_request.len + 16 * @as(usize, count);
         std.mem.writeInt(u16, response[0..2], @intCast(len - 2), .big);
         for (0..count) |i| {
-            response[dns_request.len + 16 * i ..][0..16].* = .{ 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, @intCast(120 + i) };
+            response[dns_request.len + 16 * i ..][0..16].* = .{ 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, if (tcp) 119 else @intCast(120 + i) };
         }
         try std.testing.expectEqual(len, linux.write(server, &response, len));
         try it.dnsRead(client, tcp, if (tcp) response[0..len] else truncated[2..], null);
-        if (tcp) {
+        if (!tcp) {
+            // A full TCP upstream answer must survive downstream UDP truncation.
+            try it.dnsVerdict(controller, 120, 445, .{});
+            const retry = try it.dnsClient(true);
+            defer _ = linux.close(retry);
+            try it.writeBytes(retry, dns_request);
+            var received: [response.len]u8 = undefined;
+            try it.readExact(retry, &received);
+            for (0..count) |i| {
+                const offset = dns_request.len + 16 * i + 9;
+                try expect(received[offset] > 0 and received[offset] <= 60);
+                response[offset] = received[offset];
+            }
+            try std.testing.expectEqualSlices(u8, &response, &received);
+        } else {
             var rejected = dns_request.*;
             rejected[23] = 65;
             for ([_]usize{ 1, 12 }, idle[0..2]) |n, fd| {
