@@ -115,8 +115,8 @@ const Sink = struct {
                 try self.domain(domain_kind, value);
             },
             .@"DOMAIN-REGEX" => try self.domain(.regex, value),
-            .GEOIP => try self.sources.ip.add(arena, try arena.dupe(u8, value), hits),
-            .GEOSITE => try self.sources.site.add(arena, try arena.dupe(u8, value), hits),
+            .GEOIP => try self.sources.ip.add(self.sources.scratch.allocator(), value, hits),
+            .GEOSITE => try self.sources.site.add(self.sources.scratch.allocator(), value, hits),
             .@"IP-CIDR", .@"IP-CIDR6" => {
                 const cidr = std.mem.cutScalar(u8, value, '/') orelse return error.InvalidCidr;
                 const ip = try std.Io.net.IpAddress.parse(cidr[0], 0);
@@ -196,18 +196,18 @@ pub const Inputs = struct {
         return .{ .bytes = bytes, .owned = true };
     }
 
-    fn loadGeo(self: Inputs, arena: *Arena, io: std.Io, settings: *const Settings, policy: *routing.Policy, sources: geo.Sources) !void {
+    fn loadGeo(self: Inputs, gpa: Allocator, arena: Allocator, io: std.Io, settings: *const Settings, policy: *routing.Policy, sources: *const geo.Sources) !void {
         const g = settings.gateway;
         for ([_]?Text{ g.geoip, g.geosite }, [_]@TypeOf(sources.ip){ sources.ip, sources.site }) |name, source| {
             const remote = if (name) |file| settings.remotes.get(file) else null;
             if (remote) |r| {
                 if (self.pending.get(r.path)) |bytes| {
                     if (bytes.len > r.limit) return error.StreamTooLong;
-                    try source.loadBytes(arena, bytes, policy);
+                    try source.loadBytes(gpa, arena, bytes, policy);
                     continue;
                 }
             }
-            source.load(arena, io, name, if (remote) |r| r.limit else null, policy) catch |err| {
+            source.load(gpa, arena, io, name, if (remote) |r| r.limit else null, policy) catch |err| {
                 if (err == error.FileNotFound and self.check and remote != null) continue;
                 return err;
             };
@@ -215,30 +215,33 @@ pub const Inputs = struct {
     }
 };
 
-pub fn load(arena: *Arena, io: std.Io, path: Text) !Config {
+pub fn load(gpa: Allocator, arena: *Arena, io: std.Io, path: Text) !Config {
     const settings = try readSettings(arena, io, path);
-    return compile(arena, io, path, &settings, .{ .check = true });
+    return compile(gpa, arena.allocator(), io, path, &settings, .{ .check = true });
 }
 
-pub fn parse(arena: *Arena, io: std.Io, path: Text, data: Text) !Config {
+pub fn parse(gpa: Allocator, arena: *Arena, io: std.Io, path: Text, data: Text) !Config {
     const settings = try parseSettings(arena, io, path, data);
-    return compile(arena, io, path, &settings, .{ .check = true });
+    return compile(gpa, arena.allocator(), io, path, &settings, .{ .check = true });
 }
 
 // Compile static conditions once, before resolving outbounds or fetching missing inputs.
 pub const Plan = struct {
-    arena: *Arena,
+    gpa: Allocator,
+    arena: Allocator,
     settings: *const Settings,
     matches: []routing.Match,
-    sources: geo.Sources = .{},
+    sources: geo.Sources,
     policy: routing.Policy,
 
-    pub fn init(arena: *Arena, path: Text, settings: *const Settings) !Plan {
+    pub fn init(gpa: Allocator, arena: Allocator, path: Text, settings: *const Settings) !Plan {
         var plan: Plan = .{
+            .gpa = gpa,
             .arena = arena,
             .settings = settings,
-            .matches = try arena.child_allocator.alloc(routing.Match, settings.rule_sets.count()),
-            .policy = routing.Policy.init(arena.child_allocator),
+            .matches = try gpa.alloc(routing.Match, settings.rule_sets.count()),
+            .sources = .{ .scratch = .init(gpa) },
+            .policy = routing.Policy.init(gpa),
         };
         errdefer plan.deinit();
         if (settings.sniffing.enable) plan.policy.sniffers = settings.sniffing.protocols;
@@ -247,7 +250,7 @@ pub const Plan = struct {
             var state = initial;
             for (lines, 0..) |line, i| {
                 errdefer log.warn("{f}: {s}[{d}]: {f}", .{ std.zig.fmtString(path), if (initial == .skip) "sniffing.skip" else "route.rules", i, std.zig.fmtString(line) });
-                state = try rule(arena.allocator(), settings, &plan.policy, &plan.sources, plan.matches, line, state);
+                state = try rule(arena, settings, &plan.policy, &plan.sources, plan.matches, line, state);
             }
             if (state == .route) return error.MissingMatch;
         }
@@ -263,26 +266,29 @@ pub const Plan = struct {
     }
 
     pub fn deinit(self: *Plan) void {
-        self.arena.child_allocator.free(self.matches);
+        self.gpa.free(self.matches);
+        self.sources.scratch.deinit();
         self.policy.deinit();
     }
 
     fn addSet(self: *Plan, set: RuleSet, hits: routing.Match, data: ?Text) !void {
-        const arena = self.arena;
         const policy = &self.policy;
-        const sources = &self.sources;
-        const a = arena.allocator();
         // Validate unreferenced providers without installing their conditions.
-        var tmp = Arena.init(arena.child_allocator);
-        defer tmp.deinit();
-        var unused_sources: geo.Sources = .{};
+        var unused_sources: geo.Sources = .{ .scratch = .init(self.gpa) };
+        defer unused_sources.scratch.deinit();
         var unused: routing.Policy = .{ .fallback = .{}, .sniffers = policy.sniffers };
         defer unused.deinit();
         const used = hits.skip or hits.bits.first() != null;
-        var sink: Sink = .{ .arena = if (used) a else tmp.allocator(), .policy = if (used) policy else &unused, .sources = if (used) sources else &unused_sources, .hits = hits, .validate_only = !used };
+        var sink: Sink = .{
+            .arena = if (used) self.arena else unused_sources.scratch.allocator(),
+            .policy = if (used) policy else &unused,
+            .sources = if (used) &self.sources else &unused_sources,
+            .hits = hits,
+            .validate_only = !used,
+        };
 
         if (data) |bytes| {
-            try sets.parse(arena.child_allocator, set.behavior, set.format, bytes, set.limit, &sink);
+            try sets.parse(self.gpa, set.behavior, set.format, bytes, set.limit, &sink);
         } else {
             for (set.payload) |line| try sets.item(set.behavior, line.value, &sink);
         }
@@ -291,8 +297,8 @@ pub const Plan = struct {
     pub fn finish(self: *Plan, io: std.Io, inputs: Inputs) !Config {
         const settings = self.settings;
         const policy = &self.policy;
-        const gpa = self.arena.child_allocator;
-        const a = self.arena.allocator();
+        const gpa = self.gpa;
+        const a = self.arena;
         for (settings.rule_sets.keys(), settings.rule_sets.values(), self.matches) |name, set, hits| {
             const path = set.path orelse continue;
             errdefer log.warn("invalid rule set: {f}", .{std.zig.fmtString(name)});
@@ -300,7 +306,7 @@ pub const Plan = struct {
             defer data.deinit(gpa);
             try self.addSet(set, hits, data.bytes);
         }
-        try inputs.loadGeo(self.arena, io, settings, policy, self.sources);
+        try inputs.loadGeo(gpa, a, io, settings, policy, &self.sources);
         try policy.compileProtocols(a);
         try policy.finish(a);
         var destination: std.ArrayList(sniff.Entry) = .empty;
@@ -317,8 +323,8 @@ pub const Plan = struct {
     }
 };
 
-pub fn compile(arena: *Arena, io: std.Io, path: Text, settings: *const Settings, inputs: Inputs) !Config {
-    var plan = try Plan.init(arena, path, settings);
+pub fn compile(gpa: Allocator, arena: Allocator, io: std.Io, path: Text, settings: *const Settings, inputs: Inputs) !Config {
+    var plan = try Plan.init(gpa, arena, path, settings);
     defer plan.deinit();
     return plan.finish(io, inputs);
 }

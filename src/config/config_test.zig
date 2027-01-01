@@ -10,7 +10,7 @@ const ip: abi.Address = .{ .version = 4, .ip = .{ .bytes = .{ 203, 0, 113, 7 } +
 fn fixture(tmp: t.TmpDir, arena: *std.heap.ArenaAllocator, name: []const u8, data: []const u8) !config.Config {
     try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = data });
     const path = try tmp.dir.realPathFileAlloc(t.io, name, arena.allocator());
-    return config.load(arena, t.io, path);
+    return config.load(t.allocator, arena, t.io, path);
 }
 
 test "JSONC keeps escaped strings, strips comments and trailing commas regardless of extension" {
@@ -46,7 +46,7 @@ test "interface lists allow shared names across roles and an empty side" {
         const data = try std.mem.concat(arena.allocator(), u8, &.{
             "{\"gateway\":{\"lan\":[\"a\",\"engwiz0\"],\"wan\":", wan, "},\"route\":{\"rules\":[\"MATCH,direct\"]}}",
         });
-        var cfg = try config.parse(&arena, t.io, "interfaces", data);
+        var cfg = try config.parse(t.allocator, &arena, t.io, "interfaces", data);
         defer cfg.deinit();
         const g = cfg.settings.gateway;
         try t.expectEqual(2, g.lan.len);
@@ -140,13 +140,13 @@ test "reject incomplete, ambiguous and malformed policies" {
         .{ error.InvalidNetwork, rules ++ "NETWORK,icmp,block" ++ end },
         .{ error.ExtraColumn, rules ++ "NETWORK,tcp,block,x" ++ end },
         .{ error.InvalidGeoSelector, rules ++ "GEOSITE,tag@!,direct" ++ end },
-    }) |case| try t.expectError(case[0], config.parse(&arena, t.io, "test", case[1]));
+    }) |case| try t.expectError(case[0], config.parse(t.allocator, &arena, t.io, "test", case[1]));
 }
 
 test "first match across inherited CIDRs, exact, suffix, keyword, ports and protocol" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    var cfg = try config.parse(&arena, t.io, "test",
+    var cfg = try config.parse(t.allocator, &arena, t.io, "test",
         \\{"gateway":{"wan":["wan"]},"outbounds":{"p":{"address":"127.0.0.1:1080"}},
         \\ "sniffing":{"skip":["DOMAIN-SUFFIX,push.test","IP-CIDR,203.0.113.0/25"]},
         \\ "route":{"rules":["DOMAIN,Exact.test,p","IP-CIDR,203.0.0.0/16,direct",
@@ -188,7 +188,7 @@ test "PROCESS-NAME merges exact local hits and skip in rule order" {
         \\,block","DOMAIN,first.test,direct","PROTOCOL,http,block","PROCESS-NAME,App,direct",
         \\ "IP-CIDR,203.0.113.0/24,block","PROCESS-NAME,App,direct","MATCH,block"]}}
     ;
-    var cfg = try config.parse(&arena, t.io, "test", data);
+    var cfg = try config.parse(t.allocator, &arena, t.io, "test", data);
     defer cfg.deinit();
     const p = &cfg.policy;
     try t.expectEqual(2, p.processes.count());
@@ -207,7 +207,7 @@ test "PROCESS-NAME merges exact local hits and skip in rule order" {
 test "configured order, protocol priority and static sniff short circuits" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    var cfg = try config.parse(&arena, t.io, "test",
+    var cfg = try config.parse(t.allocator, &arena, t.io, "test",
         \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"address":"host:1080"}},
         \\ "sniffing":{"enable":true,"protocols":["http,80,8080-8880","tls,443","stun","quic,443"],
         \\ "skip":["IP-CIDR,192.0.2.0/24","DOMAIN,skip.test"]},
@@ -241,7 +241,7 @@ test "configured order, protocol priority and static sniff short circuits" {
 test "unknown domain and conflicting names only defer on domain-capable services" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    var cfg = try config.parse(&arena, t.io, "domain",
+    var cfg = try config.parse(t.allocator, &arena, t.io, "domain",
         \\{"gateway":{"lan":["a"]},"sniffing":{"enable":true,"protocols":["tls,443","stun,3478"],
         \\ "skip":["IP-CIDR,192.0.2.0/24"]},
         \\ "route":{"rules":["DOMAIN,a.test,block","MATCH,direct"]}}
@@ -259,7 +259,7 @@ test "unknown domain and conflicting names only defer on domain-capable services
     try t.expect(!try p.shouldSniffFlow(null, .{}, ip, tcp, 443, null));
     try t.expect(!try p.shouldSniffFlow(null, .{ .skip = 1 }, ip, tcp, 443, null));
 
-    var stun = try config.parse(&arena, t.io, "stun",
+    var stun = try config.parse(t.allocator, &arena, t.io, "stun",
         \\{"gateway":{"lan":["a"]},"sniffing":{"enable":true,"protocols":["stun"]},
         \\ "route":{"rules":["DOMAIN,a.test,block","MATCH,direct"]}}
     );
@@ -271,7 +271,7 @@ test "unknown domain and conflicting names only defer on domain-capable services
 test "protocol miss retains unambiguous domain decisions unless sniffing supplies a name" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    var cfg = try config.parse(&arena, t.io, "projection",
+    var cfg = try config.parse(t.allocator, &arena, t.io, "projection",
         \\{"gateway":{"lan":["a"]},"outbounds":{"p":{"address":"host:1080"},"q":{"address":"host:1081"}},
         \\ "sniffing":{"enable":true,"protocols":["http"]},
         \\ "route":{"rules":["PROTOCOL,http,p","DOMAIN-SUFFIX,deny.test,block","DOMAIN-SUFFIX,pass.test,direct","DOMAIN-SUFFIX,via.test,q","MATCH,p"]}}
@@ -291,7 +291,7 @@ test "protocol miss retains unambiguous domain decisions unless sniffing supplie
 test "disabled sniffing does not install redundant skip prefixes" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    var cfg = try config.parse(&arena, t.io, "test",
+    var cfg = try config.parse(t.allocator, &arena, t.io, "test",
         \\{"gateway":{"lan":["a"]},"sniffing":{"skip":["IP-CIDR,10.0.0.0/8"]},
         \\ "route":{"rules":["IP-CIDR,10.0.0.0/8,block","IP-CIDR,10.1.0.0/16,block",
         \\ "IP-CIDR,10.1.2.0/24,direct","MATCH,direct"]}}
@@ -308,7 +308,7 @@ test "disabled sniffing does not install redundant skip prefixes" {
 test "parent lookup backtracks across siblings, including /0 and non-byte-aligned IPv6" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    var cfg = try config.parse(&arena, t.io, "policy",
+    var cfg = try config.parse(t.allocator, &arena, t.io, "policy",
         \\{"gateway":{"lan":["a"]},"route":{"rules":[
         \\ "IP-CIDR,2001:db8::1/128,block","IP-CIDR,2001:db8::/33,direct",
         \\ "IP-CIDR,2001:db8:1000::/36,block","IP-CIDR,0.0.0.0/0,direct","IP-CIDR,::/0,block","MATCH,block"]}}
@@ -330,7 +330,7 @@ test "parent lookup backtracks across siblings, including /0 and non-byte-aligne
 test "DNS hijack compiles wildcard and literal destinations in network order without listen" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    var cfg = try config.parse(&arena, t.io, "dns",
+    var cfg = try config.parse(t.allocator, &arena, t.io, "dns",
         \\{"gateway":{"lan":["eth"]},"route":{"rules":["MATCH,block"]},
         \\ "dns":{"hijack":["any:53","tcp://203.0.113.7:65535","tcp+udp://[2001:db8::1]:1","udp://any:5353"],
         \\ "cache_size":4096,"upstream":"dns.test:53"}}
@@ -364,7 +364,7 @@ test "DNS endpoint transport defaults and explicit protocols" {
 test "DOMAIN-REGEX preserves commas, priority and sniffing exclusions" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    var cfg = try config.parse(&arena, t.io, "regex",
+    var cfg = try config.parse(t.allocator, &arena, t.io, "regex",
         \\{"gateway":{"lan":["a"]},"sniffing":{"skip":["DOMAIN-REGEX,^(?:skip|备用)\\d{1,2}\\.test$"]},
         \\ "route":{"rules":["DOMAIN-REGEX,(?i)^(?:ONE|two)\\d{2,4}\\.test$,block","DOMAIN-SUFFIX,test,direct","MATCH,block"]}}
     );
@@ -384,7 +384,7 @@ test "DOMAIN-REGEX preserves commas, priority and sniffing exclusions" {
 test "DNS labels, regex deduplication, limits and cleanup" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    var cfg = try config.parse(&arena, t.io, "test",
+    var cfg = try config.parse(t.allocator, &arena, t.io, "test",
         \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"address":"host:1080","udp":false}},
         \\ "sniffing":{"skip":["DOMAIN-REGEX,^x$"]},
         \\ "route":{"rules":["DOMAIN-REGEX,^x$,block","DOMAIN-REGEX,^x$,direct",
@@ -410,7 +410,7 @@ test "DNS labels, regex deduplication, limits and cleanup" {
 test "concurrent regex lookups share a policy, not match data" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    var cfg = try config.parse(&arena, t.io, "test",
+    var cfg = try config.parse(t.allocator, &arena, t.io, "test",
         \\{"gateway":{"wan":["wan"]},"route":{"rules":["DOMAIN-REGEX,^api\\d+$,block","MATCH,direct"]}}
     );
     defer cfg.deinit();
@@ -509,6 +509,27 @@ test "stream selected GeoIP and GeoSite groups, filter attributes and match Rege
     try t.expectError(error.FileNotFound, fixture(tmp, &arena, "a.json", data));
 }
 
+test "compilation releases rule-set matches and domain builders before the policy arena" {
+    const matches =
+        \\{"gateway":{"lan":["lan"]},"rule_sets":{"s":{"type":"inline","behavior":"ipcidr","payload":["203.0.113.0/24"]}},
+        \\ "route":{"rules":["RULE-SET,s,block","MATCH,direct"]}}
+    ;
+    const domains =
+        \\{"gateway":{"lan":["lan"]},"route":{"rules":["DOMAIN,example.org,block","MATCH,direct"]}}
+    ;
+    for ([_][]const u8{ matches, domains }) |data| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const settings = try config.parseSettings(&arena, t.io, "config", data);
+        var scratch = t.FailingAllocator.init(t.allocator, .{});
+        var cfg = try config.compile(scratch.allocator(), arena.allocator(), t.io, "config", &settings, .{});
+        defer cfg.deinit();
+        try t.expect(scratch.allocated_bytes > 0);
+        try t.expectEqual(scratch.allocated_bytes, scratch.freed_bytes);
+        try t.expectEqual(.block, (try cfg.policy.matchFlow("example.org", null, ip, tcp, 80, null, null)).action);
+    }
+}
+
 test "RULE-SET shares slots across repeated references, classical conditions and skip" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -520,7 +541,7 @@ test "RULE-SET shares slots across repeated references, classical conditions and
         \\ "mix":{"type":"inline","behavior":"classical","payload":["DOMAIN-REGEX,^a{1,3}\\.test$","DST-PORT,9000","NETWORK,udp","PROTOCOL,tls","IP-CIDR6,2001:db8::/32"]}},
         \\ "route":{"rules":["DOMAIN,one.ex.test,direct","RULE-SET,mix,p","RULE-SET,skip,block","RULE-SET,mix,direct","MATCH,block"]}}
     ;
-    var cfg = try config.parse(&arena, t.io, "rules.json", data);
+    var cfg = try config.parse(t.allocator, &arena, t.io, "rules.json", data);
     defer cfg.deinit();
     const p = &cfg.policy;
     try t.expectEqual(4, p.actions.items.len);
@@ -569,7 +590,7 @@ test "RULE-SET validation rejects missing names, nesting, skip violations and co
         .{ error.UnknownOutbound, start ++ remote ++ ",\"outbound\":\"absent\"" ++ end },
         .{ error.DuplicateDataPath, start ++ remote ++ "},\"other\":{" ++ file ++ end },
         .{ error.DuplicateDataPath, "{\"gateway\":{\"lan\":[\"eth\"],\"geoip\":\"a/../rules.txt\"},\"rule_sets\":{\"s\":{" ++ remote ++ end },
-    }) |case| try t.expectError(case[0], config.parse(&arena, t.io, "config.json", case[1]));
+    }) |case| try t.expectError(case[0], config.parse(t.allocator, &arena, t.io, "config.json", case[1]));
 }
 
 test "normalized file and parent paths conflict in either order, including the config" {
@@ -582,7 +603,7 @@ test "normalized file and parent paths conflict in either order, including the c
         start ++ "\"data/ip.dat\",\"geosite\":\"./data\"" ++ end,
         start ++ "\"./config.json/ip.dat\"" ++ end,
         start ++ "\".\"" ++ end,
-    }) |data| try t.expectError(error.DuplicateDataPath, config.parse(&arena, t.io, "config.json", data));
+    }) |data| try t.expectError(error.DuplicateDataPath, config.parse(t.allocator, &arena, t.io, "config.json", data));
 }
 
 test "local file rule set enforces size_limit" {
@@ -653,11 +674,11 @@ test "cached remote GeoSite streams selected records but pending downloads valid
     try t.expectEqual(0, (try cfg.policy.matchDomain("ok")).first().?);
     var inputs: config.Inputs = .{};
     try inputs.pending.put(arena.allocator(), cfg.settings.gateway.geosite.?, sites);
-    try t.expectError(error.InvalidRegex, config.compile(&arena, t.io, "config", &cfg.settings, inputs));
+    try t.expectError(error.InvalidRegex, config.compile(t.allocator, arena.allocator(), t.io, "config", &cfg.settings, inputs));
     try tmp.dir.writeFile(t.io, .{ .sub_path = "site", .data = sites ++ "x" });
     try t.expectError(error.StreamTooLong, fixture(tmp, &arena, "config", data));
     try tmp.dir.deleteFile(t.io, "site");
-    try t.expectError(error.FileNotFound, config.compile(&arena, t.io, "config", &cfg.settings, .{}));
+    try t.expectError(error.FileNotFound, config.compile(t.allocator, arena.allocator(), t.io, "config", &cfg.settings, .{}));
     var offline = try fixture(tmp, &arena, "config", data);
     defer offline.deinit();
 }

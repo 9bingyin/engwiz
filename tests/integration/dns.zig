@@ -484,7 +484,7 @@ fn domainCapacity(controller: *const Controller) !u32 {
 }
 
 fn unknownDomain(init: std.process.Init) !void {
-    var cfg = try engwiz.config.parse(init.arena, init.io, "unknown",
+    var cfg = try engwiz.config.parse(init.gpa, init.arena, init.io, "unknown",
         \\{"gateway":{"lan":["lan"]},"sniffing":{"enable":true,"protocols":["quic,443,444","stun,3478"],
         \\ "skip":["IP-CIDR,192.0.2.99/32"]},
         \\ "route":{"rules":["DST-PORT,444,block","DOMAIN,a.test,block","MATCH,direct"]}}
@@ -663,7 +663,7 @@ fn dnsTransports(init: std.process.Init, cfg: *engwiz.config.Config, controller:
 }
 
 fn dnsProjection(init: std.process.Init) !void {
-    var cfg = try engwiz.config.parse(init.arena, init.io, "dns",
+    var cfg = try engwiz.config.parse(init.gpa, init.arena, init.io, "dns",
         \\{"gateway":{"lan":["lan"]},"outbounds":{"edge":{"address":"127.0.0.1:1080"}},
         \\ "dns":{"listen":["127.0.0.1:5353","[::1]:5353"],"upstream":"tcp+udp://127.0.0.1:5354","reject_qtypes":["HTTPS"]},
         \\ "sniffing":{"enable":true,"protocols":["quic,443","stun,3478"],"skip":["DOMAIN,s.test"]},

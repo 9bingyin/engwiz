@@ -189,7 +189,7 @@ test "unique DNS rechecks a cached proxy route before dialing" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    var cfg = try config.parse(&arena, t.io, "snapshot",
+    var cfg = try config.parse(t.allocator, &arena, t.io, "snapshot",
         \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"address":"p:1080"},"q":{"address":"q:1080"}},
         \\ "route":{"rules":["DOMAIN,a.test,p","DOMAIN,b.test,q","MATCH,block"]}}
     );
@@ -207,7 +207,7 @@ test "UDP-disabled proxy skips destination sniff but still allows protocol routi
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    var cfg = try config.parse(&arena, t.io, "udp",
+    var cfg = try config.parse(t.allocator, &arena, t.io, "udp",
         \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"address":"p:1080","udp":false}},
         \\ "sniffing":{"enable":true,"protocols":["quic","stun,3478"]},
         \\ "route":{"rules":["PROTOCOL,stun,direct","MATCH,p"]}}
@@ -224,7 +224,7 @@ test "unique DNS wins over SNI; disabling destination override still routes by S
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    var cfg = try config.parse(&arena, t.io, "routing",
+    var cfg = try config.parse(t.allocator, &arena, t.io, "routing",
         \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"address":"p:1080"},"q":{"address":"q:1080"}},
         \\ "sniffing":{"enable":true,"override_destination":false,"protocols":["http","tls"]},
         \\ "route":{"rules":["PROTOCOL,http,block","DOMAIN,dns.test,p","DOMAIN,sni.test,q","MATCH,block"]}}
@@ -253,7 +253,7 @@ test "only eligible proxy flows sniff for the destination, never for a second ro
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var cfg = try config.parse(&arena, t.io, "destination",
+    var cfg = try config.parse(t.allocator, &arena, t.io, "destination",
         \\{"gateway":{"wan":["wan"]},"outbounds":{"p":{"address":"p:1080"}},
         \\ "sniffing":{"enable":true,"protocols":["dtls","stun","ntp","bittorrent","tls,443,8888","http,80,8080","quic,443"],
         \\ "skip":["IP-CIDR,203.0.113.2/32"]},
@@ -300,7 +300,7 @@ test "multiple DNS names with one proxy action allow a new target but not a new 
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    var cfg = try config.parse(&arena, t.io, "projection",
+    var cfg = try config.parse(t.allocator, &arena, t.io, "projection",
         \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"address":"p:1080"}},
         \\ "sniffing":{"enable":true,"protocols":["http"]},
         \\ "route":{"rules":["DOMAIN,a.test,p","DOMAIN,b.test,p","MATCH,block"]}}
@@ -322,7 +322,7 @@ test "destination sniff requires both enable and override_destination" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     inline for (.{ "\"enable\":false,\"override_destination\":true", "\"enable\":true,\"override_destination\":false" }) |options| {
-        var cfg = try config.parse(&arena, t.io, "disabled", "{\"gateway\":{\"lan\":[\"lan\"]},\"outbounds\":{\"p\":{\"address\":\"p:1080\"}}," ++
+        var cfg = try config.parse(t.allocator, &arena, t.io, "disabled", "{\"gateway\":{\"lan\":[\"lan\"]},\"outbounds\":{\"p\":{\"address\":\"p:1080\"}}," ++
             "\"sniffing\":{" ++ options ++ ",\"protocols\":[\"tls\"]},\"route\":{\"rules\":[\"MATCH,p\"]}}");
         defer cfg.deinit();
         var s = testSession(linux.IPPROTO.TCP, 443, 1);

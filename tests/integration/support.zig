@@ -413,7 +413,7 @@ pub fn routingConfig(init: std.process.Init) !engwiz.config.Config {
         \\ "DOMAIN,later.test,b","IP-CIDR,198.51.0.0/16,block","IP-CIDR,198.51.100.0/25,block",
         \\ "DST-PORT,443,a","IP-CIDR,203.0.113.0/24,direct","DST-PORT,8000-8010,block","IP-CIDR6,2001:db8::/32,block","IP-CIDR,2001:db8:1::/48,direct","DST-PORT,80,direct","MATCH,block"]}}
     );
-    var plan = try config.Plan.init(init.arena, "integration", &settings);
+    var plan = try config.Plan.init(init.gpa, arena, "integration", &settings);
     defer plan.deinit();
     const pending = &plan.policy;
     // The last two bits compete with the earlier port and prefix rules.

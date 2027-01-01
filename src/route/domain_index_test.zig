@@ -114,14 +114,14 @@ test "unreferenced classical domains validate without installing an index" {
         \\"rule_sets":{"unused":{"type":"inline","behavior":"classical","payload":["DOMAIN-KEYWORD,abc","DOMAIN,
     ;
     const suffix = "\"]}}}";
-    var cfg = try config.parse(&arena, t.io, "cfg", prefix ++ "example.com" ++ suffix);
+    var cfg = try config.parse(t.allocator, &arena, t.io, "cfg", prefix ++ "example.com" ++ suffix);
     defer cfg.deinit();
     try t.expectEqual(0, cfg.policy.names.?.nodes.len);
     try t.expectEqual(0, cfg.policy.names.?.states.len);
     const level = t.log_level;
     t.log_level = .err;
     defer t.log_level = level;
-    try t.expectError(error.InvalidDomain, config.parse(&arena, t.io, "cfg", prefix ++ "x..test" ++ suffix));
+    try t.expectError(error.InvalidDomain, config.parse(t.allocator, &arena, t.io, "cfg", prefix ++ "x..test" ++ suffix));
 }
 
 test "domain queries cannot observe a half-built policy" {

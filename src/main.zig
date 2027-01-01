@@ -137,13 +137,14 @@ fn execute(init: std.process.Init, options: Cli.Options) !u8 {
     defer if (signal_fd >= 0) {
         _ = linux.close(signal_fd);
     };
+    const gpa = if (@import("builtin").mode == .debug) init.gpa else std.heap.c_allocator;
     const socket = init.environ_map.get("NOTIFY_SOCKET");
     var stopped = false;
     defer if (stopped) log.info("stopped", .{});
     var net: Network = undefined;
     var live = blk: {
         const bootstrap: Bootstrap = if (check) error.NoNameServer else std.Io.net.HostName.ResolvConf.init(init.io);
-        const gen = Live.load(init.io, init.gpa, options, null, bootstrap, stop_fd) catch |err| {
+        const gen = Live.load(init.io, gpa, options, null, bootstrap, stop_fd) catch |err| {
             if (err == error.Canceled and !check) return 0;
             log.err("{f}: {t}", .{ std.zig.fmtString(file), err });
             return 2;
@@ -156,13 +157,13 @@ fn execute(init: std.process.Init, options: Cli.Options) !u8 {
             return 0;
         }
         const g = gen.cfg.settings.gateway;
-        net = try Network.init(init.io, init.gpa, g.lan, g.wan, g.link_mode);
+        net = try Network.init(init.io, gpa, g.lan, g.wan, g.link_mode);
         errdefer net.deinit(init.io);
         break :blk try Live.prepare(&net, &net.ifaces, gen, null);
     };
     defer net.deinit(init.io);
     defer live.deinit();
-    var proxy = engwiz.Proxy.init(init.io, init.gpa, &net, live.gen);
+    var proxy = engwiz.Proxy.init(init.io, gpa, &net, live.gen);
     defer proxy.stop();
     try live.switchTo(&net, &proxy, null);
     {
@@ -263,7 +264,7 @@ const Live = struct {
         gen.cfg.settings.log_level = options.effective(gen.cfg.settings.log_level);
         if (old == null) logging.setLevel(gen.cfg.settings.log_level);
         if (options.command == .check) {
-            gen.cfg = try engwiz.config.compile(&gen.arena, io, path, &gen.cfg.settings, .{ .check = true });
+            gen.cfg = try engwiz.config.compile(gpa, gen.arena.allocator(), io, path, &gen.cfg.settings, .{ .check = true });
             return gen;
         }
         if (old) |prev| {

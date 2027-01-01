@@ -36,7 +36,7 @@ fn freeDownloads(inputs: *config.Inputs, gpa: std.mem.Allocator) void {
 pub fn bootstrap(io: Io, gen: *Generation, path: Text, conf: Bootstrap, stop_fd: i32) !void {
     var inputs: config.Inputs = .{};
     defer freeDownloads(&inputs, gen.gpa);
-    var plan = try config.Plan.init(&gen.arena, path, &gen.cfg.settings);
+    var plan = try config.Plan.init(gen.gpa, gen.arena.allocator(), path, &gen.cfg.settings);
     defer plan.deinit();
     try gen.resolve(io, conf, stop_fd);
     var elapsed: []i64 = &.{};
@@ -101,9 +101,9 @@ fn changed(io: Io, remote: config.Remote, body: ?Text) !bool {
 }
 
 fn validate(io: Io, gen: *const Generation, inputs: config.Inputs) !void {
-    var arena = std.heap.ArenaAllocator.init(gen.gpa);
+    var arena = std.heap.ArenaAllocator.init(gen.arena.child_allocator);
     defer arena.deinit();
-    var cfg = try config.compile(&arena, io, inputs.pending.keys()[0], &gen.cfg.settings, inputs);
+    var cfg = try config.compile(gen.gpa, arena.allocator(), io, inputs.pending.keys()[0], &gen.cfg.settings, inputs);
     cfg.deinit();
 }
 

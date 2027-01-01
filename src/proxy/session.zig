@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const EP = linux.EPOLL;
 const Io = std.Io;
@@ -34,7 +35,8 @@ pub const Generation = struct {
 
     pub fn create(gpa: Allocator, id: u64) !*Generation {
         const gen = try gpa.create(Generation);
-        gen.* = .{ .gpa = gpa, .id = id, .arena = .init(gpa), .cfg = undefined };
+        const backing = if (builtin.is_test or builtin.mode == .debug) gpa else std.heap.page_allocator;
+        gen.* = .{ .gpa = gpa, .id = id, .arena = .init(backing), .cfg = undefined };
         return gen;
     }
 
@@ -42,7 +44,7 @@ pub const Generation = struct {
         const gen = try Generation.create(gpa, id);
         errdefer gpa.destroy(gen);
         errdefer gen.arena.deinit();
-        gen.cfg = if (data) |json| try config.parse(&gen.arena, io, path, json) else try config.load(&gen.arena, io, path);
+        gen.cfg = if (data) |json| try config.parse(gpa, &gen.arena, io, path, json) else try config.load(gpa, &gen.arena, io, path);
         gen.enabled = gen.cfg.policy.usesProxy();
         return gen;
     }

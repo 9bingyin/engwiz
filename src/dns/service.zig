@@ -75,7 +75,7 @@ test "same action across a port rule, refresh and expiry" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    var cfg = try @import("../config/compile.zig").parse(&arena, t.io, "dns",
+    var cfg = try @import("../config/compile.zig").parse(t.allocator, &arena, t.io, "dns",
         \\{"gateway":{"lan":["lan"]},"sniffing":{"enable":true,"protocols":["tls"]},
         \\ "route":{"rules":["DOMAIN,a.test,direct","DOMAIN,b.test,direct","DST-PORT,443,block","MATCH,direct"]}}
     );
@@ -308,7 +308,7 @@ test "reload reprojects live names and retries a partial shadow update without c
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    var cfg = try @import("../config/compile.zig").parse(&arena, t.io, "dns",
+    var cfg = try @import("../config/compile.zig").parse(t.allocator, &arena, t.io, "dns",
         \\{"gateway":{"lan":["lan"]},"route":{"rules":["DOMAIN,a.test,block","MATCH,direct"]}}
     );
     defer cfg.deinit();

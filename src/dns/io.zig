@@ -352,7 +352,7 @@ test "reload duplicates a live listener, gates workers and handles disabled DNS"
     const controller: @import("../net/controller.zig") = undefined;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    var cfg = try config.parse(&arena, t.io, "dns",
+    var cfg = try config.parse(t.allocator, &arena, t.io, "dns",
         \\{"gateway":{"lan":["lan"]},"route":{"rules":["MATCH,direct"]}}
     );
     defer cfg.deinit();
@@ -764,7 +764,7 @@ test "reject precedes cache; UDP truncates but restores the aged binding and TCP
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    var cfg = try config.parse(&arena, t.io, "dns",
+    var cfg = try config.parse(t.allocator, &arena, t.io, "dns",
         \\{"gateway":{"lan":["lan"]},"route":{"rules":["MATCH,direct"]}}
     );
     defer cfg.deinit();
