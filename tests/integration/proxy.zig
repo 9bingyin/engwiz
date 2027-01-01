@@ -158,6 +158,28 @@ fn expectProxy(controller: *const Controller, fd: i32, dst: linux.sockaddr.in, p
     try std.testing.expectEqual(abi.Route{ .action = .proxy, .outbound = outbound }, route);
 }
 
+fn smallWrites(client: i32, server: i32) !void {
+    const micros = @import("daemon.zig").micros;
+    const first: [20]u8 = @splat('a');
+    const second: [20]u8 = @splat('b');
+    try network.noDelay(client);
+    try network.noDelay(server);
+    for ([_]i32{ client, server }, [_]i32{ server, client }) |tx, rx| {
+        var best: i64 = std.math.maxInt(i64);
+        for (0..3) |_| {
+            // Force separate proxy writes while the first segment awaits its delayed ACK.
+            try std.posix.setsockopt(rx, linux.IPPROTO.TCP, linux.TCP.QUICKACK, std.mem.asBytes(&@as(i32, 0)));
+            try it.writeBytes(tx, &first);
+            try it.expectBytes(rx, &first);
+            const start = try micros();
+            try it.writeBytes(tx, &second);
+            try it.expectBytes(rx, &second);
+            best = @min(best, try micros() - start);
+        }
+        if (best >= 20 * std.time.us_per_ms) return error.DelayedAckStall;
+    }
+}
+
 const Echo = struct {
     const dst: linux.sockaddr.in = .{ .addr = be(u32, 0xc0a80702), .port = be(u16, 8080) };
     const udp_dst: linux.sockaddr.in = .{ .addr = dst.addr, .port = be(u16, 8081) };
@@ -182,6 +204,7 @@ const Echo = struct {
         const key = it.flow(try it.source(tcp, linux.sockaddr.in), dst, linux.IPPROTO.TCP);
         try std.testing.expectEqual(abi.Route{ .action = action }, (try controller.lookup(key)).?);
         try it.expectBytes(server, http_a);
+        if (action == .proxy) try smallWrites(tcp, server);
         try it.halfClose(tcp, server);
     }
 
@@ -465,6 +488,7 @@ fn proxyIntegration(init: std.process.Init, client: network.Namespace, mode: Pro
         defer _ = linux.close(recovered);
         try it.writeBytes(recovered, "recovered");
         try it.expectBytes(queued, "recovered");
+        try smallWrites(queued, recovered);
         try v4.namedRelay(dst, &servers);
 
         const pending = try it.dial(linux.sockaddr.in{ .addr = be(u32, 0xcb007101), .port = be(u16, 8443) }, linux.SOCK.STREAM);

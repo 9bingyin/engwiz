@@ -277,7 +277,19 @@ pub fn stop(self: *Server) void {
 
 fn socket(address: IpAddress, transport: Transport) !i32 {
     const kind: u32 = if (transport == .tcp) linux.SOCK.STREAM else linux.SOCK.DGRAM;
-    return descriptor(linux.socket(Io.Threaded.posixAddressFamily(&address), kind | flags, 0));
+    const fd = try descriptor(linux.socket(Io.Threaded.posixAddressFamily(&address), kind | flags, 0));
+    errdefer _ = linux.close(fd);
+    if (transport == .tcp) try network.noDelay(fd);
+    return fd;
+}
+
+test "TCP_NODELAY on DNS sockets used for listeners and upstreams" {
+    const fd = try socket(.{ .ip4 = .loopback(0) }, .tcp);
+    defer _ = linux.close(fd);
+    var value: i32 = undefined;
+    var len: linux.socklen_t = @sizeOf(i32);
+    try errors.check(linux.getsockopt(fd, linux.IPPROTO.TCP, linux.TCP.NODELAY, std.mem.asBytes(&value), &len));
+    try std.testing.expectEqual(1, value);
 }
 
 fn listen(self: *Server, address: IpAddress, transport: Transport, previous: []const Listener) !void {

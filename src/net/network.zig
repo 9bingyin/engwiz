@@ -72,13 +72,20 @@ pub fn keepAlive(fd: i32) !void {
     try std.posix.setsockopt(fd, linux.SOL.SOCKET, linux.SO.KEEPALIVE, std.mem.asBytes(&@as(i32, 1)));
 }
 
+pub fn noDelay(fd: i32) !void {
+    try std.posix.setsockopt(fd, linux.IPPROTO.TCP, linux.TCP.NODELAY, std.mem.asBytes(&@as(i32, 1)));
+}
+
 pub fn connect(address: IpAddress, kind: u32) !i32 {
     var addr: Io.Threaded.PosixAddress = undefined;
     const len = Io.Threaded.addressToPosix(&address, &addr);
     const fd = try descriptor(linux.socket(addr.any.family, kind | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0));
     errdefer _ = linux.close(fd);
     try markBypass(fd);
-    if (kind == linux.SOCK.STREAM) try keepAlive(fd);
+    if (kind == linux.SOCK.STREAM) {
+        try keepAlive(fd);
+        try noDelay(fd);
+    }
     const rc = linux.connect(fd, &addr.any, len);
     if (kind != linux.SOCK.STREAM or linux.errno(rc) != .INPROGRESS) try errors.check(rc);
     return fd;
@@ -159,8 +166,35 @@ fn listener(slot: enum { tcp, udp }) !i32 {
     }
     const addr: linux.sockaddr.in6 = .{ .port = 0, .addr = @splat(0), .scope_id = 0, .flowinfo = 0 };
     try errors.check(linux.bind(sock, @ptrCast(&addr), @sizeOf(@TypeOf(addr))));
-    if (slot == .tcp) try errors.check(linux.listen(sock, std.math.maxInt(i32)));
+    if (slot == .tcp) {
+        try noDelay(sock);
+        try errors.check(linux.listen(sock, std.math.maxInt(i32)));
+    }
     return sock;
+}
+
+test "TCP_NODELAY on outgoing connections and accepted transparent sockets" {
+    // IP_TRANSPARENT and SO_MARK require CAP_NET_RAW or CAP_NET_ADMIN.
+    const server = listener(.tcp) catch |err| switch (err) {
+        error.PermissionDenied => return error.SkipZigTest,
+        else => return err,
+    };
+    defer _ = linux.close(server);
+    var addr: linux.sockaddr.in6 = undefined;
+    var len: linux.socklen_t = @sizeOf(@TypeOf(addr));
+    try errors.check(linux.getsockname(server, @ptrCast(&addr), &len));
+    const client = try connect(.{ .ip4 = .loopback(std.mem.bigToNative(u16, addr.port)) }, linux.SOCK.STREAM);
+    defer _ = linux.close(client);
+    var fds = [_]linux.pollfd{.{ .fd = server, .events = linux.POLL.IN }};
+    try std.testing.expectEqual(1, try std.posix.poll(&fds, 3000));
+    const accepted = try descriptor(linux.accept4(server, null, null, linux.SOCK.CLOEXEC));
+    defer _ = linux.close(accepted);
+    for ([_]i32{ client, accepted }) |fd| {
+        var value: i32 = undefined;
+        len = @sizeOf(i32);
+        try errors.check(linux.getsockopt(fd, linux.IPPROTO.TCP, linux.TCP.NODELAY, std.mem.asBytes(&value), &len));
+        try std.testing.expectEqual(1, value);
+    }
 }
 
 pub const LinkMode = enum { auto, veth };
