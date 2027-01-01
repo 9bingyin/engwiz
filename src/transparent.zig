@@ -194,7 +194,7 @@ pub const Pool = struct {
         const fd = try self.socketFor(dst, now_ms);
         var peer: Io.Threaded.PosixAddress = undefined;
         const len = Io.Threaded.addressToPosix(&endpoint(flow.src, flow.version, flow.sport), &peer);
-        const vec = [_]std.posix.iovec_const{.{ .base = payload.ptr, .len = payload.len }};
+        const vec = [_]std.posix.iovec_const{.{ .base = if (payload.len == 0) "" else payload.ptr, .len = payload.len }};
         return network.sendDatagram(fd, &.{
             .name = &peer.any,
             .namelen = len,

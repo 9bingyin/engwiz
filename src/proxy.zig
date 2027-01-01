@@ -1202,7 +1202,8 @@ fn sendDatagram(self: *Proxy, s: *const Session, data: []const u8) !void {
     var header: [socks.max_udp_header]u8 = undefined;
     const size = if (s.outbound == 0) 0 else try socks.udpHeader(&header, s.target);
     const vec = [_]std.posix.iovec_const{ .{ .base = &header, .len = size }, .{ .base = data.ptr, .len = data.len } };
-    const msg: linux.msghdr_const = .{ .name = null, .namelen = 0, .iov = &vec, .iovlen = vec.len, .control = null, .controllen = 0, .flags = 0 };
+    // Avoid passing an unmapped zero-length slice pointer (e.g. from gpa.dupe(u8, "")) to sendmsg.
+    const msg: linux.msghdr_const = .{ .name = null, .namelen = 0, .iov = &vec, .iovlen = if (data.len == 0) 1 else 2, .control = null, .controllen = 0, .flags = 0 };
     network.sendDatagram(s.front.fd, &msg, size + data.len) catch |err| try self.datagramError(err);
 }
 
@@ -1217,7 +1218,8 @@ fn datagramError(self: *Proxy, err: anyerror) !void {
 fn reply(self: *Proxy, s: *Session, packet: *Datagram) !void {
     const n = linux.recvfrom(s.front.fd, packet, packet.len, linux.MSG.TRUNC, null, null);
     if (retry(n)) return;
-    try errors.check(n);
+    // Asynchronous ICMP Fragmentation Needed / Packet Too Big delivers EMSGSIZE on a connected UDP socket.
+    errors.check(n) catch |err| return self.datagramError(err);
     if (n > packet.len) return;
     var data: []const u8 = packet[0..n];
     if (s.outbound != 0) {

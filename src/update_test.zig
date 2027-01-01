@@ -1,12 +1,12 @@
 const std = @import("std");
 const linux = std.os.linux;
 const t = std.testing;
-const it = @import("root");
+const it = @import("integration_support.zig");
 const network = @import("network.zig");
 const check = @import("errors.zig").check;
-const reload = @import("reload_test.zig");
-const Stream = reload.Stream;
-const addr = reload.addr;
+const service = @import("daemon_test.zig");
+const Stream = service.Stream;
+const addr = service.addr;
 const cwd = std.Io.Dir.cwd();
 const dir = "/tmp/engwiz-update";
 const config = dir ++ "/config.json";
@@ -118,7 +118,7 @@ fn routes(a: it.Socks, b: it.Socks) !void {
     (try Stream.proxy(addr(primary + 1, 8083), b, null, "ipcidr")).close();
 }
 
-fn refresh(daemon: reload.Daemon, origin: Origin, a: it.Socks, b: it.Socks) !void {
+fn refresh(daemon: service.Daemon, origin: Origin, a: it.Socks, b: it.Socks) !void {
     // The origin cannot finish the stale request until READY and the old routes work.
     const geo_request = try origin.request('i');
     try expectCache(daemon.io, old, files[0].data);
@@ -133,7 +133,7 @@ fn refresh(daemon: reload.Daemon, origin: Origin, a: it.Socks, b: it.Socks) !voi
 
     const geo = try Stream.proxy(addr(primary, 8083), a, null, "changing GeoIP");
     defer geo.close();
-    const start = try reload.micros();
+    const start = try service.micros();
     try Origin.reply(geo_request, false, new_ip);
     var request = try origin.request('m');
     try Origin.reply(request, false, updated);
@@ -167,7 +167,7 @@ fn refresh(daemon: reload.Daemon, origin: Origin, a: it.Socks, b: it.Socks) !voi
         try added.exchange();
         (try domain("n.test", a)).close();
     }
-    const recovery = try reload.micros();
+    const recovery = try service.micros();
     try Origin.reply(request, false, old);
     try daemon.expectReload(recovery);
     try expectCache(daemon.io, old, new_ip);
@@ -183,7 +183,7 @@ fn refresh(daemon: reload.Daemon, origin: Origin, a: it.Socks, b: it.Socks) !voi
     var newer = settings.*;
     try t.expectEqual(1, std.mem.replace(u8, settings, "http://rules.test/m", "http://rules.test/n", &newer));
     try cwd.writeFile(daemon.io, .{ .sub_path = config, .data = &newer });
-    const hup = try reload.micros();
+    const hup = try service.micros();
     try check(linux.kill(daemon.pid, .HUP));
     try daemon.expectReload(hup);
     try it.eof(stalled);
@@ -197,23 +197,17 @@ fn alias(io: std.Io) !void {
 
 pub fn run(init: std.process.Init) !void {
     const io = init.io;
-    try check(linux.unshare(linux.CLONE.NEWNET));
-    const peer = try network.Namespace.init();
+    const peer = try it.topology(io, "uplink", "9");
     defer peer.deinit();
-    try it.topology(io, peer, "uplink", "9");
     try peer.withNetns(io, alias);
     const a = try it.Socks.init(addr(loopback, 1080), false);
     defer a.deinit();
     const b = try it.Socks.init(addr(loopback, 1081), false);
     defer b.deinit();
 
-    try cwd.createDirPath(io, "/tmp");
     try cwd.createDir(io, dir, .default_dir);
-    defer cwd.deleteTree(io, dir) catch {};
     try cwd.writeFile(io, .{ .sub_path = config, .data = settings });
-    var socket: linux.sockaddr.un = .{ .path = @splat(0) };
-    @memcpy(socket.path[0..notify.len], notify);
-    const fd = try it.bound(socket, linux.SOCK.DGRAM);
+    const fd = try service.notifySocket(notify);
     defer _ = linux.close(fd);
     const origin: Origin = .{ .http = try it.bound(addr(loopback, 18080), linux.SOCK.STREAM), .socks = try it.Socks.init(addr(loopback, 11080), false) };
     defer origin.socks.deinit();
@@ -221,7 +215,7 @@ pub fn run(init: std.process.Init) !void {
 
     // A blocked bootstrap must not delay shutdown until the HTTP deadline.
     {
-        var child = try reload.launch(init, config, notify);
+        var child = try service.launch(init, config, notify);
         defer child.kill(io);
         const stalled = try origin.request('i');
         defer _ = linux.close(stalled);
@@ -232,13 +226,14 @@ pub fn run(init: std.process.Init) !void {
     }
 
     for ([_]bool{ true, false }) |cold| {
+        errdefer std.log.err("update: {s}", .{if (cold) "cold start" else "stale cache"});
         if (!cold) {
             for ([_][]const u8{ cache ++ "names.mrs", cache ++ "ip.dat" }) |path|
                 try cwd.setTimestamps(io, path, .{ .modify_timestamp = .{ .new = .fromNanoseconds(0) } });
         }
-        var child = try reload.launch(init, config, notify);
+        var child = try service.launch(init, config, notify);
         defer child.kill(io);
-        const daemon: reload.Daemon = .{ .io = io, .pid = child.id.?, .fd = fd };
+        const daemon: service.Daemon = .{ .io = io, .pid = child.id.?, .fd = fd, .config = config };
         const pidfd = try network.descriptor(linux.pidfd_open(daemon.pid, 0));
         defer _ = linux.close(pidfd);
         if (cold) try origin.cold() else try it.readable(fd);
@@ -250,7 +245,7 @@ pub fn run(init: std.process.Init) !void {
         } else {
             try refresh(daemon, origin, a, b);
             try cwd.deleteFile(io, files[0].path);
-            const hup = try reload.micros();
+            const hup = try service.micros();
             try check(linux.kill(daemon.pid, .HUP));
             try daemon.expectReloading(hup);
             const stalled = try origin.request('i');

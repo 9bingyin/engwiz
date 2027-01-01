@@ -112,7 +112,9 @@ test "TLS compression, duplicate extensions and TLS 1.3 extension requirements" 
     try check(sniff.clientHello(body[0..39] ++ multiple), .tls, null);
     try t.expect(sniff.clientHello(body[0..39] ++ "\x01\x01") == .not_applicable);
     const unknown = "\xff\xff\x00\x00";
+    const ech_outer = "\xfe\x0d\x00\x04\x00\x02\x00\x00"; // RFC 9849 outer ECH extension
     try check(sniff.clientHello(tls13_prefix ++ vector(u16, auth ++ versions ++ unknown)), .tls, null);
+    try check(sniff.clientHello(tls13_prefix ++ vector(u16, sni ++ auth ++ versions ++ ech_outer)), .tls, "example.org");
     inline for (.{
         sni ++ sni,
         unknown ++ sni ++ unknown,
@@ -137,6 +139,55 @@ test "TLS compression, duplicate extensions and TLS 1.3 extension requirements" 
     const ext13 = vector(u16, auth ++ versions);
     try t.expect(sniff.clientHello("\x03\x02" ++ tls13_prefix[2..] ++ ext13) == .not_applicable);
     try t.expect(sniff.clientHello(tls13_prefix[0 .. tls13_prefix.len - 2] ++ multiple ++ ext13) == .not_applicable);
+}
+
+test "Telegram iOS ML-KEM768+GREASE Fake-TLS, Cloudflare RFC 9849 ECH, IP/no-SNI and QUIC ECH" {
+    // Realistic post-quantum X25519MLKEM768 (0x11ec) key_share (~1263B) + GREASE + RFC 9849 ECH outer (0xfe0d).
+    const mlkem_share = "\x00\x33" ++ vector(u16, vector(u16, "\x4a\x4a\x00\x01\x00" ++ "\x11\xec" ++ vector(u16, &@as([1216]u8, @splat(0x55))) ++ "\x00\x1d" ++ vector(u16, &@as([32]u8, @splat(0x33)))));
+    const pq_groups = "\x00\x0a" ++ vector(u16, vector(u16, "\x4a\x4a\x11\xec\x00\x1d\x00\x17"));
+    const grease_versions = "\x00\x2b" ++ vector(u16, vector(u8, "\x6a\x6a\x03\x04\x03\x03"));
+    const grease_ext1 = "\x0a\x0a\x00\x00";
+    const grease_ext2 = "\x2a\x2a\x00\x01\x00";
+    const padding = "\x00\x15" ++ vector(u16, &@as([64]u8, @splat(0)));
+    const tg_sni = "\x00\x00" ++ vector(u16, vector(u16, "\x00" ++ vector(u16, "www.google.com")));
+    const tg_body = tls13_prefix[0..34] ++ "\x20" ++ zeros[0..32] ++ tls13_prefix[35..] ++
+        vector(u16, grease_ext1 ++ tg_sni ++ pq_groups ++ signatures ++ mlkem_share ++ grease_versions ++ grease_ext2 ++ padding);
+    try check(sniff.clientHello(tg_body), .tls, "www.google.com");
+
+    // Multi-record split of the >1500B Telegram Fake-TLS ClientHello.
+    const tg_hs = "\x01" ++ vector(u24, tg_body);
+    const tg_split = "\x16\x03\x01" ++ vector(u16, tg_hs[0..60]) ++ "\x16\x03\x03" ++ vector(u16, tg_hs[60..900]) ++ "\x16\x03\x03" ++ vector(u16, tg_hs[900..]);
+    try positive(.tls, tcp, tg_split, "www.google.com");
+
+    // RFC 9849 §5.1 Cloudflare ECH ClientHelloOuter (0xfe0d type=0 outer, kdf=1, aead=1, enc=32B, payload=256B).
+    const ech_sni = "\x00\x00" ++ vector(u16, vector(u16, "\x00" ++ vector(u16, "cloudflare-ech.com")));
+    const ech_ext = "\xfe\x0d" ++ vector(u16, "\x00\x00\x01\x00\x01\x42" ++ vector(u16, &@as([32]u8, @splat(0x77))) ++ vector(u16, &@as([256]u8, @splat(0x88))));
+    const psk_modes = "\x00\x2d\x00\x02\x01\x00";
+    const psk = "\x00\x29" ++ vector(u16, "\x00\x07\x00\x01a" ++ zeros[0..4] ++ "\x00\x21\x20" ++ zeros[0..32]);
+    const ech_outer = tls13_prefix ++ vector(u16, ech_sni ++ pq_groups ++ signatures ++ mlkem_share ++ versions ++ ech_ext ++ psk_modes ++ psk);
+    try check(sniff.clientHello(ech_outer), .tls, "cloudflare-ech.com");
+    // RFC 8446 §4.2.11: ECH extension placed after pre_shared_key must be rejected.
+    const ech_after_psk = tls13_prefix ++ vector(u16, ech_sni ++ pq_groups ++ signatures ++ mlkem_share ++ versions ++ psk_modes ++ psk ++ ech_ext);
+    try t.expect(sniff.clientHello(ech_after_psk) == .not_applicable);
+
+    // IP literal in SNI (RFC 6066 forbids it) and ClientHello without SNI: valid TLS, null domain.
+    const ip_sni = "\x00\x00" ++ vector(u16, vector(u16, "\x00" ++ vector(u16, "149.154.167.50")));
+    try check(sniff.clientHello(tls13_prefix ++ vector(u16, ip_sni ++ auth ++ versions)), .tls, null);
+    try check(sniff.clientHello(tls13_prefix ++ vector(u16, auth ++ versions)), .tls, null);
+
+    // QUIC v1 & v2 Initial carrying >1600B ML-KEM768 + ECH + GREASE version across 2 out-of-order packets.
+    const packet = @import("quic.zig").testing.packet;
+    const quic_grease_ver = "\x00\x2b" ++ vector(u16, vector(u8, "\x2a\x2a\x03\x04"));
+    const q_ech_body = tls13_prefix ++ vector(u16, ech_sni ++ pq_groups ++ signatures ++ mlkem_share ++ quic_grease_ver ++ ech_ext ++ quic_params);
+    const q_ech_hs = "\x01" ++ vector(u24, q_ech_body);
+    try t.expect(q_ech_hs.len > 1500);
+    const entries = &[_]sniff.Entry{.{ .protocol = .quic }};
+    for ([_]u32{ 1, 0x6b3343cf }) |version| {
+        var engine: sniff.Engine = .{};
+        var buf: [1200]u8 = undefined;
+        try t.expect(engine.feed(entries, udp, 443, packet(&buf, version, 1, 900, q_ech_hs[900..])) == .need_more);
+        try check(engine.feed(entries, udp, 443, packet(&buf, version, 0, 0, q_ech_hs[0..900])), .quic, "cloudflare-ech.com");
+    }
 }
 
 test "QUIC v1 and v2 Initial authentication and reverse order CRYPTO to SNI" {
@@ -262,6 +313,7 @@ test "HTTP request line, unique Host and authority validation" {
     try negative(.http, tcp, request ++ "\r\n");
     try negative(.http, tcp, "GET  HTTP/1.1\r\nHost: a\r\n\r\n");
     try negative(.http, tcp, "GET / HTTP/2.0\r\nHost: a\r\n\r\n");
+    try negative(.http, tcp, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"); // RFC 9113 cleartext preface
 }
 
 test "HTTP target authority overrides Host even for IP literals" {

@@ -367,6 +367,20 @@ test "mrs IPv6 full space and invalid intervals" {
     try t.expectError(error.InvalidMrs, mrs.body(t.allocator, .ipcidr, data, &sink));
 }
 
+test "digit-leading domains parse and match in yaml rule sets (dae #602)" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var sink: TestSink = .{ .arena = arena.allocator() };
+    defer sink.policy.deinit();
+    try parse(t.allocator, .domain, .yaml, "payload:\n  - 163.com\n  - +.360.test\n", 1024, &sink);
+    try sink.policy.finish(arena.allocator());
+    try t.expectEqual(2, sink.count);
+    for ([_]Text{ "163.com", "360.test", "a.360.test" }) |host|
+        try t.expect((try sink.policy.domainHits(host)).skip);
+    for ([_]Text{ "a.163.com", "not360.test" }) |host|
+        try t.expect(!(try sink.policy.domainHits(host)).skip);
+}
+
 test "fuzz mrs" {
     var domains = std.Io.Writer.Allocating.init(t.allocator);
     defer domains.deinit();

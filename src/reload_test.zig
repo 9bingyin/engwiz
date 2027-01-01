@@ -1,10 +1,13 @@
 const std = @import("std");
 const linux = std.os.linux;
 const t = std.testing;
-const it = @import("root");
+const it = @import("integration_support.zig");
+const service = @import("daemon_test.zig");
+const Daemon = service.Daemon;
+const Stream = service.Stream;
+const addr = service.addr;
 const network = @import("network.zig");
 const check = @import("errors.zig").check;
-const be = std.mem.nativeToBig;
 const cwd = std.Io.Dir.cwd();
 const config = "/tmp/engwiz-reload.json";
 const geo = "/tmp/engwiz-reload.dat";
@@ -34,63 +37,6 @@ const updated = gateway ++ outbounds ++ dns ++ rules ++
     \\"DOMAIN,y.test,direct","GEOSITE,TEST,moving","DST-PORT,8080,direct","GEOIP,TEST,fixed","MATCH,direct"]}}
 ;
 
-pub fn micros() !i64 {
-    var now: linux.timespec = undefined;
-    try check(linux.clock_gettime(.MONOTONIC, &now));
-    return now.sec * std.time.us_per_s + @divTrunc(now.nsec, std.time.ns_per_us);
-}
-
-pub const Daemon = struct {
-    io: std.Io,
-    pid: linux.pid_t,
-    fd: i32,
-
-    fn message(self: Daemon, buf: []u8) ![]const u8 {
-        var fds = [_]linux.pollfd{.{ .fd = self.fd, .events = linux.POLL.IN }};
-        if (try std.posix.poll(&fds, 10000) == 0) return error.NotifyTimeout;
-        const n = linux.read(self.fd, buf.ptr, buf.len);
-        try check(n);
-        return buf[0..n];
-    }
-
-    pub fn expect(self: Daemon, value: []const u8) !void {
-        var buf: [128]u8 = undefined;
-        try t.expectEqualStrings(value, try self.message(&buf));
-    }
-
-    fn reload(self: Daemon, data: []const u8) !void {
-        try cwd.writeFile(self.io, .{ .sub_path = config, .data = data });
-        const start = try micros();
-        try check(linux.kill(self.pid, .HUP));
-        try self.expectReload(start);
-    }
-
-    pub fn stop(self: Daemon, child: *std.process.Child, pidfd: i32) !void {
-        try check(linux.kill(self.pid, .TERM));
-        try self.expect("STOPPING=1");
-        try it.readable(pidfd);
-        try t.expect((try child.wait(self.io)).success());
-    }
-
-    pub fn expectReload(self: Daemon, start: i64) !void {
-        try self.expectReloading(start);
-        try self.expect("READY=1");
-    }
-
-    pub fn expectReloading(self: Daemon, start: i64) !void {
-        var buf: [128]u8 = undefined;
-        const msg = try self.message(&buf);
-        const prefix = "RELOADING=1\nMONOTONIC_USEC=";
-        try t.expect(std.mem.startsWith(u8, msg, prefix));
-        const stamp = try std.fmt.parseInt(i64, msg[prefix.len..], 10);
-        try t.expect(start <= stamp and stamp <= try micros());
-    }
-};
-
-pub fn addr(ip: u32, port: u16) linux.sockaddr.in {
-    return .{ .addr = be(u32, ip), .port = be(u16, port) };
-}
-
 const primary = 0xc0a80902;
 const extra = 0xc0a80602;
 const loopback = 0x7f000001;
@@ -113,44 +59,6 @@ const Peer = struct {
         _ = linux.close(self.tcp);
         _ = linux.close(self.udp);
         _ = linux.close(self.geo_tcp);
-    }
-};
-
-pub const Stream = struct {
-    client: i32,
-    server: i32,
-
-    fn direct(to: linux.sockaddr.in, listener: i32) !Stream {
-        const client = try it.dial(to, linux.SOCK.STREAM);
-        errdefer _ = linux.close(client);
-        return .{ .client = client, .server = try it.accept(listener) };
-    }
-
-    pub fn proxy(to: linux.sockaddr.in, socks: it.Socks, comptime domain: ?[]const u8, payload: []const u8) !Stream {
-        const client = try it.dial(to, linux.SOCK.STREAM);
-        errdefer _ = linux.close(client);
-        try it.writeBytes(client, payload);
-        const host = if (domain) |name|
-            [_]u8{ 3, name.len } ++ name[0..name.len].*
-        else
-            [_]u8{1} ++ @as([4]u8, @bitCast(to.addr));
-        const target = host ++ @as([2]u8, @bitCast(to.port));
-        const server = try socks.handshake(&target);
-        errdefer _ = linux.close(server);
-        try it.expectBytes(server, payload);
-        return .{ .client = client, .server = server };
-    }
-
-    pub fn exchange(self: Stream) !void {
-        try it.writeBytes(self.client, "ping");
-        try it.expectBytes(self.server, "ping");
-        try it.writeBytes(self.server, "pong");
-        try it.expectBytes(self.client, "pong");
-    }
-
-    pub fn close(self: Stream) void {
-        _ = linux.close(self.client);
-        _ = linux.close(self.server);
     }
 };
 
@@ -353,22 +261,12 @@ fn reuseTuple(daemon: Daemon, peer: Peer, fixed: ?it.Socks) !void {
     try stream.exchange();
 }
 
-pub fn launch(init: std.process.Init, file: []const u8, socket_path: []const u8) !std.process.Child {
-    var env = try init.environ_map.clone(init.gpa);
-    defer env.deinit();
-    try env.put("NOTIFY_SOCKET", socket_path);
-    return std.process.spawn(init.io, .{ .argv = &.{ "/bin/engwiz", "-c", file }, .environ_map = &env });
-}
-
 pub fn run(init: std.process.Init) !void {
     const io = init.io;
-    try check(linux.unshare(linux.CLONE.NEWNET));
-    const first = try network.Namespace.init();
+    const first = try it.topology(io, "uplink", "9");
     defer first.deinit();
-    const second = try network.Namespace.init();
+    const second = try it.topology(io, "extra", "6");
     defer second.deinit();
-    try it.topology(io, first, "uplink", "9");
-    try it.topology(io, second, "extra", "6");
     const Alias = struct {
         fn add(ctx: std.Io) !void {
             try it.ip(ctx, &.{ "ip", "addr", "add", "192.168.9.3/24", "dev", "client" });
@@ -385,25 +283,17 @@ pub fn run(init: std.process.Init) !void {
     const moving = try it.Socks.init(addr(loopback, 1082), false);
     defer moving.deinit();
 
-    try cwd.createDirPath(io, "/tmp");
-    const fd = try it.socket(linux.AF.UNIX, linux.SOCK.DGRAM);
+    const fd = try service.notifySocket(notify);
     defer _ = linux.close(fd);
-    var socket: linux.sockaddr.un = .{ .path = @splat(0) };
-    @memcpy(socket.path[0..notify.len], notify);
-    try check(linux.bind(fd, @ptrCast(&socket), @sizeOf(linux.sockaddr.un)));
-    defer cwd.deleteFile(io, notify) catch {};
     // GeoIPList with one TEST group and a single IPv4 /32.
     const group = "\x0a\x10\x0a\x04TEST\x12\x08\x0a\x04\xc0\xa8";
     try cwd.writeFile(io, .{ .sub_path = geo, .data = group ++ "\x09\x02\x10\x20" });
-    defer cwd.deleteFile(io, geo) catch {};
     const group_site = "\x0a\x12\x0a\x04TEST\x12\x0a\x08\x03\x12\x06";
     try cwd.writeFile(io, .{ .sub_path = site, .data = group_site ++ "z.test" });
-    defer cwd.deleteFile(io, site) catch {};
     try cwd.writeFile(io, .{ .sub_path = config, .data = initial });
-    defer cwd.deleteFile(io, config) catch {};
-    var child = try launch(init, config, notify);
+    var child = try service.launch(init, config, notify);
     defer child.kill(io);
-    const daemon: Daemon = .{ .io = io, .pid = child.id.?, .fd = fd };
+    const daemon: Daemon = .{ .io = io, .pid = child.id.?, .fd = fd, .config = config };
     const pidfd = try network.descriptor(linux.pidfd_open(daemon.pid, 0));
     defer _ = linux.close(pidfd);
     try daemon.expect("READY=1");

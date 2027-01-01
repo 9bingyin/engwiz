@@ -10,65 +10,26 @@ const expect = std.testing.expect;
 const be = std.mem.nativeToBig;
 pub const engwiz_integration = true;
 
-pub fn ip(io: std.Io, args: []const []const u8) !void {
-    var child = try std.process.spawn(io, .{ .argv = args });
-    defer child.kill(io);
-    if (!(try child.wait(io)).success()) return error.TestTopology;
-}
-
-pub fn topology(io: std.Io, client: network.Namespace, comptime name: network.Interface, comptime subnet: []const u8) !void {
-    const Client = struct {
-        fn configure(ctx: std.Io) !void {
-            try ip(ctx, &.{ "ip", "link", "set", "client", "address", "02:00:00:00:0" ++ subnet ++ ":02" });
-            try ip(ctx, &.{ "ip", "link", "set", "client", "up" });
-            try ip(ctx, &.{ "ip", "addr", "add", "192.168." ++ subnet ++ ".2/24", "dev", "client" });
-            try ip(ctx, &.{ "ip", "addr", "add", "2001:db8:" ++ subnet ++ "::2/64", "dev", "client", "nodad" });
-            try ip(ctx, &.{ "ip", "route", "add", "default", "via", "192.168." ++ subnet ++ ".1" });
-            try ip(ctx, &.{ "ip", "-6", "route", "add", "default", "via", "2001:db8:" ++ subnet ++ "::1" });
-        }
-    };
-    var buf: [64]u8 = undefined;
-    const target = try std.mem.print(&buf, "/proc/{d}/fd/{d}", .{ linux.getpid(), client.fd });
-    try ip(io, &.{ "ip", "link", "set", "lo", "up" });
-    try ip(io, &.{ "ip", "link", "add", name, "type", "veth", "peer", "name", "client", "netns", target });
-    try ip(io, &.{ "ip", "link", "set", name, "address", "02:00:00:00:0" ++ subnet ++ ":01", "up" });
-    try ip(io, &.{ "ip", "addr", "add", "192.168." ++ subnet ++ ".1/24", "dev", name });
-    try ip(io, &.{ "ip", "addr", "add", "2001:db8:" ++ subnet ++ "::1/64", "dev", name, "nodad" });
-    try client.withNetns(io, Client.configure);
-}
+const it = @import("integration_support.zig");
+const dns_request = it.dns_request;
 
 fn setupWan(io: std.Io, ethernet: bool) !void {
     if (ethernet) {
-        try ip(io, &.{ "ip", "link", "add", "wan", "type", "dummy" });
+        try it.ip(io, &.{ "ip", "link", "add", "wan", "type", "dummy" });
     } else {
-        try ip(io, &.{ "ip", "link", "add", "wan", "type", "gre", "local", "192.168.7.1", "remote", "192.168.7.2" });
+        try it.ip(io, &.{ "ip", "link", "add", "wan", "type", "gre", "local", "192.168.7.1", "remote", "192.168.7.2" });
     }
-    try ip(io, &.{ "ip", "link", "set", "wan", "up" });
-    try ip(io, &.{ "ip", "addr", "add", "192.0.2.10/24", "dev", "wan" });
-    try ip(io, &.{ "ip", "addr", "add", "2001:db8::10/64", "dev", "wan", "nodad" });
+    try it.ip(io, &.{ "ip", "link", "set", "wan", "up" });
+    try it.ip(io, &.{ "ip", "addr", "add", "192.0.2.10/24", "dev", "wan" });
+    try it.ip(io, &.{ "ip", "addr", "add", "2001:db8::10/64", "dev", "wan", "nodad" });
     for ([_][]const u8{ "-4", "-6" }, [_][]const u8{ "192.0.2.1", "2001:db8::1" }) |family, gw| {
         if (ethernet) {
-            try ip(io, &.{ "ip", family, "neigh", "add", gw, "lladdr", "02:01:02:03:04:05", "nud", "permanent", "dev", "wan" });
-            try ip(io, &.{ "ip", family, "route", "add", "default", "via", gw, "dev", "wan" });
+            try it.ip(io, &.{ "ip", family, "neigh", "add", gw, "lladdr", "02:01:02:03:04:05", "nud", "permanent", "dev", "wan" });
+            try it.ip(io, &.{ "ip", family, "route", "add", "default", "via", gw, "dev", "wan" });
         } else {
-            try ip(io, &.{ "ip", family, "route", "add", "default", "dev", "wan" });
+            try it.ip(io, &.{ "ip", family, "route", "add", "default", "dev", "wan" });
         }
     }
-}
-
-pub fn socket(family: u32, kind: u32) !i32 {
-    const fd = linux.socket(family, kind | linux.SOCK.CLOEXEC, 0);
-    try check(fd);
-    const sock: i32 = @intCast(fd);
-    errdefer _ = linux.close(sock);
-    const timeout: linux.timeval = .{ .sec = 3, .usec = 0 };
-    try std.posix.setsockopt(sock, linux.SOL.SOCKET, linux.SO.SNDTIMEO, std.mem.asBytes(&timeout));
-    return sock;
-}
-
-pub fn readable(fd: i32) !void {
-    var fds = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN }};
-    if (try std.posix.poll(&fds, 3000) == 0) return error.ReceiveTimeout;
 }
 
 fn send(fd: i32) !void {
@@ -78,31 +39,11 @@ fn send(fd: i32) !void {
 }
 
 fn receive(fd: i32) !void {
-    try readable(fd);
+    try it.readable(fd);
     var byte: [1]u8 = undefined;
     const n = linux.read(fd, &byte, 1);
     try check(n);
     try expect(n == 1 and byte[0] == 'x');
-}
-
-fn bulkTcp(tx: i32, rx: i32) !void {
-    const data: [128 * 1024]u8 = @splat(0x5a);
-    var buf: [16384]u8 = undefined;
-    var sent: usize = 0;
-    while (sent < data.len) {
-        const n = linux.write(tx, data[sent..].ptr, data.len - sent);
-        try check(n);
-        try expect(n != 0);
-        sent += n;
-        var remaining = n;
-        while (remaining != 0) {
-            try readable(rx);
-            const count = linux.read(rx, &buf, @min(buf.len, remaining));
-            try check(count);
-            try expect(count != 0 and std.mem.allEqual(u8, buf[0..count], 0x5a));
-            remaining -= count;
-        }
-    }
 }
 
 fn segmentedUdp(tx: i32, rx: i32) !void {
@@ -113,7 +54,7 @@ fn segmentedUdp(tx: i32, rx: i32) !void {
     try check(n);
     try expect(n == payload.len);
     for (0..8) |_| {
-        try readable(rx);
+        try it.readable(rx);
         var buf: [segment + 1]u8 = undefined;
         const count = linux.read(rx, &buf, buf.len);
         try check(count);
@@ -130,13 +71,6 @@ fn address(addr: anytype) abi.Ip {
     var result: abi.Ip = .{ .bytes = @splat(0) };
     result.bytes[0..@sizeOf(@TypeOf(addr.addr))].* = @bitCast(addr.addr);
     return result;
-}
-
-pub fn source(fd: i32, comptime T: type) !T {
-    var addr: T = undefined;
-    var len: linux.socklen_t = @sizeOf(T);
-    try check(linux.getsockname(fd, @ptrCast(&addr), &len));
-    return addr;
 }
 
 fn flow(src: anytype, dst: @TypeOf(src), protocol: u8) abi.Flow {
@@ -169,15 +103,11 @@ const Gateway = struct {
 
     fn exchange(self: Gateway, dst: anytype) !void {
         const T = @TypeOf(dst);
-        const tcp = try socket(dst.family, linux.SOCK.STREAM);
+        const tcp = try it.dial(dst, linux.SOCK.STREAM);
         defer _ = linux.close(tcp);
-        try check(linux.connect(tcp, &dst, @sizeOf(T)));
-        try readable(self.net.tcp);
-        const accepted = linux.accept(self.net.tcp, null, null);
-        try check(accepted);
-        const server: i32 = @intCast(accepted);
+        const server = try it.accept(self.net.tcp);
         defer _ = linux.close(server);
-        const key = flow(try source(tcp, T), dst, linux.IPPROTO.TCP);
+        const key = flow(try it.source(tcp, T), dst, linux.IPPROTO.TCP);
         try self.checkPath(key);
         const proxy = (try self.controller.lookup(key)).?;
         try expect(proxy.action == .proxy and proxy.outbound == 1);
@@ -195,10 +125,10 @@ const Gateway = struct {
         }
 
         try setAction(self.controller, service.bits, proxy);
-        try bulkTcp(tcp, server);
-        try bulkTcp(server, tcp);
+        try it.bulkTcp(tcp, server);
+        try it.bulkTcp(server, tcp);
 
-        const udp = try socket(dst.family, linux.SOCK.DGRAM);
+        const udp = try it.socket(dst.family, linux.SOCK.DGRAM);
         defer _ = linux.close(udp);
         if (dst.family == linux.AF.INET6)
             try std.posix.setsockopt(udp, linux.SOL.IPV6, linux.IPV6.DSTOPTS, &.{ 0, 0, 0, 0, 0, 0, 0, 0 });
@@ -207,7 +137,7 @@ const Gateway = struct {
             from: T,
             to: T,
             fn reply(ctx: @This()) !void {
-                const fd = try socket(ctx.from.family, linux.SOCK.DGRAM);
+                const fd = try it.socket(ctx.from.family, linux.SOCK.DGRAM);
                 defer _ = linux.close(fd);
                 try std.posix.setsockopt(fd, linux.SOL.IP, linux.IP.TRANSPARENT, std.mem.asBytes(&@as(i32, 1)));
                 try check(linux.bind(fd, @ptrCast(&ctx.from), @sizeOf(T)));
@@ -215,7 +145,7 @@ const Gateway = struct {
                 try send(fd);
             }
         };
-        const reply: Reply = .{ .from = dst, .to = try source(udp, T) };
+        const reply: Reply = .{ .from = dst, .to = try it.source(udp, T) };
         const udp_key = flow(reply.to, dst, linux.IPPROTO.UDP);
         for (0..2) |i| {
             try send(udp);
@@ -277,6 +207,20 @@ fn policy(controller: *Controller, rules: *const Policy, io: std.Io, wan: ?u32) 
     };
     try verdict(controller, &frame, c.TCX_NEXT, .{ .mark = 7, .expected_mark = 7 });
     try verdict(controller, frame[0..40], c.TCX_DROP, .{});
+    // honk #710: malformed short IP tot_len (< IHL*4), short UDP len (< 8), and truncated TCP SYN must drop.
+    var malformed = frame;
+    malformed[17] = 12; // IP tot_len < 20-byte IPv4 header
+    try verdict(controller, &malformed, c.TCX_DROP, .{});
+    malformed[17] = 28;
+    malformed[39] = 4; // UDP len < 8-byte UDP header
+    try verdict(controller, &malformed, c.TCX_DROP, .{});
+    malformed[23] = linux.IPPROTO.TCP; // 28-byte IPv4 packet cannot hold a 20-byte TCP header
+    try verdict(controller, &malformed, c.TCX_DROP, .{});
+    // honk #710: unicast .255 destination (e.g. inside a /23) must not be treated as broadcast.
+    var unicast255 = frame;
+    unicast255[33] = 255; // 203.0.113.255
+    unicast255[36..38].* = .{ 0x01, 0xbb }; // port 443 -> DST-PORT,443,a
+    try verdict(controller, &unicast255, c.TCX_REDIRECT, .{});
     var aggregate = frame;
     aggregate[17] = 0; // IP and UDP lengths omitted on a GSO skb.
     aggregate[39] = 0;
@@ -284,6 +228,10 @@ fn policy(controller: *Controller, rules: *const Policy, io: std.Io, wan: ?u32) 
     try verdict(controller, &aggregate, c.TCX_NEXT, .{ .gso_size = 1400 });
     frame[20] = 0x20; // IPv4 MF
     try verdict(controller, &frame, c.TCX_DROP, .{});
+    frame[20] = 0x00;
+    frame[21] = 0x01; // RFC 791 non-first fragment (offset > 0)
+    try verdict(controller, &frame, c.TCX_DROP, .{});
+    frame[21] = 0x00;
     frame[39] = 32;
     try verdict(controller, &frame, c.TCX_DROP, .{});
     frame[39] = 8;
@@ -291,6 +239,33 @@ fn policy(controller: *Controller, rules: *const Policy, io: std.Io, wan: ?u32) 
     frame[23] = linux.IPPROTO.ICMP;
     try verdict(controller, &frame, c.TCX_NEXT, .{});
     frame[23] = linux.IPPROTO.UDP;
+
+    // RFC 791 IPv4 header with options (IHL=6, 4 NOP option bytes) before UDP.
+    var v4_opts: [14 + 24 + 8]u8 = @splat(0);
+    @memcpy(v4_opts[0..34], frame[0..34]);
+    v4_opts[14] = 0x46; // version 4, IHL 6 (24 bytes)
+    v4_opts[17] = 32; // tot_len = 24 + 8
+    v4_opts[34..38].* = .{ 1, 1, 1, 1 }; // NOP options
+    @memcpy(v4_opts[38..46], frame[34..42]);
+    try verdict(controller, &v4_opts, c.TCX_NEXT, .{}); // port 53 -> IP-CIDR direct
+    v4_opts[40] = 0x01;
+    v4_opts[41] = 0xbb; // port 443 -> DST-PORT,443,a (proves options were skipped)
+    try verdict(controller, &v4_opts, c.TCX_REDIRECT, .{});
+
+    // RFC 4861 / dae #853 / dae #858: link-local, loopback, broadcast and multicast bypass block rules.
+    var special4 = frame;
+    special4[36] = 0x1f;
+    special4[37] = 0x45; // port 8005 hits DST-PORT,8000-8010,block for unicast global destinations
+    for ([_][4]u8{
+        .{ 0, 0, 0, 1 },
+        .{ 127, 0, 0, 1 },
+        .{ 169, 254, 1, 1 },
+        .{ 224, 0, 0, 251 },
+        .{ 255, 255, 255, 255 },
+    }) |dst_ip| {
+        special4[30..34].* = dst_ip;
+        try verdict(controller, &special4, c.TCX_NEXT, .{});
+    }
 
     var v6: [14 + 40 + 8 + 20]u8 = @splat(0);
     v6[12..15].* = .{ 0x86, 0xdd, 0x60 };
@@ -302,9 +277,60 @@ fn policy(controller: *Controller, rules: *const Policy, io: std.Io, wan: ?u32) 
         v6[54] = next;
         try verdict(controller, &v6, if (next == linux.IPPROTO.UDP) c.TCX_DROP else c.TCX_NEXT, .{});
     }
+    v6[54] = linux.IPPROTO.UDP;
+    v6[56] = 0x00;
+    v6[62..70].* = .{ 0x80, 1, 0, 80, 0, 8, 0, 0 };
+    v6[57] = 0x08; // Only the offset distinguishes this from the direct atomic fragment below.
+    try verdict(controller, &v6, c.TCX_DROP, .{});
+    // RFC 8200 §4.5 atomic fragment (offset=0, M=0) traverses the fragment header normally.
+    v6[57] = 0;
+    try verdict(controller, &v6, c.TCX_NEXT, .{});
+    v6[64..66].* = .{ 0x1f, 0x45 };
+    try verdict(controller, &v6, c.TCX_DROP, .{});
+
+    // RFC 8200 chained IPv6 extension headers (HOPOPTS -> ROUTING -> DSTOPTS -> UDP) and >8 header limit.
+    var v6_chain: [14 + 40 + 3 * 8 + 8]u8 = @splat(0);
+    v6_chain[12..15].* = .{ 0x86, 0xdd, 0x60 };
+    v6_chain[19] = 3 * 8 + 8;
+    v6_chain[20] = linux.IPPROTO.HOPOPTS;
+    v6_chain[38] = 0x20;
+    v6_chain[54] = linux.IPPROTO.ROUTING;
+    v6_chain[62] = linux.IPPROTO.DSTOPTS;
+    v6_chain[70] = linux.IPPROTO.UDP;
+    v6_chain[78..86].* = .{ 0x80, 1, 0, 80, 0, 8, 0, 0 };
+    try verdict(controller, &v6_chain, c.TCX_NEXT, .{}); // dport=80 -> direct
+    v6_chain[80..82].* = .{ 0x1f, 0x45 };
+    try verdict(controller, &v6_chain, c.TCX_DROP, .{}); // dport=8005 -> DST-PORT,8000-8010,block
+
+    var v6_deep: [14 + 40 + 9 * 8 + 8]u8 = @splat(0);
+    v6_deep[12..15].* = .{ 0x86, 0xdd, 0x60 };
+    v6_deep[19] = 9 * 8 + 8;
+    v6_deep[20] = linux.IPPROTO.DSTOPTS;
+    v6_deep[38] = 0x20;
+    for (0..8) |i| v6_deep[54 + i * 8] = linux.IPPROTO.DSTOPTS;
+    v6_deep[54 + 8 * 8] = linux.IPPROTO.UDP;
+    v6_deep[54 + 9 * 8 ..][0..8].* = .{ 0x80, 1, 0, 80, 0, 8, 0, 0 };
+    try verdict(controller, &v6_deep, c.TCX_DROP, .{}); // exceeds 8-header parse bound
+
+    // IPv6 loopback, link-local (SLAAC/NDP) and multicast (RA) bypass block rules.
+    var special6: [14 + 40 + 8]u8 = @splat(0);
+    special6[12..15].* = .{ 0x86, 0xdd, 0x60 };
+    special6[19] = 8;
+    special6[20] = linux.IPPROTO.UDP;
+    special6[54..62].* = .{ 0x80, 1, 0x1f, 0x45, 0, 8, 0, 0 };
+    for ([_][16]u8{
+        @as([15]u8, @splat(0)) ++ .{1}, // ::1
+        .{ 0xfe, 0x80 } ++ @as([13]u8, @splat(0)) ++ .{1}, // fe80::1
+        .{ 0xff, 0x02 } ++ @as([13]u8, @splat(0)) ++ .{1}, // ff02::1
+    }) |dst_ip6| {
+        special6[38..54].* = dst_ip6;
+        try verdict(controller, &special6, c.TCX_NEXT, .{});
+    }
+
     v6[19] = 0;
     v6[54] = linux.IPPROTO.TCP;
     v6[57] = 0;
+    v6[62..70].* = @splat(0);
     v6[74] = 0x50;
     v6[75] = 2;
     try verdict(controller, &v6, c.TCX_DROP, .{});
@@ -313,10 +339,10 @@ fn policy(controller: *Controller, rules: *const Policy, io: std.Io, wan: ?u32) 
     try verdict(controller, &v6, c.TCX_NEXT, .{ .gso_size = 1400 });
 
     const dst: linux.sockaddr.in = .{ .addr = be(u32, 0xcb007101), .port = be(u16, 53) };
-    const udp = try socket(linux.AF.INET, linux.SOCK.DGRAM);
+    const udp = try it.socket(linux.AF.INET, linux.SOCK.DGRAM);
     defer _ = linux.close(udp);
     try check(linux.connect(udp, &dst, @sizeOf(@TypeOf(dst))));
-    const key = flow(try source(udp, linux.sockaddr.in), dst, linux.IPPROTO.UDP);
+    const key = flow(try it.source(udp, linux.sockaddr.in), dst, linux.IPPROTO.UDP);
     try network.markBypass(udp);
     try send(udp);
     try expect(try controller.lookup(key) == null);
@@ -337,13 +363,24 @@ fn policy(controller: *Controller, rules: *const Policy, io: std.Io, wan: ?u32) 
     const prefix = rules.matchIp(local).bits;
     try setAction(controller, prefix, .{ .mark = 123 });
     try verdict(controller, &frame, c.TCX_NEXT, .{ .expected_mark = 123 });
+    // dae #938: direct(mark: N) on LAN ingress must mark both TCP SYN and subsequent established packets.
+    var tcp_frame: [14 + 20 + 20]u8 = @splat(0);
+    @memcpy(tcp_frame[0..34], frame[0..34]);
+    tcp_frame[17] = 40; // tot_len = 20 + 20
+    tcp_frame[23] = linux.IPPROTO.TCP;
+    tcp_frame[34..38].* = .{ 0x80, 2, 0, 53 };
+    tcp_frame[46] = 0x50; // doff = 5 (20 bytes)
+    tcp_frame[47] = 0x02; // SYN
+    try verdict(controller, &tcp_frame, c.TCX_NEXT, .{ .expected_mark = 123 });
+    tcp_frame[47] = 0x18; // PSH+ACK (non-SYN established packet)
+    try verdict(controller, &tcp_frame, c.TCX_NEXT, .{ .expected_mark = 123 });
     try setAction(controller, prefix, .{ .action = .block });
     try send(udp);
     try expect((try controller.lookup(key)).?.action == .block);
 
     for ([_][]const u8{ "add", "del" }, [_]bool{ true, false }) |op, present| {
-        try ip(io, &.{ "ip", "addr", op, "203.0.113.1/32", "dev", "lo" });
-        try readable(controller.address_fd);
+        try it.ip(io, &.{ "ip", "addr", op, "203.0.113.1/32", "dev", "lo" });
+        try it.readable(controller.address_fd);
         if (!present) {
             const map = c.bpf_object__find_map_by_name(controller.object, "engwiz_local") orelse return error.MissingMap;
             try check(c.bpf_map__delete_elem(map, &local, @sizeOf(abi.Address), 0));
@@ -407,87 +444,8 @@ fn ordered(controller: *Controller, rules: *const Policy) !void {
     try std.testing.expectError(error.ENOENT, check(c.bpf_map__lookup_elem(domains, &dst6, @sizeOf(abi.Address), &bits, @sizeOf(abi.Projection), 0)));
 }
 
-fn dnsRead(fd: i32, tcp: bool, expected: []const u8, peer: ?*linux.sockaddr.in) !void {
-    var buf: [512]u8 = undefined;
-    var len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
-    var pos: usize = 0;
-    while (pos < expected.len) {
-        try readable(fd);
-        const n = linux.recvfrom(fd, buf[pos..].ptr, buf.len - pos, 0, @ptrCast(peer), if (peer != null) &len else null);
-        try check(n);
-        try expect(n != 0);
-        pos += n;
-        if (!tcp) break;
-    }
-    try std.testing.expectEqualSlices(u8, expected, buf[0..pos]);
-}
-
-fn dnsUpstream(tcp: bool) !i32 {
-    const kind: u32 = if (tcp) linux.SOCK.STREAM else linux.SOCK.DGRAM;
-    const upstream = try socket(linux.AF.INET, kind);
-    errdefer _ = linux.close(upstream);
-    const addr: linux.sockaddr.in = .{ .addr = be(u32, 0x7f000001), .port = be(u16, 5354) };
-    try std.posix.setsockopt(upstream, linux.SOL.SOCKET, linux.SO.REUSEADDR, std.mem.asBytes(&@as(i32, 1)));
-    try check(linux.bind(upstream, @ptrCast(&addr), @sizeOf(@TypeOf(addr))));
-    if (tcp) try check(linux.listen(upstream, 1));
-    return upstream;
-}
-
-pub fn dnsClient(tcp: bool) !i32 {
-    const client = try socket(if (tcp) linux.AF.INET6 else linux.AF.INET, if (tcp) linux.SOCK.STREAM else linux.SOCK.DGRAM);
-    errdefer _ = linux.close(client);
-    if (tcp) {
-        const v6: linux.sockaddr.in6 = .{ .port = be(u16, 5353), .addr = @as([15]u8, @splat(0)) ++ .{1}, .scope_id = 0, .flowinfo = 0 };
-        try check(linux.connect(client, &v6, @sizeOf(@TypeOf(v6))));
-    } else {
-        const v4: linux.sockaddr.in = .{ .addr = be(u32, 0x7f000001), .port = be(u16, 5353) };
-        try check(linux.connect(client, &v4, @sizeOf(@TypeOf(v4))));
-    }
-
-    return client;
-}
-
-pub const dns_request = "\x00\x18\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01a\x04test\x00\x00\x01\x00\x01";
-
 fn dnsQuery(tcp: bool, name: u8, last: u8, ttl: u8) !void {
-    try dnsAnswer(tcp, name, .{ 192, 0, 2, last }, ttl);
-}
-
-pub fn dnsAnswer(tcp: bool, name: u8, addr: [4]u8, ttl: u8) !void {
-    const upstream = try dnsUpstream(tcp);
-    defer _ = linux.close(upstream);
-    const client = try dnsClient(tcp);
-    defer _ = linux.close(client);
-    var query = dns_request.*;
-    query[23] = 65;
-    query[15] = name;
-    const start: usize = if (tcp) 0 else 2;
-    const request = query[start..];
-    try std.testing.expectEqual(request.len, linux.write(client, request.ptr, request.len));
-    var empty = query;
-    empty[4..6].* = .{ 0x81, 0x80 };
-    try dnsRead(client, tcp, empty[start..], null);
-    query[23] = 1;
-    try std.testing.expectEqual(request.len, linux.write(client, request.ptr, request.len));
-    try readable(upstream);
-    const connection = if (tcp) linux.accept(upstream, null, null) else @as(usize, @intCast(upstream));
-    try check(connection);
-    const server: i32 = @intCast(connection);
-    defer if (tcp) {
-        _ = linux.close(server);
-    };
-    var peer: linux.sockaddr.in = undefined;
-    try dnsRead(server, tcp, request, if (tcp) null else &peer);
-    var reply: [42]u8 = undefined;
-    reply[0..26].* = query;
-    reply[1] = 40;
-    reply[4..6].* = .{ 0x81, 0x80 };
-    reply[9] = 1;
-    reply[26..].* = .{ 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, ttl, 0, 4 } ++ addr;
-    const response = reply[start..];
-    const sent = linux.sendto(server, response.ptr, response.len, 0, if (tcp) null else @ptrCast(&peer), if (tcp) 0 else @sizeOf(@TypeOf(peer)));
-    try std.testing.expectEqual(response.len, sent);
-    try dnsRead(client, tcp, response, null);
+    try it.dnsAnswer(tcp, name, .{ 192, 0, 2, last }, ttl);
 }
 
 fn dnsVerdict(controller: *Controller, last: u8, port: u16, expected: abi.Route) !void {
@@ -539,12 +497,12 @@ fn dnsTransports(init: std.process.Init, cfg: *@import("config.zig").Config, con
             _ = linux.close(fd);
         };
         if (tcp) for (&idle, 0..) |*fd, i| {
-            fd.* = try dnsClient(true);
+            fd.* = try it.dnsClient(true);
             opened += 1;
             const n: usize = if (i % 2 == 0) 1 else 12;
             try std.testing.expectEqual(n, linux.write(fd.*, dns_request, n));
         };
-        const client = try dnsClient(tcp);
+        const client = try it.dnsClient(tcp);
         defer _ = linux.close(client);
         var truncated = dns_request.*;
         truncated[4..6].* = .{ 0x83, 0x80 };
@@ -553,26 +511,23 @@ fn dnsTransports(init: std.process.Init, cfg: *@import("config.zig").Config, con
             try std.testing.expectEqual(udp_request.len, linux.write(client, udp_request.ptr, udp_request.len));
             var failed = dns_request.*;
             failed[4..6].* = .{ 0x81, 0x82 };
-            try dnsRead(client, false, failed[2..], null);
+            try it.dnsRead(client, false, failed[2..], null);
         }
-        const listener = try dnsUpstream(true);
+        const listener = try it.dnsUpstream(true);
         defer _ = linux.close(listener);
         if (tcp) {
-            const udp = try dnsUpstream(false);
+            const udp = try it.dnsUpstream(false);
             defer _ = linux.close(udp);
             try std.testing.expectEqual(dns_request.len, linux.write(client, dns_request, dns_request.len));
             var peer: linux.sockaddr.in = undefined;
-            try dnsRead(udp, false, udp_request, &peer);
+            try it.dnsRead(udp, false, udp_request, &peer);
             try std.testing.expectEqual(udp_request.len, linux.sendto(udp, truncated[2..].ptr, udp_request.len, 0, @ptrCast(&peer), @sizeOf(@TypeOf(peer))));
         } else {
             try std.testing.expectEqual(udp_request.len, linux.write(client, udp_request.ptr, udp_request.len));
         }
-        try readable(listener);
-        const connection = linux.accept(listener, null, null);
-        try check(connection);
-        const server: i32 = @intCast(connection);
+        const server = try it.accept(listener);
         defer _ = linux.close(server);
-        try dnsRead(server, true, dns_request, null);
+        try it.dnsRead(server, true, dns_request, null);
         var response: [dns_request.len + 32 * 16]u8 = undefined;
         response[0..dns_request.len].* = dns_request.*;
         response[4..6].* = .{ 0x81, 0x80 };
@@ -584,7 +539,7 @@ fn dnsTransports(init: std.process.Init, cfg: *@import("config.zig").Config, con
             response[dns_request.len + 16 * i ..][0..16].* = .{ 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, @intCast(120 + i) };
         }
         try std.testing.expectEqual(len, linux.write(server, &response, len));
-        try dnsRead(client, tcp, if (tcp) response[0..len] else truncated[2..], null);
+        try it.dnsRead(client, tcp, if (tcp) response[0..len] else truncated[2..], null);
         if (tcp) {
             var rejected = dns_request.*;
             rejected[23] = 65;
@@ -593,10 +548,10 @@ fn dnsTransports(init: std.process.Init, cfg: *@import("config.zig").Config, con
                 try std.testing.expectEqual(rest.len, linux.write(fd, rest.ptr, rest.len));
                 var empty = rejected;
                 empty[4..6].* = .{ 0x81, 0x80 };
-                try dnsRead(fd, true, &empty, null);
+                try it.dnsRead(fd, true, &empty, null);
             }
 
-            const udp = try dnsUpstream(false);
+            const udp = try it.dnsUpstream(false);
             defer _ = linux.close(udp);
             const refused = "\x00\x0c\x12\x34\x81\x85" ++ @as([8]u8, @splat(0));
             const cycle = "\x00\x26\x12\x34\x81\x80\x00\x01\x00\x01" ++ dns_request[10..] ++
@@ -604,10 +559,10 @@ fn dnsTransports(init: std.process.Init, cfg: *@import("config.zig").Config, con
             for ([_][]const u8{ refused, cycle }) |answer| {
                 try std.testing.expectEqual(dns_request.len, linux.write(client, dns_request, dns_request.len));
                 var peer: linux.sockaddr.in = undefined;
-                try dnsRead(udp, false, udp_request, &peer);
+                try it.dnsRead(udp, false, udp_request, &peer);
                 const body = answer[2..];
                 try std.testing.expectEqual(body.len, linux.sendto(udp, body.ptr, body.len, 0, @ptrCast(&peer), @sizeOf(@TypeOf(peer))));
-                try dnsRead(client, true, answer, null);
+                try it.dnsRead(client, true, answer, null);
             }
         }
     }
@@ -677,6 +632,13 @@ fn dnsProjection(init: std.process.Init) !void {
     try dnsVerdict(&controller, 105, 443, .{ .action = .proxy });
     try dnsVerdict(&controller, 104, 445, .{ .action = .block });
     try dnsVerdict(&controller, 101, 443, .{});
+    // RFC 2181 / dae #1201: TTL=0 must neither cache a new address nor retain a stale binding.
+    try dnsQuery(false, 'a', 108, 0);
+    try dnsVerdict(&controller, 108, 445, .{ .action = .block });
+    try dnsQuery(false, 'a', 108, 60);
+    try dnsVerdict(&controller, 108, 445, .{});
+    try dnsQuery(false, 'a', 108, 0);
+    try dnsVerdict(&controller, 108, 445, .{ .action = .block });
     std.log.info("DNS UDP/TCP NODATA, forwarding, projection, conflicts and TTL passed", .{});
 }
 
@@ -689,238 +651,16 @@ fn partialRefresh(controller: *Controller, io: std.Io) !void {
         filler.ip.bytes[0..4].* = @bitCast(@as(u32, @intCast(i)));
         try check(c.bpf_map__update_elem(map, &filler, @sizeOf(abi.Address), &@as(u8, 1), 1, c.BPF_NOEXIST));
     }
-    try ip(io, &.{ "ip", "addr", "add", "192.0.2.21/32", "dev", "lo" });
-    try ip(io, &.{ "ip", "addr", "add", "192.0.2.22/32", "dev", "lo" });
+    try it.ip(io, &.{ "ip", "addr", "add", "192.0.2.21/32", "dev", "lo" });
+    try it.ip(io, &.{ "ip", "addr", "add", "192.0.2.22/32", "dev", "lo" });
     try std.testing.expectError(error.E2BIG, controller.refreshAddresses());
     try expect(controller.addresses.count() == before + 1);
     try check(c.bpf_map__delete_elem(map, &filler, @sizeOf(abi.Address), 0));
     try controller.refreshAddresses();
     try expect(controller.addresses.count() == before + 2);
-    try ip(io, &.{ "ip", "addr", "del", "192.0.2.21/32", "dev", "lo" });
-    try ip(io, &.{ "ip", "addr", "del", "192.0.2.22/32", "dev", "lo" });
+    try it.ip(io, &.{ "ip", "addr", "del", "192.0.2.21/32", "dev", "lo" });
+    try it.ip(io, &.{ "ip", "addr", "del", "192.0.2.22/32", "dev", "lo" });
 }
-
-pub fn bound(addr: anytype, kind: u32) !i32 {
-    const fd = try socket(addr.family, kind);
-    errdefer _ = linux.close(fd);
-    try std.posix.setsockopt(fd, linux.SOL.SOCKET, linux.SO.REUSEADDR, std.mem.asBytes(&@as(i32, 1)));
-    try check(linux.bind(fd, @ptrCast(&addr), @sizeOf(@TypeOf(addr))));
-    if (kind == linux.SOCK.STREAM) try check(linux.listen(fd, 4));
-    return fd;
-}
-
-pub fn dial(dst: anytype, kind: u32) !i32 {
-    const fd = try socket(dst.family, kind);
-    errdefer _ = linux.close(fd);
-    try check(linux.connect(fd, &dst, @sizeOf(@TypeOf(dst))));
-    return fd;
-}
-
-pub fn accept(listener: i32) !i32 {
-    try readable(listener);
-    const fd = linux.accept(listener, null, null);
-    try check(fd);
-    return @intCast(fd);
-}
-
-pub fn writeBytes(fd: i32, bytes: []const u8) !void {
-    const n = linux.write(fd, bytes.ptr, bytes.len);
-    try check(n);
-    try std.testing.expectEqual(bytes.len, n);
-}
-
-fn readExact(fd: i32, buf: []u8) !void {
-    var pos: usize = 0;
-    while (pos < buf.len) {
-        try readable(fd);
-        const n = linux.read(fd, buf[pos..].ptr, buf.len - pos);
-        try check(n);
-        if (n == 0) return error.UnexpectedEof;
-        pos += n;
-    }
-}
-
-pub fn expectBytes(fd: i32, bytes: []const u8) !void {
-    var buf: [512]u8 = undefined;
-    try readExact(fd, buf[0..bytes.len]);
-    try std.testing.expectEqualSlices(u8, bytes, buf[0..bytes.len]);
-}
-
-pub fn eof(fd: i32) !void {
-    try readable(fd);
-    var b: [1]u8 = undefined;
-    const n = linux.read(fd, &b, 1);
-    try check(n);
-    try expect(n == 0);
-}
-
-fn halfClose(client: i32, server: i32) !void {
-    try bulkTcp(client, server);
-    try check(linux.shutdown(client, linux.SHUT.WR));
-    try eof(server);
-    try bulkTcp(server, client);
-    try check(linux.shutdown(server, linux.SHUT.WR));
-    try eof(client);
-}
-
-pub const Socks = struct {
-    listener: i32,
-    relay: i32,
-    auth: bool,
-
-    pub fn init(addr: anytype, auth: bool) !Socks {
-        const listener = try bound(addr, linux.SOCK.STREAM);
-        errdefer _ = linux.close(listener);
-        var relay = addr;
-        relay.port = 0;
-        return .{ .listener = listener, .relay = try bound(relay, linux.SOCK.DGRAM), .auth = auth };
-    }
-
-    pub fn deinit(self: Socks) void {
-        _ = linux.close(self.listener);
-        _ = linux.close(self.relay);
-    }
-
-    pub fn request(self: Socks, target: ?[]const u8) !i32 {
-        const fd = try accept(self.listener);
-        errdefer _ = linux.close(fd);
-        var greeting: [2]u8 = undefined;
-        try readExact(fd, &greeting);
-        try expect(greeting[0] == 5);
-        var methods: [255]u8 = undefined;
-        const offered = methods[0..greeting[1]];
-        try readExact(fd, offered);
-        const method: u8 = if (self.auth) 2 else 0;
-        try expect(std.mem.findScalar(u8, offered, method) != null);
-        try writeBytes(fd, &.{ 5, method });
-        if (self.auth) {
-            try expectBytes(fd, "\x01\x03bob\x04pass");
-            try writeBytes(fd, "\x01\x00");
-        }
-        if (target) |dst| {
-            try expectBytes(fd, "\x05\x01\x00");
-            try expectBytes(fd, dst);
-        } else {
-            try expectBytes(fd, "\x05\x03\x00");
-            var addr: [19]u8 = undefined;
-            try readExact(fd, addr[0..1]);
-            const end: usize = switch (addr[0]) {
-                1 => 7,
-                4 => 19,
-                else => return error.InvalidAssociateAddress,
-            };
-            try readExact(fd, addr[1..end]);
-        }
-        return fd;
-    }
-
-    pub fn handshake(self: Socks, target: ?[]const u8) !i32 {
-        const fd = try self.request(target);
-        errdefer _ = linux.close(fd);
-        // The relay uses a different port and a wildcard BND.ADDR.
-        var reply = [_]u8{ 5, 0, 0, 1 } ++ @as([18]u8, @splat(0));
-        if (self.auth) {
-            reply[3] = 4;
-            reply[20..22].* = @bitCast((try source(self.relay, linux.sockaddr.in6)).port);
-            try writeBytes(fd, &reply);
-        } else {
-            reply[8..10].* = @bitCast((try source(self.relay, linux.sockaddr.in)).port);
-            try writeBytes(fd, reply[0..10]);
-        }
-        return fd;
-    }
-
-    fn tcp(self: Socks, dst: anytype, target: []const u8, payload: []const u8) !void {
-        const client = try dial(dst, linux.SOCK.STREAM);
-        defer _ = linux.close(client);
-        try writeBytes(client, payload);
-        const server = try self.handshake(target);
-        defer _ = linux.close(server);
-        try expectBytes(server, payload);
-        try halfClose(client, server);
-    }
-
-    pub fn datagram(self: Socks, client: i32, target: []const u8, origin: []const u8, payload: []const u8) !void {
-        var peer: linux.sockaddr.storage = undefined;
-        var len: linux.socklen_t = @sizeOf(@TypeOf(peer));
-        var buf: [1500]u8 = undefined;
-        try readable(self.relay);
-        const n = linux.recvfrom(self.relay, &buf, buf.len, 0, @ptrCast(&peer), &len);
-        try check(n);
-        const start = 3 + target.len;
-        try std.testing.expectEqual(start + payload.len, n);
-        try std.testing.expectEqualSlices(u8, "\x00\x00\x00", buf[0..3]);
-        try std.testing.expectEqualSlices(u8, target, buf[3..start]);
-        try std.testing.expectEqualSlices(u8, payload, buf[start..n]);
-        if (target[0] != 3) {
-            var wrong = ("\x00\x00\x00\x03\x06a.test\x00\x00unexpected").*;
-            @memcpy(wrong[11..13], target[target.len - 2 ..]);
-            try check(linux.sendto(self.relay, &wrong, wrong.len, 0, @ptrCast(&peer), len));
-        }
-        const end = 3 + origin.len;
-        @memcpy(buf[3..end], origin);
-        @memcpy(buf[end..][0..payload.len], payload);
-        buf[2] = 1;
-        try check(linux.sendto(self.relay, &buf, end, 0, @ptrCast(&peer), len));
-        buf[2] = 0;
-        const sent = linux.sendto(self.relay, &buf, end + payload.len, 0, @ptrCast(&peer), len);
-        try check(sent);
-        try expect(sent == end + payload.len);
-        try readable(client);
-        const got = linux.read(client, &buf, buf.len);
-        try check(got);
-        try std.testing.expectEqualSlices(u8, payload, buf[0..got]);
-    }
-
-    pub fn namedRelay(self: Socks, dst: linux.sockaddr.in, servers: []const i32) !void {
-        const client = try dial(dst, linux.SOCK.DGRAM);
-        defer _ = linux.close(client);
-        for (0..8) |i| try writeBytes(client, &.{@intCast(i)});
-        const control = try self.request(null);
-        defer _ = linux.close(control);
-        const port = (try source(self.relay, linux.sockaddr.in)).port;
-        var reply = ("\x05\x00\x00\x03\x0arelay.test\x00\x00").*;
-        @memcpy(reply[reply.len - 2 ..], std.mem.asBytes(&port));
-        try writeBytes(control, &reply);
-        for (servers, 0..) |server, index| {
-            for (0..2) |_| {
-                var peer: linux.sockaddr.in = undefined;
-                var len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
-                var buf: [512]u8 = undefined;
-                try readable(server);
-                const n = linux.recvfrom(server, &buf, buf.len, 0, @ptrCast(&peer), &len);
-                try check(n);
-                const q = try @import("dns_wire.zig").query(buf[0..n]);
-                try std.testing.expectEqualStrings("relay.test", q.name());
-                buf[2] = 0x81;
-                buf[3] = if (index + 1 < servers.len) 0x82 else 0x80;
-                var end = n;
-                if (index + 1 == servers.len and q.qtype == 1) {
-                    buf[7] = 1;
-                    buf[n..][0..16].* = .{ 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1 };
-                    end += 16;
-                }
-                try check(linux.sendto(server, &buf, end, 0, @ptrCast(&peer), len));
-            }
-        }
-        const target = "\x01".* ++ @as([4]u8, @bitCast(dst.addr)) ++ @as([2]u8, @bitCast(dst.port));
-        for (0..8) |i| try self.datagram(client, &target, &target, &.{@intCast(i)});
-    }
-
-    fn udp(self: Socks, dst: anytype, target: []const u8) !void {
-        const client = try dial(dst, linux.SOCK.DGRAM);
-        defer _ = linux.close(client);
-        // Reuse the same five-tuple after the server closes the control stream.
-        for ([_][]const u8{ "first", "again" }) |payload| {
-            try writeBytes(client, payload);
-            const control = try self.handshake(null);
-            defer _ = linux.close(control);
-            try self.datagram(client, target, target, payload);
-            try check(linux.shutdown(control, linux.SHUT.WR));
-            try eof(control);
-        }
-    }
-};
 
 const http_a = "GET / HTTP/1.1\r\nHost: a.test\r\n\r\n";
 
@@ -938,8 +678,8 @@ fn hello(comptime quic: bool) []const u8 {
 }
 
 const ProxyCases = struct {
-    v4: Socks,
-    v6: Socks,
+    v4: it.Socks,
+    v6: it.Socks,
     controller: *const Controller,
 
     fn exchange(self: ProxyCases) !void {
@@ -954,9 +694,9 @@ const ProxyCases = struct {
         const ip6 = "\x04\x20\x01\x0d\xb8\x00\x01" ++ @as([9]u8, @splat(0)) ++ "\x01\x20\xfb";
         try self.v4.tcp(dst4, ip4, "IPv4");
         try self.v6.tcp(dst6, ip6, "IPv6");
-        const mapped = try dial(dst4, linux.SOCK.DGRAM);
+        const mapped = try it.dial(dst4, linux.SOCK.DGRAM);
         defer _ = linux.close(mapped);
-        try writeBytes(mapped, "mapped");
+        try it.writeBytes(mapped, "mapped");
         const control = try self.v4.handshake(null);
         defer _ = linux.close(control);
         try self.v4.datagram(mapped, ip4, "\x04" ++ @as([10]u8, @splat(0)) ++ "\xff\xff" ++ ip4[1..], "mapped");
@@ -967,14 +707,14 @@ const ProxyCases = struct {
     fn destinations(self: ProxyCases) !void {
         const unique: linux.sockaddr.in = .{ .addr = be(u32, 0xc0000266), .port = be(u16, 443) };
         const tls = comptime hello(false); // b.test would select auth, not plain.
-        const client = try dial(unique, linux.SOCK.STREAM);
+        const client = try it.dial(unique, linux.SOCK.STREAM);
         defer _ = linux.close(client);
         try expectProxy(self.controller, client, unique, linux.IPPROTO.TCP, 0);
-        try writeBytes(client, tls);
+        try it.writeBytes(client, tls);
         const upstream = try self.v4.handshake("\x03\x06d.test\x01\xbb");
         defer _ = linux.close(upstream);
-        try expectBytes(upstream, tls);
-        try halfClose(client, upstream);
+        try it.expectBytes(upstream, tls);
+        try it.halfClose(client, upstream);
 
         const cidr: linux.sockaddr.in = .{ .addr = be(u32, 0xc0000267), .port = be(u16, 443) };
         const b = "\x03\x06b.test\x01\xbb";
@@ -996,11 +736,11 @@ const ProxyCases = struct {
     }
 
     fn quicTarget(self: ProxyCases, dst: linux.sockaddr.in, target: []const u8, outbound: u32) !void {
-        const udp = try dial(dst, linux.SOCK.DGRAM);
+        const udp = try it.dial(dst, linux.SOCK.DGRAM);
         defer _ = linux.close(udp);
         var initial: [1200]u8 = undefined;
         const packet = @import("quic.zig").testing.packet(&initial, 1, 0, 0, comptime hello(true));
-        try writeBytes(udp, packet);
+        try it.writeBytes(udp, packet);
         try expectProxy(self.controller, udp, dst, linux.IPPROTO.UDP, outbound);
         const control = try self.v4.handshake(null);
         defer _ = linux.close(control);
@@ -1019,10 +759,10 @@ const ProxyCases = struct {
         var second: [1200]u8 = undefined;
         const tail = packet(&first, 1, 1, 60, crypto[60..]);
         const head = packet(&second, 1, 0, 0, crypto[0..60]);
-        const udp = try dial(shared, linux.SOCK.DGRAM);
+        const udp = try it.dial(shared, linux.SOCK.DGRAM);
         defer _ = linux.close(udp);
-        try writeBytes(udp, tail);
-        try writeBytes(udp, head);
+        try it.writeBytes(udp, tail);
+        try it.writeBytes(udp, head);
         const control = try self.v6.handshake(null);
         defer _ = linux.close(control);
         try expectProxy(self.controller, udp, shared, linux.IPPROTO.UDP, 0);
@@ -1034,25 +774,25 @@ const ProxyCases = struct {
         const blocked = "GET / HTTP/1.1\r\nHost: other.test\r\n\r\n";
         // The listener times out before the sniff deadline. A skipped flow
         // must reach the SOCKS server without waiting for any client data.
-        const silent = try dial(skipped, linux.SOCK.STREAM);
+        const silent = try it.dial(skipped, linux.SOCK.STREAM);
         defer _ = linux.close(silent);
         const upstream = try self.v4.handshake("\x01\xcb\x00\x71\x02\x01\xbb");
         defer _ = linux.close(upstream);
-        try writeBytes(upstream, "ready");
-        try expectBytes(silent, "ready");
+        try it.writeBytes(upstream, "ready");
+        try it.expectBytes(silent, "ready");
 
         var dst = skipped;
         dst.addr = be(u32, 0xcb007103);
-        const tcp = try dial(dst, linux.SOCK.STREAM);
+        const tcp = try it.dial(dst, linux.SOCK.STREAM);
         defer _ = linux.close(tcp);
         try expectProxy(self.controller, tcp, dst, linux.IPPROTO.TCP, 0);
-        try writeBytes(tcp, blocked);
-        eof(tcp) catch |err| if (err != error.ECONNRESET) return err;
+        try it.writeBytes(tcp, blocked);
+        it.eof(tcp) catch |err| if (err != error.ECONNRESET) return err;
     }
 };
 
 fn expectProxy(controller: *const Controller, fd: i32, dst: linux.sockaddr.in, protocol: u8, outbound: u32) !void {
-    const key = flow(try source(fd, linux.sockaddr.in), dst, protocol);
+    const key = flow(try it.source(fd, linux.sockaddr.in), dst, protocol);
     const route = (try controller.lookup(key)) orelse return error.MissingRoute;
     try std.testing.expectEqual(abi.Route{ .action = .proxy, .outbound = outbound }, route);
 }
@@ -1065,35 +805,35 @@ const Echo = struct {
     denied: i32,
 
     fn open(self: *Echo) !void {
-        self.listener = try bound(dst, linux.SOCK.STREAM);
+        self.listener = try it.bound(dst, linux.SOCK.STREAM);
         errdefer _ = linux.close(self.listener);
-        self.udp = try bound(udp_dst, linux.SOCK.DGRAM);
+        self.udp = try it.bound(udp_dst, linux.SOCK.DGRAM);
         errdefer _ = linux.close(self.udp);
-        self.denied = try bound(linux.sockaddr.in{ .addr = dst.addr, .port = be(u16, 8444) }, linux.SOCK.DGRAM);
+        self.denied = try it.bound(linux.sockaddr.in{ .addr = dst.addr, .port = be(u16, 8444) }, linux.SOCK.DGRAM);
     }
 
     fn tcpEcho(self: Echo, controller: *const Controller, action: abi.Action) !void {
-        const tcp = try dial(dst, linux.SOCK.STREAM);
+        const tcp = try it.dial(dst, linux.SOCK.STREAM);
         defer _ = linux.close(tcp);
-        try writeBytes(tcp, http_a);
-        const server = try accept(self.listener);
+        try it.writeBytes(tcp, http_a);
+        const server = try it.accept(self.listener);
         defer _ = linux.close(server);
-        const key = flow(try source(tcp, linux.sockaddr.in), dst, linux.IPPROTO.TCP);
+        const key = flow(try it.source(tcp, linux.sockaddr.in), dst, linux.IPPROTO.TCP);
         try std.testing.expectEqual(abi.Route{ .action = action }, (try controller.lookup(key)).?);
-        try expectBytes(server, http_a);
-        try halfClose(tcp, server);
+        try it.expectBytes(server, http_a);
+        try it.halfClose(tcp, server);
     }
 
-    fn reclassify(self: Echo, controller: *const Controller, plain: Socks) !void {
+    fn reclassify(self: Echo, controller: *const Controller, plain: it.Socks) !void {
         const addr: [4]u8 = @bitCast(dst.addr);
-        const client = try dial(udp_dst, linux.SOCK.DGRAM);
+        const client = try it.dial(udp_dst, linux.SOCK.DGRAM);
         defer _ = linux.close(client);
-        try writeBytes(client, "direct");
-        try dnsRead(self.udp, false, "direct", null);
+        try it.writeBytes(client, "direct");
+        try it.dnsRead(self.udp, false, "direct", null);
         try expectProxy(controller, client, udp_dst, linux.IPPROTO.UDP, 0);
 
-        try dnsAnswer(true, 'c', addr, 60);
-        try writeBytes(client, "denied");
+        try it.dnsAnswer(true, 'c', addr, 60);
+        try it.writeBytes(client, "denied");
         try expectProxy(controller, client, udp_dst, linux.IPPROTO.UDP, 2);
         var fds = [_]linux.pollfd{
             .{ .fd = self.udp, .events = linux.POLL.IN },
@@ -1101,43 +841,43 @@ const Echo = struct {
         };
         try expect(try std.posix.poll(&fds, 500) == 0);
 
-        const other = try Socks.init(linux.sockaddr.in{ .addr = be(u32, 0x7f000001), .port = be(u16, 1082) }, false);
+        const other = try it.Socks.init(linux.sockaddr.in{ .addr = be(u32, 0x7f000001), .port = be(u16, 1082) }, false);
         defer other.deinit();
-        try dnsAnswer(false, 'c', addr, 0);
-        try dnsAnswer(true, 'e', addr, 60);
-        try writeBytes(client, "plain");
+        try it.dnsAnswer(false, 'c', addr, 0);
+        try it.dnsAnswer(true, 'e', addr, 60);
+        try it.writeBytes(client, "plain");
         const first = try plain.handshake(null);
         defer _ = linux.close(first);
         const e = "\x03\x06e.test\x1f\x91";
         try plain.datagram(client, e, e, "plain");
-        try dnsAnswer(false, 'e', addr, 0);
-        try dnsAnswer(true, 'f', addr, 60);
-        try writeBytes(client, "other");
-        try eof(first);
+        try it.dnsAnswer(false, 'e', addr, 0);
+        try it.dnsAnswer(true, 'f', addr, 60);
+        try it.writeBytes(client, "other");
+        try it.eof(first);
         const second = try other.handshake(null);
         defer _ = linux.close(second);
         const f = "\x03\x06f.test\x1f\x91";
         try other.datagram(client, f, f, "other");
-        try dnsAnswer(false, 'f', addr, 0);
+        try it.dnsAnswer(false, 'f', addr, 0);
 
         // Both names select plain, but an earlier STUN rule still requires sniffing.
-        try dnsAnswer(true, 'b', addr, 60);
-        try dnsAnswer(false, 'g', addr, 60);
-        try writeBytes(client, "not STUN");
-        try eof(second);
+        try it.dnsAnswer(true, 'b', addr, 60);
+        try it.dnsAnswer(false, 'g', addr, 60);
+        try it.writeBytes(client, "not STUN");
+        try it.eof(second);
         const third = try plain.handshake(null);
         defer _ = linux.close(third);
         const ip_target = "\x01\xc0\xa8\x07\x02\x1f\x91";
         try plain.datagram(client, ip_target, ip_target, "not STUN");
-        try dnsAnswer(false, 'g', addr, 0);
-        try dnsAnswer(true, 'b', addr, 0);
+        try it.dnsAnswer(false, 'g', addr, 0);
+        try it.dnsAnswer(true, 'b', addr, 0);
     }
 
     fn direct(self: Echo, controller: *const Controller) !void {
         defer _ = linux.close(self.listener);
         defer _ = linux.close(self.udp);
         defer _ = linux.close(self.denied);
-        const socks = try Socks.init(linux.sockaddr.in{ .addr = be(u32, 0x7f000001), .port = be(u16, 1080) }, false);
+        const socks = try it.Socks.init(linux.sockaddr.in{ .addr = be(u32, 0x7f000001), .port = be(u16, 1080) }, false);
         defer socks.deinit();
         // An incomplete HTTP prefix times out once and is replayed to the IP target.
         const fixed: linux.sockaddr.in = .{ .addr = dst.addr, .port = be(u16, 8082) };
@@ -1145,9 +885,9 @@ const Echo = struct {
         try self.reclassify(controller, socks);
         var off = dst;
         off.port = be(u16, 8444);
-        const denied = try dial(off, linux.SOCK.DGRAM);
+        const denied = try it.dial(off, linux.SOCK.DGRAM);
         defer _ = linux.close(denied);
-        try writeBytes(denied, "udp:false");
+        try it.writeBytes(denied, "udp:false");
         var fds = [_]linux.pollfd{
             .{ .fd = socks.listener, .events = linux.POLL.IN },
             .{ .fd = self.denied, .events = linux.POLL.IN },
@@ -1157,49 +897,49 @@ const Echo = struct {
 
         const addr: [4]u8 = @bitCast(dst.addr);
         const target = "\x03\x06b.test\x1f\x90";
-        try dnsAnswer(true, 'b', addr, 60);
+        try it.dnsAnswer(true, 'b', addr, 60);
         try socks.tcp(dst, target, "unique DNS");
         try socks.udp(dst, target);
-        try dnsAnswer(false, 'b', addr, 0);
-        try dnsAnswer(false, 'd', addr, 60);
+        try it.dnsAnswer(false, 'b', addr, 0);
+        try it.dnsAnswer(false, 'd', addr, 60);
         try self.tcpEcho(controller, .direct);
-        try dnsAnswer(true, 'a', addr, 60);
+        try it.dnsAnswer(true, 'a', addr, 60);
         try self.tcpEcho(controller, .direct);
-        try dnsAnswer(true, 'b', addr, 60);
+        try it.dnsAnswer(true, 'b', addr, 60);
         try self.tcpEcho(controller, .proxy);
         try socks.tcp(dst, target, comptime hello(false));
 
         // A partial HTTP method must be replayed even if the client waits
         // for a server greeting instead of finishing the request.
-        const waiting = try dial(dst, linux.SOCK.STREAM);
+        const waiting = try it.dial(dst, linux.SOCK.STREAM);
         defer _ = linux.close(waiting);
-        try writeBytes(waiting, "G");
-        const upstream = try accept(self.listener);
+        try it.writeBytes(waiting, "G");
+        const upstream = try it.accept(self.listener);
         defer _ = linux.close(upstream);
-        try expectBytes(upstream, "G");
-        try writeBytes(upstream, "ready");
-        try expectBytes(waiting, "ready");
+        try it.expectBytes(upstream, "G");
+        try it.writeBytes(upstream, "ready");
+        try it.expectBytes(waiting, "ready");
 
-        const pending = try dial(udp_dst, linux.SOCK.DGRAM);
+        const pending = try it.dial(udp_dst, linux.SOCK.DGRAM);
         defer _ = linux.close(pending);
         var initial: [1200]u8 = undefined;
         const tail = @import("quic.zig").testing.packet(&initial, 1, 1, 60, (comptime hello(true))[60..]);
-        try writeBytes(pending, tail);
-        try readable(self.udp);
+        try it.writeBytes(pending, tail);
+        try it.readable(self.udp);
         var received: [1500]u8 = undefined;
         const n = linux.read(self.udp, &received, received.len);
         try check(n);
         try std.testing.expectEqualSlices(u8, tail, received[0..n]);
 
         const stun = "\x00\x01\x00\x00\x21\x12\xa4\x42" ++ @as([12]u8, @splat(0));
-        const udp = try dial(udp_dst, linux.SOCK.DGRAM);
+        const udp = try it.dial(udp_dst, linux.SOCK.DGRAM);
         defer _ = linux.close(udp);
-        try writeBytes(udp, stun);
+        try it.writeBytes(udp, stun);
         var peer: linux.sockaddr.in = undefined;
-        try dnsRead(self.udp, false, stun, &peer);
-        try expect(peer.port != (try source(udp, linux.sockaddr.in)).port);
+        try it.dnsRead(self.udp, false, stun, &peer);
+        try expect(peer.port != (try it.source(udp, linux.sockaddr.in)).port);
         try std.testing.expectEqual(stun.len, linux.sendto(self.udp, stun, stun.len, 0, @ptrCast(&peer), @sizeOf(@TypeOf(peer))));
-        try dnsRead(udp, false, stun, null);
+        try it.dnsRead(udp, false, stun, null);
         try expectProxy(controller, udp, udp_dst, linux.IPPROTO.UDP, 0);
     }
 };
@@ -1222,6 +962,9 @@ fn replyPool(init: std.process.Init, ns: network.Namespace) !void {
     const src: linux.sockaddr.in = .{ .addr = be(u32, 0xc0a80702), .port = be(u16, 10000) };
     const dst: linux.sockaddr.in = .{ .addr = be(u32, 0xcb007101), .port = be(u16, 443) };
     var key = flow(src, dst, linux.IPPROTO.UDP);
+    const empty = try init.gpa.dupe(u8, "");
+    defer init.gpa.free(empty);
+    try pool.send(key, empty, 0);
     try pool.send(key, "a", 0);
     const first = pool.sockets.values()[0];
     key.dport = be(u16, 444);
@@ -1249,7 +992,7 @@ fn queuedReload(init: std.process.Init) !void {
     ;
     var net = try network.Network.init(init.io, init.gpa, &.{}, &.{"wan"}, .auto);
     defer net.deinit(init.io);
-    const socks = try Socks.init(linux.sockaddr.in{ .addr = be(u32, 0x7f000001), .port = be(u16, 1080) }, false);
+    const socks = try it.Socks.init(linux.sockaddr.in{ .addr = be(u32, 0x7f000001), .port = be(u16, 1080) }, false);
     defer socks.deinit();
     const dst: linux.sockaddr.in = .{ .addr = be(u32, 0xcb007101), .port = be(u16, 8443) };
     const target = "\x01\xcb\x00\x71\x01\x20\xfb";
@@ -1273,13 +1016,13 @@ fn queuedReload(init: std.process.Init) !void {
     defer proxy.stop();
 
     const src = blk: {
-        const sender = try dial(dst, linux.SOCK.DGRAM);
+        const sender = try it.dial(dst, linux.SOCK.DGRAM);
         defer _ = linux.close(sender);
         try proxy.stage(next);
         errdefer proxy.publish(null);
-        try writeBytes(sender, "queued");
-        try readable(net.udp);
-        break :blk try source(sender, linux.sockaddr.in);
+        try it.writeBytes(sender, "queued");
+        try it.readable(net.udp);
+        break :blk try it.source(sender, linux.sockaddr.in);
     };
     {
         // No live socket remains to recover the queued sender's tag.
@@ -1289,7 +1032,7 @@ fn queuedReload(init: std.process.Init) !void {
     }
     const control = try socks.handshake(null);
     defer _ = linux.close(control);
-    const udp = try bound(src, linux.SOCK.DGRAM);
+    const udp = try it.bound(src, linux.SOCK.DGRAM);
     defer _ = linux.close(udp);
     try check(linux.connect(udp, &dst, @sizeOf(linux.sockaddr.in)));
     try socks.datagram(udp, target, target, "queued");
@@ -1298,8 +1041,8 @@ fn queuedReload(init: std.process.Init) !void {
     const tags = c.bpf_object__find_map_by_name(second.object, "engwiz_sk_process") orelse return error.MissingMap;
     const other: abi.ProcessName = .{ .bytes = "other".* ++ @as([59]u8, @splat(0)) };
     try check(c.bpf_map__update_elem(tags, &udp, @sizeOf(i32), &other, @sizeOf(abi.ProcessName), c.BPF_EXIST));
-    try writeBytes(udp, "denied");
-    try eof(control);
+    try it.writeBytes(udp, "denied");
+    try it.eof(control);
     const key = flow(src, dst, linux.IPPROTO.UDP);
     try std.testing.expectEqual(other, (try second.process(key)).?);
     // First enablement and LRU eviction both leave only the socket's tag.
@@ -1317,18 +1060,18 @@ fn queuedReload(init: std.process.Init) !void {
     const tcp = blk: {
         try proxy.stage(disabled);
         errdefer proxy.publish(null);
-        const fd = try dial(dst, linux.SOCK.STREAM);
+        const fd = try it.dial(dst, linux.SOCK.STREAM);
         errdefer _ = linux.close(fd);
-        try readable(net.tcp);
-        try writeBytes(udp, "shutdown");
-        try readable(net.udp);
+        try it.readable(net.tcp);
+        try it.writeBytes(udp, "shutdown");
+        try it.readable(net.udp);
         try last.commit(&net, &second);
         proxy.publish(disabled);
         break :blk fd;
     };
     defer _ = linux.close(tcp);
-    try eof(tcp);
-    try readable(proxy.failureFd());
+    try it.eof(tcp);
+    try it.readable(proxy.failureFd());
     try expect(proxy.reap());
     var listeners = [_]linux.pollfd{ .{ .fd = net.tcp, .events = linux.POLL.IN }, .{ .fd = net.udp, .events = linux.POLL.IN } };
     try expect(try std.posix.poll(&listeners, 0) == 0);
@@ -1358,6 +1101,7 @@ fn reconnect(proxy: *@import("proxy.zig"), index: u32, other: u32) !void {
 }
 
 fn proxyIntegration(init: std.process.Init, client: network.Namespace, mode: ProxyMode) !void {
+    errdefer std.log.err("proxy mode: {t}", .{mode});
     const data: []const u8 = switch (mode) {
         .lan =>
         \\{"gateway":{"lan":["lan"]},
@@ -1413,9 +1157,9 @@ fn proxyIntegration(init: std.process.Init, client: network.Namespace, mode: Pro
         std.log.info("WAN only: DNS fast path, conflict direct/proxy, STUN direct and udp:false passed", .{});
         return;
     }
-    const v4 = try Socks.init(linux.sockaddr.in{ .addr = be(u32, 0x7f000001), .port = be(u16, 1080) }, false);
+    const v4 = try it.Socks.init(linux.sockaddr.in{ .addr = be(u32, 0x7f000001), .port = be(u16, 1080) }, false);
     defer v4.deinit();
-    const v6 = try Socks.init(linux.sockaddr.in6{ .addr = @as([15]u8, @splat(0)) ++ .{1}, .port = be(u16, 1081), .scope_id = 0, .flowinfo = 0 }, true);
+    const v6 = try it.Socks.init(linux.sockaddr.in6{ .addr = @as([15]u8, @splat(0)) ++ .{1}, .port = be(u16, 1081), .scope_id = 0, .flowinfo = 0 }, true);
     defer v6.deinit();
     const cases: ProxyCases = .{ .v4 = v4, .v6 = v6, .controller = &controller };
     if (mode == .original_ip) {
@@ -1432,40 +1176,40 @@ fn proxyIntegration(init: std.process.Init, client: network.Namespace, mode: Pro
         try expect(proxy.failureFd() == -1 and proxy.epoll == -1);
         const dst: linux.sockaddr.in = .{ .addr = be(u32, 0xcb007101), .port = be(u16, 8443) };
         const loopback: linux.sockaddr.in = .{ .addr = be(u32, 0x7f000001), .port = 0 };
-        const primary = try bound(loopback, linux.SOCK.DGRAM);
+        const primary = try it.bound(loopback, linux.SOCK.DGRAM);
         defer _ = linux.close(primary);
-        const backup = try bound(loopback, linux.SOCK.DGRAM);
+        const backup = try it.bound(loopback, linux.SOCK.DGRAM);
         defer _ = linux.close(backup);
         const servers = [2]i32{ primary, backup };
         var resolver = try gen.resolver;
         resolver.nameservers_len = servers.len;
         for (servers, 0..) |fd, i| {
-            const port = (try source(fd, linux.sockaddr.in)).port;
+            const port = (try it.source(fd, linux.sockaddr.in)).port;
             resolver.nameservers_buffer[i] = .{ .ip4 = .loopback(std.mem.bigToNative(u16, port)) };
         }
         gen.resolver = resolver;
-        const queued = try dial(dst, linux.SOCK.STREAM);
+        const queued = try it.dial(dst, linux.SOCK.STREAM);
         defer _ = linux.close(queued);
-        try readable(net.tcp);
-        const key = flow(try source(queued, linux.sockaddr.in), dst, linux.IPPROTO.TCP);
+        try it.readable(net.tcp);
+        const key = flow(try it.source(queued, linux.sockaddr.in), dst, linux.IPPROTO.TCP);
         try evict(&controller, "engwiz_routes", key);
         try expect(try controller.lookup(key) == null);
         gen.table = null;
         try proxy.start();
         const recovered = try v4.handshake("\x01\xcb\x00\x71\x01\x20\xfb");
         defer _ = linux.close(recovered);
-        try writeBytes(recovered, "recovered");
-        try expectBytes(queued, "recovered");
+        try it.writeBytes(recovered, "recovered");
+        try it.expectBytes(queued, "recovered");
         try v4.namedRelay(dst, &servers);
 
-        const pending = try dial(linux.sockaddr.in{ .addr = be(u32, 0xcb007101), .port = be(u16, 8443) }, linux.SOCK.STREAM);
+        const pending = try it.dial(linux.sockaddr.in{ .addr = be(u32, 0xcb007101), .port = be(u16, 8443) }, linux.SOCK.STREAM);
         defer _ = linux.close(pending);
-        const server = try accept(v4.listener);
+        const server = try it.accept(v4.listener);
         defer _ = linux.close(server);
-        try expectBytes(server, "\x05\x01\x00");
+        try it.expectBytes(server, "\x05\x01\x00");
         proxy.stop();
-        try eof(server);
-        try eof(pending);
+        try it.eof(server);
+        try it.eof(pending);
     } else {
         try dnsQuery(false, 'c', 101, 60);
         try dnsQuery(true, 'a', 101, 60);
@@ -1500,26 +1244,26 @@ const Direct = struct {
     udp: i32 = -1,
 
     fn open(self: *Direct) !void {
-        self.listener = try bound(self.dst, linux.SOCK.STREAM);
+        self.listener = try it.bound(self.dst, linux.SOCK.STREAM);
         errdefer _ = linux.close(self.listener);
-        self.udp = try bound(self.dst, linux.SOCK.DGRAM);
+        self.udp = try it.bound(self.dst, linux.SOCK.DGRAM);
     }
 
     fn exchange(self: Direct) !void {
-        const tcp = try dial(self.dst, linux.SOCK.STREAM);
+        const tcp = try it.dial(self.dst, linux.SOCK.STREAM);
         defer _ = linux.close(tcp);
-        const server = try accept(self.listener);
+        const server = try it.accept(self.listener);
         defer _ = linux.close(server);
         try send(tcp);
         try receive(server);
         try send(server);
         try receive(tcp);
-        const src = try source(tcp, linux.sockaddr.in);
+        const src = try it.source(tcp, linux.sockaddr.in);
         try expect((try self.controller.lookup(flow(src, self.dst, linux.IPPROTO.TCP))).?.action == .direct);
 
-        const udp = try dial(self.dst, linux.SOCK.DGRAM);
+        const udp = try it.dial(self.dst, linux.SOCK.DGRAM);
         defer _ = linux.close(udp);
-        const from = try source(udp, linux.sockaddr.in);
+        const from = try it.source(udp, linux.sockaddr.in);
         const key = flow(from, self.dst, linux.IPPROTO.UDP);
         try check(linux.connect(self.udp, &from, @sizeOf(@TypeOf(from))));
         try send(udp);
@@ -1547,7 +1291,7 @@ fn localService(controller: *Controller, ns: network.Namespace, dst: anytype, cl
         size: usize,
 
         fn run(ctx: @This()) !void {
-            const client = try bound(ctx.src, linux.SOCK.DGRAM);
+            const client = try it.bound(ctx.src, linux.SOCK.DGRAM);
             defer _ = linux.close(client);
             if (T == linux.sockaddr.in)
                 try std.posix.setsockopt(client, linux.SOL.IP, linux.IP.MTU_DISCOVER, std.mem.asBytes(&@as(i32, linux.IP.PMTUDISC_DONT)))
@@ -1555,8 +1299,8 @@ fn localService(controller: *Controller, ns: network.Namespace, dst: anytype, cl
                 try std.posix.setsockopt(client, linux.SOL.IPV6, linux.IPV6.MTU_DISCOVER, std.mem.asBytes(&@as(i32, linux.IPV6.PMTUDISC_DONT)));
             try check(linux.connect(client, &ctx.dst, @sizeOf(T)));
             const payload: [3000]u8 = @splat('x');
-            try writeBytes(client, payload[0..ctx.size]);
-            try readable(ctx.fd);
+            try it.writeBytes(client, payload[0..ctx.size]);
+            try it.readable(ctx.fd);
             var buf: [payload.len]u8 = undefined;
             try std.testing.expectEqual(ctx.size, linux.read(ctx.fd, &buf, buf.len));
             try send(ctx.fd);
@@ -1564,7 +1308,7 @@ fn localService(controller: *Controller, ns: network.Namespace, dst: anytype, cl
             try receive(client);
         }
     };
-    const service = try bound(dst, linux.SOCK.DGRAM);
+    const service = try it.bound(dst, linux.SOCK.DGRAM);
     defer _ = linux.close(service);
     try check(linux.connect(service, &client_addr, @sizeOf(T)));
     try ns.withNetns(Exchange{ .controller = controller, .fd = service, .dst = dst, .src = client_addr, .size = size }, Exchange.run);
@@ -1656,9 +1400,8 @@ fn expectPeerDetached(index: u32) !void {
 
 fn interfaces(init: std.process.Init, first: network.Namespace, rules: *const Policy) !void {
     const io = init.io;
-    const second = try network.Namespace.init();
+    const second = try it.topology(io, "lan2", "8");
     defer second.deinit();
-    try topology(io, second, "lan2", "8");
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = "/proc/sys/net/ipv4/ip_forward", .data = "1" });
     try std.testing.expectError(error.DuplicateInterface, network.Network.init(io, init.gpa, &.{ "lan", "lan" }, &.{}, .auto));
     const clients = [_]network.Namespace{ first, second };
@@ -1676,6 +1419,7 @@ fn interfaces(init: std.process.Init, first: network.Namespace, rules: *const Po
         .{ .mode = .single_arm, .lan = names[0..1], .wan = names[0..1], .count = 1 },
         .{ .mode = .mixed, .lan = &names, .wan = &.{ "lan", "wan" }, .count = 3 },
     }) |case| {
+        errdefer std.log.err("routing interfaces: {t}", .{case.mode});
         var net = try network.Network.init(io, init.gpa, case.lan, case.wan, .auto);
         defer net.deinit(io);
         if (case.mode == .multi_lan) {
@@ -1768,7 +1512,7 @@ fn bootstrap(init: std.process.Init) !void {
             var pair: [2]Query = undefined;
             for (&pair, [_]u16{ 1, 28 }) |*q, kind| {
                 var len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
-                try readable(fd);
+                try it.readable(fd);
                 const n = linux.recvfrom(fd, &q.msg, q.msg.len, 0, @ptrCast(&q.peer), &len);
                 try check(n);
                 try expect(n == q.msg.len and (try @import("dns_wire.zig").query(&q.msg)).qtype == kind);
@@ -1781,28 +1525,29 @@ fn bootstrap(init: std.process.Init) !void {
             reply[2] = 0x83;
             reply[7] = @intFromBool(partial);
             try check(linux.sendto(udp, &reply, if (partial) reply.len else q.msg.len, 0, @ptrCast(&q.peer), @sizeOf(linux.sockaddr.in)));
-            const client = try accept(tcp);
+            const client = try it.accept(tcp);
             errdefer _ = linux.close(client);
-            try expectBytes(client, &("\x00\x1b".* ++ q.msg));
+            try it.expectBytes(client, &("\x00\x1b".* ++ q.msg));
             return client;
         }
     };
     const loopback: linux.sockaddr.in = .{ .addr = be(u32, 0x7f000001), .port = 0 };
-    const udp = try bound(loopback, linux.SOCK.DGRAM);
+    const udp = try it.bound(loopback, linux.SOCK.DGRAM);
     defer _ = linux.close(udp);
-    const addr = try source(udp, linux.sockaddr.in);
-    const tcp = try bound(addr, linux.SOCK.STREAM);
+    const addr = try it.source(udp, linux.sockaddr.in);
+    const tcp = try it.bound(addr, linux.SOCK.STREAM);
     defer _ = linux.close(tcp);
     var conf = try Conf.init(init.io);
     conf.attempts = 1;
     conf.nameservers_buffer[0] = .{ .ip4 = .loopback(std.mem.bigToNative(u16, addr.port)) };
 
-    const backup = try bound(loopback, linux.SOCK.DGRAM);
+    const backup = try it.bound(loopback, linux.SOCK.DGRAM);
     defer _ = linux.close(backup);
-    conf.nameservers_buffer[1] = .{ .ip4 = .loopback(std.mem.bigToNative(u16, (try source(backup, linux.sockaddr.in)).port)) };
+    conf.nameservers_buffer[1] = .{ .ip4 = .loopback(std.mem.bigToNative(u16, (try it.source(backup, linux.sockaddr.in)).port)) };
 
     const Case = enum { silent, truncated, unrouted, v6_first, v4_first, v6_only, no_route, stalled };
     for (std.enums.values(Case)) |case| {
+        errdefer std.log.err("DNS bootstrap case: {t}", .{case});
         const server = if (case == .stalled or case == .silent) backup else udp;
         conf.nameservers_len = if (server == backup) 2 else 1;
         conf.timeout_seconds = if (case == .silent) 5 else 1;
@@ -1856,14 +1601,14 @@ fn bootstrap(init: std.process.Init) !void {
                     const client = try Worker.truncate(udp, tcp, q, true);
                     defer _ = linux.close(client);
                     std.mem.writeInt(u16, buf[0..2], @intCast(end), .big);
-                    try writeBytes(client, buf[0 .. end + 2]);
+                    try it.writeBytes(client, buf[0 .. end + 2]);
                 } else try check(linux.sendto(server, body.ptr, end, 0, @ptrCast(&q.peer), @sizeOf(linux.sockaddr.in)));
             }
             if (case == .stalled) {
                 // Only half of the original second remains for TCP.
                 var fds = [_]linux.pollfd{.{ .fd = stalled, .events = linux.POLL.IN }};
                 try expect(try std.posix.poll(&fds, 800) == 1);
-                try eof(stalled);
+                try it.eof(stalled);
             }
         }
         if (case == .silent) {
@@ -1885,7 +1630,7 @@ fn argvWorker(expected: []const u8, result: *anyerror!void) void {
 
 fn checkArgvTag(expected: []const u8) !void {
     try check(linux.prctl(@backingInt(linux.PR.SET_NAME), @intFromPtr("argv-worker"), 0, 0, 0));
-    const fd = try socket(linux.AF.INET, linux.SOCK.DGRAM);
+    const fd = try it.socket(linux.AF.INET, linux.SOCK.DGRAM);
     defer _ = linux.close(fd);
     var name: abi.ProcessName = undefined;
     const rc = c.bpf_map_lookup_elem(linux.STDIN_FILENO, &fd, &name);
@@ -1911,6 +1656,7 @@ fn argvCapture(init: std.process.Init, controller: *const Controller) !void {
         .{ "", comm },
     }) |case| {
         const arg, const expected = case;
+        errdefer std.log.err("argv[0] length: {d}, expected tag: {s}", .{ arg.len, expected });
         const pid = linux.fork();
         try check(pid);
         if (pid == 0) {
@@ -1925,26 +1671,8 @@ fn argvCapture(init: std.process.Init, controller: *const Controller) !void {
     std.log.info("PROCESS-NAME: long argv[0], basename limits and comm fallback passed", .{});
 }
 
-pub fn main(init: std.process.Init) !void {
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len == 2 and std.mem.eql(u8, args[1], "--update")) return @import("update_test.zig").run(init);
-    if (args.len == 3 and std.mem.eql(u8, args[1], "--argv-tag")) {
-        var result: anyerror!void = undefined;
-        const thread = try std.Thread.spawn(.{}, argvWorker, .{ args[2], &result });
-        thread.join();
-        return result;
-    }
-    try check(linux.unshare(linux.CLONE.NEWNET));
+fn routingConfig(init: std.process.Init) !@import("config.zig").Config {
     const io = init.io;
-    const client = try network.Namespace.init();
-    defer client.deinit();
-    try topology(io, client, "lan", "7");
-    try bootstrap(init);
-    try unknownDomain(init);
-    try dnsProjection(init);
-    try proxyIntegration(init, client, .lan);
-    try proxyIntegration(init, client, .wan);
-    try proxyIntegration(init, client, .original_ip);
     const config = @import("config.zig");
     const arena = init.arena.allocator();
     const settings = try config.parseSettings(init.arena, io, "integration",
@@ -1962,7 +1690,12 @@ pub fn main(init: std.process.Init) !void {
     }
     try pending.addDomain(arena, .exact, "last.test", try pending.slot(arena, .{ .action = .proxy, .outbound = 2 }));
     try pending.addService(arena, linux.IPPROTO.UDP, 0, (try pending.slot(arena, .{ .mark = 42 })).bits);
-    var cfg = try plan.finish(io, .{});
+    return plan.finish(io, .{});
+}
+
+fn routing(init: std.process.Init, client: network.Namespace) !void {
+    const io = init.io;
+    var cfg = try routingConfig(init);
     defer cfg.deinit();
     const rules = &cfg.policy;
 
@@ -1979,19 +1712,17 @@ pub fn main(init: std.process.Init) !void {
     for ([_]bool{ true, false }) |ethernet| {
         try setupWan(io, ethernet);
         if (ethernet) {
-            try queuedReload(init);
-            try proxyIntegration(init, client, .both);
             var net = try network.Network.init(io, init.gpa, &.{}, &.{"wan"}, .auto);
             defer net.deinit(io);
             var controller = try Controller.init(init.gpa, &net, rules);
             defer controller.deinit();
             try expect(controller.links.count() == 9);
-            try argvCapture(init, &controller);
             const gateway: Gateway = .{ .net = &net, .controller = &controller, .rules = rules };
             try gateway.exercise();
             std.log.info("WAN only: proxy exchange passed", .{});
         }
         for ([_]network.LinkMode{ .auto, .veth }) |mode| {
+            errdefer std.log.err("routing: {s} WAN, link mode {t}", .{ if (ethernet) "L2" else "L3", mode });
             {
                 var net = try network.Network.init(io, init.gpa, &.{"lan"}, &.{"wan"}, mode);
                 defer net.deinit(io);
@@ -2007,7 +1738,155 @@ pub fn main(init: std.process.Init) !void {
             try expect(c.if_nametoindex("engwiz-host") == 0);
         }
         if (!ethernet) try interfaces(init, client, rules);
-        try ip(io, &.{ "ip", "link", "del", "wan" });
+        try it.ip(io, &.{ "ip", "link", "del", "wan" });
     }
-    try @import("reload_test.zig").run(init);
+}
+
+const Suite = enum {
+    dns,
+    routing,
+    proxy,
+    process,
+    reload,
+    update,
+
+    fn run(suite: Suite, init: std.process.Init) !void {
+        const io = init.io;
+        try check(linux.unshare(linux.CLONE.NEWNET));
+        if (suite == .reload or suite == .update) {
+            // Discard daemon sockets, configs and caches even if the worker crashes.
+            try check(linux.unshare(linux.CLONE.NEWNS));
+            try check(linux.mount(null, "/", null, linux.MS.REC | linux.MS.PRIVATE, 0));
+            try check(linux.mount("tmpfs", "/tmp", "tmpfs", 0, 0));
+            if (suite == .reload) return @import("reload_test.zig").run(init);
+            return @import("update_test.zig").run(init);
+        }
+
+        const client = try it.topology(io, "lan", "7");
+        defer client.deinit();
+        switch (suite) {
+            .dns => {
+                try bootstrap(init);
+                try unknownDomain(init);
+                try dnsProjection(init);
+            },
+            .routing => try routing(init, client),
+            .proxy => {
+                try proxyIntegration(init, client, .lan);
+                try proxyIntegration(init, client, .wan);
+                try proxyIntegration(init, client, .original_ip);
+                try setupWan(io, true);
+                try proxyIntegration(init, client, .both);
+            },
+            .process => {
+                try setupWan(io, true);
+                try queuedReload(init);
+                var cfg = try routingConfig(init);
+                defer cfg.deinit();
+                var net = try network.Network.init(io, init.gpa, &.{}, &.{"wan"}, .auto);
+                defer net.deinit(io);
+                var controller = try Controller.init(init.gpa, &net, &cfg.policy);
+                defer controller.deinit();
+                try argvCapture(init, &controller);
+            },
+            .reload, .update => unreachable,
+        }
+    }
+};
+
+fn waitWorker(io: std.Io, child: *std.process.Child, stop_fd: i32) !std.process.Child.Term {
+    const fd = try network.descriptor(linux.pidfd_open(child.id.?, 0));
+    defer _ = linux.close(fd);
+    var fds = [_]linux.pollfd{
+        .{ .fd = stop_fd, .events = linux.POLL.IN },
+        .{ .fd = fd, .events = linux.POLL.IN },
+    };
+    _ = try std.posix.poll(&fds, -1);
+    if (fds[0].revents != 0) return error.Interrupted;
+    return child.wait(io);
+}
+
+fn runChild(io: std.Io, exe: []const u8, suite: Suite, stop_fd: i32) !bool {
+    var child = try std.process.spawn(io, .{ .argv = &.{ exe, "--suite", @tagName(suite) }, .pgid = 0 });
+    const pid = child.id.?;
+    const worker = waitWorker(io, &child, stop_fd);
+
+    // Stop the entire group before reaping, including on interruption or wait failure.
+    const rc = linux.kill(-pid, .KILL);
+    child.kill(io);
+    const leftover = linux.errno(rc) != .SRCH;
+    if (leftover) try check(rc);
+    var status: i32 = undefined;
+    while (true) {
+        const result = linux.waitpid(-pid, &status, 0);
+        switch (linux.errno(result)) {
+            .CHILD => break,
+            .INTR => continue,
+            else => try check(result),
+        }
+    }
+    const term = try worker;
+    if (!term.success()) std.log.err("{t}: {f}", .{ suite, term });
+    if (leftover) std.log.err("{t}: cleaned up leftover processes", .{suite});
+    return term.success() and !leftover;
+}
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--argv-tag")) {
+        var result: anyerror!void = undefined;
+        const thread = try std.Thread.spawn(.{}, argvWorker, .{ args[2], &result });
+        thread.join();
+        return result;
+    }
+    var mask = std.posix.sigemptyset();
+    std.posix.sigaddset(&mask, .INT);
+    std.posix.sigaddset(&mask, .TERM);
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--suite")) {
+        std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &mask, null);
+        const suite = std.meta.stringToEnum(Suite, args[2]) orelse return error.UnknownSuite;
+        return suite.run(init);
+    }
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--list")) {
+        inline for (comptime std.meta.fieldNames(Suite)) |name|
+            try std.Io.File.stdout().writeStreamingAll(io, name ++ "\n");
+        return;
+    }
+    const filter: []const u8 = if (args.len == 1)
+        ""
+    else if (args.len == 2 and std.mem.eql(u8, args[1], "--update"))
+        "update"
+    else if (args.len == 3 and std.mem.eql(u8, args[1], "--filter") and
+        args[2].len != 0 and std.mem.findAny(u8, args[2], &std.ascii.whitespace) == null)
+        args[2]
+    else {
+        std.log.err("usage: engwiz-integration [--list | --filter <substring> | --update]", .{});
+        return error.InvalidArguments;
+    };
+
+    const exe = try std.process.executablePathAlloc(io, init.arena.allocator());
+    std.posix.sigprocmask(std.posix.SIG.BLOCK, &mask, null);
+    const stop_fd = try std.posix.signalfd(-1, &mask, linux.SFD.CLOEXEC);
+    defer _ = linux.close(stop_fd);
+    try check(linux.prctl(@backingInt(linux.PR.SET_CHILD_SUBREAPER), 1, 0, 0, 0));
+    const start = std.Io.Clock.boot.now(io);
+    var passed: usize = 0;
+    var failed: usize = 0;
+    for (std.meta.tags(Suite)) |suite| {
+        if (std.mem.find(u8, @tagName(suite), filter) == null) continue;
+        std.log.info("RUN {t}", .{suite});
+        const before = std.Io.Clock.boot.now(io);
+        const ok = try runChild(io, exe, suite, stop_fd);
+        const elapsed = before.durationTo(std.Io.Clock.boot.now(io));
+        std.log.info("{s} {t} ({d} ms)", .{ if (ok) "PASS" else "FAIL", suite, elapsed.toMilliseconds() });
+        if (ok) passed += 1 else failed += 1;
+    }
+    if (passed + failed == 0) {
+        std.log.err("no integration suite matches '{s}'", .{filter});
+        return error.NoMatchingSuite;
+    }
+    const total = start.durationTo(std.Io.Clock.boot.now(io));
+    std.log.info("integration: {d} passed, {d} failed ({d} ms)", .{ passed, failed, total.toMilliseconds() });
+    if (failed != 0) return error.IntegrationFailed;
 }
