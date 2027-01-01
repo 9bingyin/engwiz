@@ -1,0 +1,270 @@
+const std = @import("std");
+const linux = std.os.linux;
+const EP = linux.EPOLL;
+const Io = std.Io;
+const IpAddress = Io.net.IpAddress;
+const Allocator = std.mem.Allocator;
+const abi = @import("../net/abi.zig");
+const config = @import("../config/compile.zig");
+const Controller = @import("../net/controller.zig");
+const DomainTable = @import("../dns/service.zig").DomainTable;
+const resolver = @import("../dns/resolver.zig");
+const errors = @import("../errors.zig");
+const network = @import("../net/network.zig");
+const retry = network.retry;
+const sniff = @import("../sniff/sniff.zig");
+const socks = @import("socks5.zig");
+const Proxy = @import("proxy.zig");
+pub const never = std.math.maxInt(i64);
+pub const Datagram = [std.math.maxInt(u16)]u8;
+
+pub const Generation = struct {
+    gpa: Allocator,
+    id: u64,
+    refs: std.atomic.Value(usize) = .init(1),
+    arena: std.heap.ArenaAllocator,
+    cfg: config.Config,
+    enabled: bool = false,
+    nodes: []IpAddress = &.{},
+    resolver: anyerror!Io.net.HostName.ResolvConf = error.NoNameServer,
+    // Only the current generation may access these live services.
+    table: ?*DomainTable = null,
+    controller: *const Controller = undefined,
+
+    pub fn create(gpa: Allocator, id: u64) !*Generation {
+        const gen = try gpa.create(Generation);
+        gen.* = .{ .gpa = gpa, .id = id, .arena = .init(gpa), .cfg = undefined };
+        return gen;
+    }
+
+    pub fn load(io: Io, gpa: Allocator, id: u64, path: []const u8, data: ?[]const u8) !*Generation {
+        const gen = try Generation.create(gpa, id);
+        errdefer gpa.destroy(gen);
+        errdefer gen.arena.deinit();
+        gen.cfg = if (data) |json| try config.parse(&gen.arena, io, path, json) else try config.load(&gen.arena, io, path);
+        gen.enabled = gen.cfg.policy.usesProxy();
+        return gen;
+    }
+
+    pub fn resolve(self: *Generation, io: Io, bootstrap: anyerror!Io.net.HostName.ResolvConf, stop_fd: i32) !void {
+        self.nodes = try self.arena.allocator().alloc(IpAddress, self.cfg.settings.outbounds.count());
+        for (self.cfg.settings.outbounds.values(), self.nodes) |out, *node|
+            node.* = try resolver.resolveUntil(io, self.gpa, out.address, bootstrap, std.math.maxInt(i64), stop_fd);
+    }
+
+    pub fn retain(self: *Generation) *Generation {
+        _ = self.refs.fetchAdd(1, .monotonic);
+        return self;
+    }
+
+    pub fn release(self: *Generation) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        self.cfg.deinit();
+        self.arena.deinit();
+        self.gpa.destroy(self);
+    }
+};
+
+const Socket = struct {
+    fd: i32 = -1,
+    events: u32 = 0,
+
+    pub fn interest(self: *Socket, proxy: *Proxy, id: u64, events: u32) !void {
+        if (events == self.events) return;
+        const op: u32 = if (events == 0) EP.CTL_DEL else if (self.events == 0) EP.CTL_ADD else EP.CTL_MOD;
+        try proxy.watch(self.fd, op, events, id);
+        self.events = events;
+    }
+};
+
+pub const Session = struct {
+    id: u64,
+    flow: abi.Flow,
+    phase: union(enum) { sniffing: ?abi.Route, connecting, handshake, resolving: resolver.Lookup, relay, blocked } = .{ .sniffing = null },
+    deadline: i64 = never,
+    // Front is the accepted TCP or connected UDP socket. Back is always TCP:
+    // upstream transport for streams, association control for proxied datagrams.
+    front: Socket = .{},
+    back: Socket = .{},
+    target: socks.Target,
+    name: [std.Io.net.HostName.max_len]u8 = undefined,
+    intercepted: abi.Route,
+    claimed: bool = false,
+    index: u32 = 0,
+    gen: ?*Generation = null,
+    generation: u64 = 0,
+    process_name: ?abi.ProcessName = null,
+    detected_protocol: ?sniff.Protocol = null,
+    route_host: ?[]const u8 = null,
+    projection: ?abi.Projection = null,
+    outbound: u32 = 0,
+    handshake: socks.Handshake = undefined,
+    sniffer: ?*sniff.Session = null,
+    stream: ?*Duplex = null,
+    queue: Queue = .{},
+
+    pub fn address(self: *const Session) abi.Address {
+        return .{ .ip = self.flow.dst, .version = self.flow.version };
+    }
+
+    pub fn setHost(self: *Session, name: []const u8) void {
+        const dest = self.name[0..name.len];
+        @memcpy(dest, name);
+        self.target.domain = dest;
+    }
+
+    pub fn prepare(self: *Session, cfg: *const config.Config, gpa: Allocator, now_ms: i64) !?abi.Route {
+        const host = self.target.domain;
+        const ip = self.address();
+        const l4 = self.flow.protocol;
+        const port = self.target.ip.getPort();
+        self.sniffer = try cfg.beginFlowSniff(gpa, host, self.projection, ip, l4, port, now_ms, self.process_name);
+        if (self.sniffer == null) {
+            // A queued first packet can carry an outbound index from the previous object.
+            const action = try cfg.policy.matchFlow(host, self.projection, ip, l4, port, null, self.process_name);
+            if (action.action != .proxy or host != null or cfg.policy.matchProcess(self.process_name).skip) return action;
+            if (l4 == linux.IPPROTO.UDP and !(try cfg.settings.outbound(action.outbound)).udp) return action;
+            self.sniffer = try cfg.beginDestinationSniff(gpa, self.projection, ip, l4, port, now_ms) orelse return action;
+            self.phase = .{ .sniffing = action };
+        }
+        return null;
+    }
+
+    pub fn finishSniff(self: *Session, cfg: *const config.Config, result: sniff.Result) !abi.Route {
+        const protocol = if (result == .found) result.found.protocol else null;
+        const detected = if (result == .found) result.found.domain else null;
+        self.detected_protocol = protocol;
+        if (self.target.domain == null) {
+            if (detected) |name| {
+                self.setHost(name);
+                self.route_host = self.target.domain;
+                if (!cfg.settings.sniffing.override_destination) self.target.domain = null;
+            }
+        }
+        if (self.phase.sniffing) |fixed_route| return fixed_route;
+        return cfg.policy.matchFlow(self.target.domain orelse self.route_host, self.projection, self.address(), self.flow.protocol, self.target.ip.getPort(), protocol, self.process_name);
+    }
+
+    pub fn releaseGeneration(self: *Session) void {
+        if (self.gen) |gen| gen.release();
+        self.gen = null;
+    }
+
+    pub fn revalidate(self: *Session, next: *Generation) !void {
+        const prev = self.gen.?;
+        if (prev == next) return;
+        if (self.index == 0 and self.process_name == null) self.process_name = try next.controller.process(self.flow);
+        var buf: [Io.net.HostName.max_len]u8 = undefined;
+        const snapshot: DomainTable.Snapshot = if (next.table) |table| table.lookup(&buf, self.address()) else .{};
+        // A missing or ambiguous reverse mapping does not invalidate the original DNS binding.
+        const dns_host = snapshot.host orelse if (self.route_host == null) self.target.domain else null;
+        const policy = &next.cfg.policy;
+        const port = self.target.ip.getPort();
+        const sniffed = for (policy.sniffers) |entry| {
+            if (entry.protocol == self.detected_protocol and entry.accepts(self.flow.protocol, port))
+                break try policy.shouldSniffFlow(dns_host, snapshot.projection, self.address(), self.flow.protocol, port, self.process_name);
+        } else false;
+        const host = dns_host orelse if (sniffed) self.route_host else null;
+        const action = try policy.matchFlow(host, snapshot.projection, self.address(), self.flow.protocol, port, if (sniffed) self.detected_protocol else null, self.process_name);
+        switch (action.action) {
+            .block => return error.Blocked,
+            .direct => if (self.outbound != 0) return error.Blocked,
+            .proxy => {
+                if (self.outbound == 0) return error.Blocked;
+                const old = try prev.cfg.settings.outbound(self.outbound);
+                const out = try next.cfg.settings.outbound(action.outbound);
+                if (!prev.nodes[self.outbound - 1].eql(&next.nodes[action.outbound - 1]) or
+                    !std.mem.eql(u8, old.username orelse "", out.username orelse "") or
+                    !std.mem.eql(u8, old.password orelse "", out.password orelse "")) return error.Blocked;
+            },
+        }
+        self.outbound = action.outbound;
+        self.gen = next.retain();
+        prev.release();
+    }
+
+    pub fn reusable(self: *Session, current: *Generation, cached: abi.CachedRoute, process: ?abi.ProcessName) bool {
+        return self.generation == current.id and self.index == cached.ifindex and
+            std.meta.eql(self.intercepted, cached.route) and std.meta.eql(self.process_name, process);
+    }
+
+    pub fn destroy(self: *Session, proxy: *Proxy) void {
+        const gpa = proxy.gpa;
+        if (self.front.fd >= 0) _ = linux.close(self.front.fd);
+        if (self.back.fd >= 0) _ = linux.close(self.back.fd);
+        if (self.claimed) proxy.release(self.flow);
+        if (self.sniffer) |state| gpa.destroy(state);
+        if (self.stream) |stream| gpa.destroy(stream);
+        self.queue.clear(gpa);
+        self.releaseGeneration();
+        gpa.destroy(self);
+    }
+};
+
+const Pipe = struct {
+    bytes: [16 * 1024]u8 = undefined,
+    start: usize = 0,
+    end: usize = 0,
+    eof: bool = false,
+
+    pub fn move(self: *Pipe, src: i32, dst: i32) !bool {
+        if (self.eof) return false;
+        const reading = self.end == 0;
+        if (reading) {
+            const n = linux.read(src, &self.bytes, self.bytes.len);
+            if (retry(n)) return false;
+            try errors.check(n);
+            if (n == 0) {
+                self.eof = true;
+                const rc = linux.shutdown(dst, linux.SHUT.WR);
+                if (linux.errno(rc) != .NOTCONN) try errors.check(rc);
+                return true;
+            }
+            self.end = n;
+        }
+        const data = self.bytes[self.start..self.end];
+        const n = linux.sendto(dst, data.ptr, data.len, linux.MSG.NOSIGNAL, null, 0);
+        if (retry(n)) return reading;
+        try errors.check(n);
+        if (n == 0) return error.ShortWrite;
+        self.start += n;
+        if (self.start == self.end) {
+            self.start = 0;
+            self.end = 0;
+        }
+        return true;
+    }
+
+    pub fn events(read: *const Pipe, write: *const Pipe) u32 {
+        var mask: u32 = if (!read.eof and read.end == 0) EP.IN else 0;
+        if (write.end != 0) mask |= EP.OUT;
+        return mask;
+    }
+};
+
+pub const Duplex = struct { up: Pipe = .{}, down: Pipe = .{} };
+
+pub const Queue = struct {
+    packets: [8][]u8 = undefined,
+    count: usize = 0,
+    bytes: usize = 0,
+
+    pub fn clear(self: *Queue, gpa: Allocator) void {
+        for (self.packets[0..self.count]) |data| gpa.free(data);
+        self.count = 0;
+        self.bytes = 0;
+    }
+
+    pub fn full(self: *const Queue) bool {
+        return self.count == self.packets.len or self.bytes >= @sizeOf(Datagram);
+    }
+
+    pub fn append(self: *Queue, gpa: Allocator, data: []const u8) !bool {
+        // Admit the complete datagram that reaches the byte budget, then stop.
+        if (self.full()) return false;
+        self.packets[self.count] = try gpa.dupe(u8, data);
+        self.count += 1;
+        self.bytes += data.len;
+        return true;
+    }
+};

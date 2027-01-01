@@ -25,65 +25,59 @@
       perSystem =
         { pkgs, ... }:
         let
-          kernels = {
-            inherit (pkgs) linux linux_latest linux_testing;
-          };
-          e2e = kernel: import ./tests/e2e.nix { inherit pkgs kernel; };
-          load =
-            kernel:
-            import ./tests/e2e.nix {
-              inherit pkgs kernel;
-              load = true;
+          kernels = import ./nix/kernels.nix { inherit pkgs; };
+          engwiz = import ./nix/package.nix { inherit pkgs kernels; };
+          runner = pkgs.writeShellApplication {
+            name = "engwiz-test";
+            runtimeInputs = with pkgs; [
+              zig
+              pkg-config
+              qemu_test
+              cpio
+              xz
+              glibc.bin
+              coreutils
+              findutils
+              gnugrep
+              bash
+            ];
+            runtimeEnv = {
+              PKG_CONFIG_PATH = pkgs.lib.makeSearchPathOutput "dev" "lib/pkgconfig" [
+                pkgs.libbpf
+                pkgs.pcre2
+              ];
+              KERNELS = pkgs.lib.concatStringsSep "\n" (
+                map (
+                  { aliases, kernel, ... }:
+                  "${pkgs.lib.concatStringsSep "," aliases} ${kernel}/bzImage ${kernel.modules}/lib/modules/${kernel.modDirVersion}"
+                ) kernels
+              );
+              BUSYBOX = "${pkgs.busybox}/bin/busybox";
+              IP = "${pkgs.iproute2}/bin/ip";
+              BPFTOOL = "${pkgs.bpftools}/bin/bpftool";
             };
+            text = ''exec bash tests/run.sh "$@"'';
+          };
         in
         {
           treefmt = {
             projectRootFile = "flake.nix";
+            settings.global.excludes = [ "zig-pkg/**" ];
             programs = {
               nixfmt.enable = true;
               zig.enable = true;
             };
           };
 
-          packages = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 {
-            e2e = e2e kernels.linux_latest;
-            e2e-linux = e2e kernels.linux;
-            e2e-linux_latest = e2e kernels.linux_latest;
-            e2e-linux_testing = e2e kernels.linux_testing;
-            load = load kernels.linux_latest;
-            load-linux = load kernels.linux;
-            load-linux_latest = load kernels.linux_latest;
-            load-linux_testing = load kernels.linux_testing;
+          packages = {
+            inherit engwiz;
+            default = engwiz;
+          };
 
-            test-vm = pkgs.writeShellApplication {
-              name = "test-vm";
-              runtimeInputs = with pkgs; [
-                zig
-                pkg-config
-                qemu_test
-                cpio
-                xz
-                glibc.bin
-                coreutils
-                findutils
-                gnugrep
-                bash
-              ];
-              runtimeEnv = {
-                PKG_CONFIG_PATH = pkgs.lib.makeSearchPathOutput "dev" "lib/pkgconfig" [
-                  pkgs.libbpf
-                  pkgs.pcre2
-                ];
-                KERNELS = pkgs.lib.concatStringsSep "\n" (
-                  pkgs.lib.mapAttrsToList (
-                    name: kernel: "${name} ${kernel}/bzImage ${kernel.modules}/lib/modules/${kernel.modDirVersion}"
-                  ) kernels
-                );
-                BUSYBOX = "${pkgs.busybox}/bin/busybox";
-                IP = "${pkgs.iproute2}/bin/ip";
-                BPFTOOL = "${pkgs.bpftools}/bin/bpftool";
-              };
-              text = ''exec bash tests/vm.sh "$@"'';
+          apps = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 {
+            test = {
+              program = pkgs.lib.getExe runner;
+              meta.description = "Run Engwiz test suites";
             };
           };
 

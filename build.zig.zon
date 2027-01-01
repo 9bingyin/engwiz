@@ -3,5 +3,28 @@
     .fingerprint = 0x3c590fc58ed88fb7,
     .version = "0.1.0",
     .minimum_zig_version = "0.17.1",
-    .paths = .{ "build.zig", "build.zig.zon", "src" },
+    .dependencies = .{
+        .bpf = .{
+            .url = "https://github.com/libbpf/libbpf/archive/refs/tags/v1.8.0.tar.gz",
+            .hash = "N-V-__8AAKrPRQA_0-o006VlH6_GEFr1mA9eebRCQSY-m4UD",
+            .lazy = true,
+        },
+        .elf = .{
+            // Zig 0.17.1 cannot unpack upstream's .tar.bz2, and Sourceware Git fetches time out.
+            .url = "https://github.com/sailfishos-mirror/elfutils/archive/62563002d86d182bbf6a9689983629aaa075f505.tar.gz",
+            .hash = "N-V-__8AAAd6MQH31d7ZuKvMM0zwrbNF9FZU9wkKtqoWUWAE",
+            .lazy = true,
+        },
+        .z = .{
+            .url = "https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz",
+            .hash = "N-V-__8AAH8jNwDPTrkJ1_Rx__jQMDeVEmuPIIHps-wt3xza",
+            .lazy = true,
+        },
+        .pcre2 = .{
+            .url = "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.50/pcre2-10.50.tar.gz",
+            .hash = "pcre2-10.50.0-IZ6r6yecqAAyqCSTBb9uFh2ltL_9Gp7Q87HolZ2eK3zf",
+            .lazy = true,
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "build", "src" },
 }
