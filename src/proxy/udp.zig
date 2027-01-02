@@ -197,29 +197,40 @@ pub fn assocReady(self: *Proxy, a: *Association, control: bool, packet: *Datagra
     const handshake = a.phase.handshake;
     const bound = try handshake.advance(a.control.fd) orelse
         return a.control.interest(self, a.id + 1, if (handshake.events() == linux.POLL.IN) EP.IN else EP.OUT);
+    const index = a.key.outbound - 1;
+    const out = &self.current.cfg.settings.outbounds.values()[index];
+    if (try relayAddress(bound, self.current.nodes[index], out.server())) |peer|
+        return startRelay(self, a, peer);
+
+    // A distinct relay hostname needs marked DNS. Copy it before releasing the handshake.
+    const value = try resolver.Lookup.init(bound.domain.?, bound.ip.getPort(), a.deadline);
+    const lookup = try self.gpa.create(resolver.Lookup);
+    lookup.* = value;
+    a.releaseSetup(self.gpa);
+    a.phase = .{ .resolving = lookup };
+    try a.control.interest(self, a.id + 1, EP.IN);
+    return resolveNext(self, a, error.NoNameServer);
+}
+
+fn normalize(ip: IpAddress) IpAddress {
+    return switch (ip) {
+        .ip4 => ip,
+        .ip6 => |v6| IpAddress.fromIp6(v6),
+    };
+}
+
+fn relayAddress(bound: outbound.Target, node: IpAddress, server: []const u8) !?IpAddress {
     const port = bound.ip.getPort();
     if (port == 0) return error.InvalidRelay;
-    if (bound.domain) |host| {
-        if (IpAddress.parse(host, port)) |ip| return startRelay(self, a, ip) else |_| {}
-        const out = self.current.cfg.settings.outbounds.values()[a.key.outbound - 1];
-        if (!std.ascii.eqlIgnoreCase(host, out.server())) {
-            // A distinct relay hostname is only known after ASSOCIATE. Never
-            // call the unmarked system resolver after TCX is attached.
-            // The relay name borrows handshake storage until the phase changes.
-            const value = try resolver.Lookup.init(host, port, a.deadline);
-            const lookup = try self.gpa.create(resolver.Lookup);
-            lookup.* = value;
-            a.releaseSetup(self.gpa);
-            a.phase = .{ .resolving = lookup };
-            try a.control.interest(self, a.id + 1, EP.IN);
-            return resolveNext(self, a, error.NoNameServer);
-        }
-    } else switch (bound.ip) {
-        inline else => |ip| if (!std.mem.allEqual(u8, &ip.bytes, 0)) return startRelay(self, a, bound.ip),
+    var fallback = node;
+    fallback.setPort(port);
+    const addr = if (bound.domain) |host| IpAddress.parse(host, port) catch {
+        return if (std.ascii.eqlIgnoreCase(host, server)) fallback else null;
+    } else bound.ip;
+    const peer = normalize(addr);
+    switch (peer) {
+        inline else => |ip| return if (std.mem.allEqual(u8, &ip.bytes, 0)) fallback else peer,
     }
-    var relay = self.current.nodes[a.key.outbound - 1];
-    relay.setPort(port);
-    try startRelay(self, a, relay);
 }
 
 // Try nameservers in system order, sharing the original handshake deadline.
@@ -448,10 +459,7 @@ fn replySession(self: *Proxy, a: *Association, target: outbound.Target) !*Sessio
         }
         return match orelse error.UnexpectedSource;
     }
-    const origin = switch (target.ip) {
-        .ip4 => target.ip,
-        .ip6 => |ip| IpAddress.fromIp6(ip),
-    };
+    const origin = normalize(target.ip);
     const dst = abi.Address.fromIp(origin);
     const flow: abi.Flow = .{
         .src = a.key.src,
@@ -536,18 +544,77 @@ fn admit(self: *Proxy, a: *Association, flow: abi.Flow) !*Session {
     return s;
 }
 
+test "UDP ASSOCIATE validates the port and normalizes binary and textual relay addresses" {
+    const t = std.testing;
+    const node = try IpAddress.parse("192.0.2.1", 1080);
+    const server = "proxy.test";
+    try t.expectError(error.InvalidRelay, relayAddress(.{ .ip = .{ .ip4 = .loopback(0) } }, node, server));
+
+    const fallback = try IpAddress.parse("192.0.2.1", 5300);
+    const literal: IpAddress = .{ .ip4 = .unspecified(5300) };
+    for ([_]struct { []const u8, IpAddress }{
+        .{ "0.0.0.0", fallback },
+        .{ "::", fallback },
+        .{ "::ffff:0.0.0.0", fallback },
+        .{ "::ffff:127.0.0.1", .{ .ip4 = .loopback(5300) } },
+        .{ "::1", .{ .ip6 = .loopback(5300) } },
+    }) |case| {
+        const ip = try IpAddress.parse(case[0], 5300);
+        try t.expectEqualDeep(case[1], (try relayAddress(.{ .ip = ip }, node, server)).?);
+        try t.expectEqualDeep(case[1], (try relayAddress(.{ .ip = literal, .domain = case[0] }, node, server)).?);
+    }
+    try t.expectEqualDeep(fallback, (try relayAddress(.{ .ip = literal, .domain = "PROXY.test" }, node, server)).?);
+    try t.expect(try relayAddress(.{ .ip = literal, .domain = "relay.test" }, node, server) == null);
+}
+
+fn testAssociation(proxy: *Proxy, first: *Session) !*Association {
+    const flow = first.flow;
+    const a = try proxy.gpa.create(Association);
+    a.* = .{ .id = 100, .key = .{ .src = flow.src, .sport = flow.sport, .version = flow.version, .ifindex = first.index, .outbound = 1 } };
+    a.attach(first);
+    try proxy.assoc_ids.putNoClobber(proxy.gpa, a.id, a);
+    try proxy.associations.putNoClobber(proxy.gpa, a.key, a);
+    return a;
+}
+
+test "UDP ASSOCIATE control EOF during relay resolution releases the association and queued data" {
+    const t = std.testing;
+    const fixtures = @import("proxy_test.zig");
+    var proxy = Proxy.init(t.io, t.allocator, undefined, undefined);
+    proxy.limit = 1;
+    defer Proxy.testing.clearSessions(&proxy, error.Stopped);
+    const s = try proxy.create(fixtures.testSession(linux.IPPROTO.UDP, 443, 1).flow, -1, .{});
+    const a = try testAssociation(&proxy, s);
+    s.phase = .waiting;
+    try handleDatagram(&proxy, s, "queued");
+    try t.expect(proxy.buffered_bytes > 0);
+    const pair = try fixtures.streamPair();
+    defer _ = linux.close(pair[1]);
+    a.control.fd = pair[0];
+    a.phase = .{ .resolving = try t.allocator.create(resolver.Lookup) };
+    a.phase.resolving.* = try resolver.Lookup.init("relay.test", 5300, never);
+    try errors.check(linux.shutdown(pair[1], linux.SHUT.WR));
+    var packet: Datagram = undefined;
+    try t.expectError(error.EndOfStream, assocReady(&proxy, a, true, &packet));
+    closeAssociation(&proxy, a, error.EndOfStream);
+    try t.expectEqual(0, linux.read(pair[1], &packet, packet.len));
+    try t.expectEqual(0, proxy.assoc_ids.count());
+    try t.expectEqual(0, proxy.associations.count());
+    try t.expectEqual(0, proxy.datagrams.count());
+    try t.expectEqual(0, proxy.sessions.count());
+    try t.expectEqual(0, proxy.buffered_bytes);
+}
+
 test "UDP association isolates five-tuples, pins resolved domain origins and expires each member independently" {
     const t = std.testing;
     var proxy = Proxy.init(t.io, t.allocator, undefined, undefined);
     proxy.limit = 3;
     defer Proxy.testing.clearSessions(&proxy, error.Stopped);
     var key = @import("proxy_test.zig").testSession(linux.IPPROTO.UDP, 443, 1).flow;
-    const a = try t.allocator.create(Association);
-    a.* = .{ .id = 100, .key = .{ .src = key.src, .sport = key.sport, .version = 4, .ifindex = 1, .outbound = 1 }, .phase = .relay };
-    try proxy.assoc_ids.putNoClobber(t.allocator, a.id, a);
-    try proxy.associations.putNoClobber(t.allocator, a.key, a);
     const first = try proxy.create(key, -1, .{});
-    a.attach(first);
+    first.index = 1;
+    const a = try testAssociation(&proxy, first);
+    a.phase = .relay;
     try first.setHost(t.allocator, "a.test");
     try flushDatagrams(&proxy, first);
     const cdn: outbound.Target = .{ .ip = try IpAddress.parse("2001:db8::1", 443) };
@@ -611,12 +678,9 @@ fn checkStalledAssociate(gpa: Allocator, gen: *Generation) !void {
     defer Proxy.testing.clearSessions(&proxy, error.Stopped);
     var flow = fixtures.testSession(linux.IPPROTO.UDP, 443, 1).flow;
     const first = try proxy.create(flow, -1, .{});
-    const a = try gpa.create(Association);
+    const a = try testAssociation(&proxy, first);
     const deadline = proxy.now() + dial_ms / 2; // Connecting already consumed part of the budget.
-    a.* = .{ .id = 100, .key = .{ .src = flow.src, .sport = flow.sport, .version = 4, .ifindex = 0, .outbound = 1 }, .deadline = deadline };
-    a.attach(first);
-    try proxy.assoc_ids.putNoClobber(gpa, a.id, a);
-    try proxy.associations.putNoClobber(gpa, a.key, a);
+    a.deadline = deadline;
     const pair = try fixtures.streamPair();
     defer _ = linux.close(pair[1]);
     a.control.fd = pair[0];

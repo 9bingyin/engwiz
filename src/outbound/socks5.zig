@@ -288,17 +288,13 @@ fn expectBytes(fd: i32, expected: []const u8) !void {
     try testing.expectEqualStrings(expected, buf[0..n]);
 }
 
-test "SOCKS5 write backpressure keeps the greeting pending" {
-    const fds = try pair();
-    defer _ = linux.close(fds[0]);
-    defer _ = linux.close(fds[1]);
+fn expectWriteBlocked(hs: *Handshake, fds: [2]i32) !void {
     var buf: [4096]u8 = @splat(0);
     while (true) {
         const n = linux.write(fds[0], &buf, buf.len);
         if (linux.errno(n) == .AGAIN) break;
         try errors.check(n);
     }
-    var hs = try Handshake.init(&plain, .connect, dest);
     try testing.expect(try hs.advance(fds[0]) == null);
     try testing.expectEqual(linux.POLL.OUT, hs.events());
     while (true) {
@@ -306,9 +302,36 @@ test "SOCKS5 write backpressure keeps the greeting pending" {
         if (linux.errno(n) == .AGAIN) break;
         try errors.check(n);
     }
+}
+
+test "SOCKS5 resumes greeting and partially written auth and request after EAGAIN" {
+    const fds = try pair();
+    defer _ = linux.close(fds[0]);
+    defer _ = linux.close(fds[1]);
+    var hs = try Handshake.init(&secure, .connect, dest);
+    try expectWriteBlocked(&hs, fds);
     try testing.expect(try hs.advance(fds[0]) == null);
-    try expectBytes(fds[1], "\x05\x01\x00");
-    try testing.expectEqual(linux.POLL.IN, hs.events());
+    try expectBytes(fds[1], "\x05\x01\x02");
+
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "\x05\x02", "\x01\x04user\x02pw" },
+        .{ "\x01\x00", "\x05\x01\x00" ++ name },
+    }) |step| {
+        const response, const frame = step;
+        try send(fds[1], response);
+        try expectWriteBlocked(&hs, fds);
+        // Short frames normally fit in a single UNIX socket write. Seed a two-byte short write.
+        try send(fds[0], hs.remaining()[0..2]);
+        hs.pos += 2;
+        try expectBytes(fds[1], frame[0..2]);
+        try expectWriteBlocked(&hs, fds);
+        try testing.expect(try hs.advance(fds[0]) == null);
+        try expectBytes(fds[1], frame[2..]);
+        try testing.expectEqual(linux.POLL.IN, hs.events());
+    }
+    try send(fds[1], success ++ v4);
+    const bound = (try hs.advance(fds[0])).?;
+    try testing.expectEqualDeep(net.Ip4Address.loopback(443), bound.ip.ip4);
 }
 
 test "SOCKS5 credentials require two nonempty one-byte lengths" {
@@ -398,15 +421,22 @@ test "SOCKS5 rejects method mismatch, invalid authentication and malformed repli
     try testing.expectError(error.AuthenticationFailed, transcript(&secure, "\x05\x02\x01\x01"));
     try testing.expectError(error.InvalidReply, transcript(&plain, "\x05\x00\x04\x00\x00" ++ v4));
     try testing.expectError(error.InvalidReply, transcript(&plain, "\x05\x00\x05\x00\x01" ++ v4));
-    const failures = [_]anyerror{ error.SocksServerFailure, error.SocksRuleDenied, error.SocksNetworkUnreachable, error.SocksHostUnreachable, error.SocksConnectionRefused, error.SocksTtlExpired, error.SocksCommandUnsupported, error.SocksAddressTypeUnsupported, error.InvalidReply };
-    for (failures, 1..) |failure, code| {
-        var reply = ("\x05\x00" ++ success ++ v4).*;
-        reply[3] = @intCast(code);
-        try testing.expectError(failure, transcript(&plain, &reply));
-    }
     try testing.expectError(error.InvalidAddressType, transcript(&plain, "\x05\x00" ++ success ++ "\xff"));
     try testing.expectError(error.InvalidDomain, transcript(&plain, "\x05\x00" ++ success ++ "\x03\x00"));
     try transcript(&plain, "\x05\x00" ++ success ++ v4);
+}
+
+test "SOCKS5 reports REP errors after four reply bytes without waiting for BND.ADDR or BND.PORT" {
+    const failures = [_]anyerror{ error.SocksServerFailure, error.SocksRuleDenied, error.SocksNetworkUnreachable, error.SocksHostUnreachable, error.SocksConnectionRefused, error.SocksTtlExpired, error.SocksCommandUnsupported, error.SocksAddressTypeUnsupported, error.InvalidReply };
+    for (failures, 1..) |failure, code| {
+        const fds = try pair();
+        defer _ = linux.close(fds[0]);
+        defer _ = linux.close(fds[1]);
+        var hs = try Handshake.init(&plain, .connect, dest);
+        try send(fds[1], "\x05\x00");
+        try send(fds[1], &.{ 5, @intCast(code), 0, 1 });
+        try testing.expectError(failure, hs.advance(fds[0]));
+    }
 }
 
 fn fuzzPacket(_: void, smith: *testing.Smith) !void {
