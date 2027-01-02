@@ -179,7 +179,9 @@ test "Telegram iOS ML-KEM768+GREASE Fake-TLS, Cloudflare RFC 9849 ECH, IP/no-SNI
     try check(sniff.clientHello(tls13_prefix ++ vector(u16, auth ++ versions)), .tls, null);
 
     // QUIC v1 & v2 Initial carrying >1600B ML-KEM768 + ECH + GREASE version across 2 out-of-order packets.
-    const packet = @import("quic.zig").testing.packet;
+    const Initial = @import("quic.zig").testing;
+    const initial: Initial = .{ .token = "saved" };
+    const early: Initial = .{ .token = "saved", .grease_quic_bit = true };
     const quic_grease_ver = "\x00\x2b" ++ vector(u16, vector(u8, "\x2a\x2a\x03\x04"));
     const q_ech_body = tls13_prefix ++ vector(u16, ech_sni ++ pq_groups ++ signatures ++ mlkem_share ++ quic_grease_ver ++ ech_ext ++ quic_params);
     const q_ech_hs = "\x01" ++ vector(u24, q_ech_body);
@@ -189,8 +191,11 @@ test "Telegram iOS ML-KEM768+GREASE Fake-TLS, Cloudflare RFC 9849 ECH, IP/no-SNI
         var engine: sniff.Engine = .{};
         defer engine.deinit(t.allocator);
         var buf: [1200]u8 = undefined;
-        try t.expect(try engine.feed(t.allocator, entries, udp, 443, packet(&buf, version, 1, 900, q_ech_hs[900..])) == .need_more);
-        try check(try engine.feed(t.allocator, entries, udp, 443, packet(&buf, version, 0, 0, q_ech_hs[0..900])), .quic, "cloudflare-ech.com");
+        try t.expect(try engine.feed(t.allocator, entries, udp, 443, initial.build(&buf, version, 1, 900, q_ech_hs[900..])) == .need_more);
+        for ([_]usize{ 64, 1200 }) |size| {
+            try t.expect(try engine.feed(t.failing_allocator, entries, udp, 443, early.zeroRtt(buf[0..size], version)) == .need_more);
+        }
+        try check(try engine.feed(t.allocator, entries, udp, 443, early.build(&buf, version, 0, 0, q_ech_hs[0..900])), .quic, "cloudflare-ech.com");
     }
 }
 

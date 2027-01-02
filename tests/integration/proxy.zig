@@ -286,23 +286,31 @@ const ProxyCases = struct {
         try self.v4.tcp(shared, "\x03\x06a.test\x01\xbb", http_a);
         try self.v6.tcp(shared, b, comptime hello(false));
 
-        const packet = engwiz.quic.testing.packet;
+        const resumed: engwiz.quic.testing = .{ .token = "saved", .grease_quic_bit = true };
         const crypto = comptime hello(true);
         var first: [1200]u8 = undefined;
+        var early: [64]u8 = undefined;
         var second: [1200]u8 = undefined;
-        const tail = packet(&first, 1, 1, 60, crypto[60..]);
-        const head = packet(&second, 1, 0, 0, crypto[0..60]);
-        // Finish at and just beyond the normal pre-association queue limit.
-        for ([_]usize{ 1, 7, 8 }) |copies| {
+        var unpadded = resumed;
+        unpadded.pad = false;
+        const fragment = unpadded.build(&first, 1, 1, 60, crypto[60..]);
+        @memset(first[fragment.len..], 0xff); // RFC 9000 §14.1: pad with an invalid packet.
+        const tail = &first;
+        const data = resumed.zeroRtt(&early, 1);
+        const head = resumed.build(&second, 1, 0, 0, crypto[0..60]);
+        // Include 0-RTT in the queue and finish at and just beyond its normal limit.
+        for ([_]usize{ 1, 6, 7 }) |copies| {
             const udp = try it.dial(shared, linux.SOCK.DGRAM);
             defer _ = linux.close(udp);
             for (0..copies) |_| try it.writeBytes(udp, tail);
+            try it.writeBytes(udp, data);
             try it.writeBytes(udp, head);
             const control = try self.v6.handshake(null);
             defer _ = linux.close(control);
             try expectProxy(self.controller, udp, shared, linux.IPPROTO.UDP, 0);
             const origin = "\x01\xc0\x00\x02\x65\x01\xbb";
             for (0..copies) |_| try self.v6.datagram(udp, b, origin, tail);
+            try self.v6.datagram(udp, b, origin, data);
             try self.v6.datagram(udp, b, origin, head);
         }
 

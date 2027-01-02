@@ -154,28 +154,45 @@ fn frames(crypto: *Fragments, plaintext: []const u8) Invalid!?usize {
     return len;
 }
 
-fn initial(self: *State, r: *Reader) !Result {
+// RFC 9287: ignore the QUIC bit for dispatch only. It remains part of the AAD.
+fn packetKind(first: u8, version: u32) enum { initial, zero_rtt, other } {
+    const initial: u8, const zero_rtt: u8 = switch (version) {
+        1 => .{ 0x80, 0x90 },
+        v2 => .{ 0x90, 0xa0 },
+        else => return .other,
+    };
+    const kind = first & 0xb0;
+    if (kind == initial) return .initial;
+    if (kind == zero_rtt) return .zero_rtt;
+    return .other;
+}
+
+fn readPacket(self: *State, r: *Reader, datagram_dcid: *?[]const u8) !Result {
     const packet = r.rest;
     const first = try r.byte();
     const version = std.mem.readInt(u32, (try r.take(4))[0..4], .big);
-    const flags: u8 = switch (version) {
-        1 => 0xc0,
-        v2 => 0xd0,
-        else => return error.Invalid,
-    };
-    if (first & 0xf0 != flags) return error.Invalid;
+    const first_initial = self.version == 0;
+    if (!first_initial and self.version != version) return error.Invalid;
+    const kind = packetKind(first, version);
+    if (kind == .other or (first_initial and kind != .initial)) return error.Invalid;
     const dcid = try r.cid();
     const scid = try r.cid();
-    const token = try r.take(try r.varInt());
+
+    // RFC 9000 §17.2.3 and RFC 9369 §3.2: skip opaque 0-RTT by Length,
+    // without reading a token or touching Initial packet numbers and CRYPTO.
+    const token = if (kind == .initial) try r.take(try r.varInt()) else "";
     const length = try r.varInt();
     const pn_start = packet.len - r.rest.len;
     const body = try r.take(length);
-    if (pn_start + body.len > max_initial or body.len < 4 + 16) return error.Invalid;
-
-    const first_initial = self.version == 0;
-    if (first_initial) {
-        if (token.len == 0 and dcid.len < 8) return error.Invalid;
-    } else if (self.version != version or !self.scid.matches(scid)) return error.Invalid;
+    // RFC 9000 §12.2: only combine packets with the first packet's wire DCID.
+    if (datagram_dcid.*) |id| {
+        if (!std.mem.eql(u8, id, dcid)) return .need_more;
+    } else datagram_dcid.* = dcid;
+    if (!first_initial and !self.scid.matches(scid)) return error.Invalid;
+    if (body.len < 4 + 16) return error.Invalid;
+    if (kind == .zero_rtt) return .need_more;
+    if (pn_start + body.len > max_initial) return error.Invalid;
+    if (first_initial and token.len == 0 and dcid.len < 8) return error.Invalid;
 
     // RFC 9000 §§7.2, 8.1.3, 17.2.5; RFC 9001 §5.2. A server Initial
     // changes only the wire DCID. Retry replaces the token and key DCID
@@ -228,11 +245,21 @@ fn initial(self: *State, r: *Reader) !Result {
 /// infer, not validate, Retry. Initial keys are public: identical client
 /// IDs, token and key context cannot distinguish a reused flow or forgery.
 pub fn feed(self: *State, datagram: []const u8) Result {
-    if (datagram.len < 1200 or datagram.len > max_datagram) return .not_applicable;
+    // RFC 9000 §14.1 requires 1200 bytes for every client Initial datagram.
+    // As a passive sniffer, tolerate short continuations only after authentication.
+    if (datagram.len > max_datagram or (self.version == 0 and datagram.len < 1200)) return .not_applicable;
     var r: Reader = .{ .rest = datagram };
+    var dcid: ?[]const u8 = null;
     while (true) {
-        const result = self.initial(&r) catch return .not_applicable;
-        if (result != .need_more or r.rest.len == 0 or r.rest[0] & 0xf0 != datagram[0] & 0xf0) return result;
+        const packet = r.rest;
+        const result = self.readPacket(&r, &dcid) catch {
+            // RFC 9000 §14.1 permits invalid padding packets, not a damaged
+            // Initial identified by either the flow version or the wire version.
+            if (packet.len == datagram.len or packetKind(packet[0], self.version) == .initial) return .not_applicable;
+            if (packet.len >= 5 and packetKind(packet[0], std.mem.readInt(u32, packet[1..5], .big)) == .initial) return .not_applicable;
+            return .need_more;
+        };
+        if (result != .need_more or r.rest.len == 0) return result;
     }
 }
 
@@ -242,6 +269,8 @@ pub const testing = if (@import("builtin").is_test or @hasDecl(@import("root"), 
     scid: []const u8 = "",
     token: []const u8 = "",
     key_dcid: ?[]const u8 = null,
+    grease_quic_bit: bool = false,
+    pad: bool = true,
 
     fn varInt(out: []u8, value: usize) usize {
         if (value < 64) {
@@ -260,15 +289,32 @@ pub const testing = if (@import("builtin").is_test or @hasDecl(@import("root"), 
         return build(.{}, out, version, pn, offset, crypto);
     }
 
-    pub fn build(opts: @This(), out: []u8, version: u32, pn: u32, offset: u16, crypto: []const u8) []const u8 {
-        out[0] = if (version == v2) 0xd3 else 0xc3;
+    fn longHeader(opts: @This(), out: []u8, version: u32, flags: u8) usize {
+        out[0] = if (opts.grease_quic_bit) flags & ~@as(u8, 0x40) else flags;
         std.mem.writeInt(u32, out[1..5], version, .big);
         var i: usize = 5;
-        for ([_][]const u8{ opts.dcid, opts.scid, opts.token }) |field| {
+        for ([_][]const u8{ opts.dcid, opts.scid }) |field| {
             i += varInt(out[i..], field.len);
             @memcpy(out[i..][0..field.len], field);
             i += field.len;
         }
+        return i;
+    }
+
+    pub fn zeroRtt(opts: @This(), out: []u8, version: u32) []const u8 {
+        const i = opts.longHeader(out, version, if (version == v2) 0xe3 else 0xd3);
+        const len = out.len - i - 2;
+        std.debug.assert(len < 16384);
+        std.mem.writeInt(u16, out[i..][0..2], @intCast(0x4000 | len), .big);
+        @memset(out[i + 2 ..], 0xa5);
+        return out;
+    }
+
+    pub fn build(opts: @This(), out: []u8, version: u32, pn: u32, offset: u16, crypto: []const u8) []const u8 {
+        var i = opts.longHeader(out, version, if (version == v2) 0xd3 else 0xc3);
+        i += varInt(out[i..], opts.token.len);
+        @memcpy(out[i..][0..opts.token.len], opts.token);
+        i += opts.token.len;
 
         var payload: [max_crypto + 9]u8 = undefined;
         payload[0] = 6;
@@ -278,7 +324,7 @@ pub const testing = if (@import("builtin").is_test or @hasDecl(@import("root"), 
         pos += crypto.len;
 
         const overhead = i + 2 + 4 + Gcm.tag_length;
-        const len = @max(pos, 1200 -| overhead);
+        const len = if (opts.pad) @max(pos, 1200 -| overhead) else pos;
         @memset(payload[pos..len], 0);
         const pn_start = i + varInt(out[i..], 4 + len + Gcm.tag_length);
         const header = out[0 .. pn_start + 4];

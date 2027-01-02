@@ -44,6 +44,191 @@ test "out-of-order split header, retransmission, conflict and coalesced Initials
     try expectBytes(u8, "abcde", state.feed(&buf).hello);
 }
 
+const prefix = "\x01\x00\x00\x03a";
+const resumed: Initial = .{ .token = "saved", .scid = "client" };
+const greased: Initial = .{ .token = "saved", .scid = "client", .grease_quic_bit = true };
+
+fn checkGreased(version: u32) !void {
+    var buf: [1200]u8 = undefined;
+    var state: State = .{};
+    const data = greased.build(&buf, version, 0, 0, prefix ++ "bc");
+    buf[0] ^= 0x40;
+    try expect(state.feed(data) == .not_applicable);
+    buf[0] ^= 0x40;
+    const result = state.feed(data);
+    try expect(result == .hello);
+    try expectBytes(u8, "abc", result.hello);
+}
+
+test "RFC 9287 QUIC v1 authenticates the cleared QUIC bit" {
+    try checkGreased(1);
+}
+
+test "RFC 9287 QUIC v2 authenticates the cleared QUIC bit" {
+    try checkGreased(v2);
+}
+
+test "coalesced Initials can have different QUIC bits" {
+    var buf: [2400]u8 = undefined;
+    for ([_]u32{ 1, v2 }) |version| {
+        var state: State = .{};
+        _ = resumed.build(&buf, version, 0, 0, prefix);
+        _ = greased.build(buf[1200..], version, 1, prefix.len, "bc");
+        const result = state.feed(&buf);
+        try expect(result == .hello);
+        try expectBytes(u8, "abc", result.hello);
+    }
+}
+
+fn checkEarlyData(size: usize) !void {
+    var buf: [1200]u8 = undefined;
+    for ([_]u32{ 1, v2 }) |version| {
+        var state: State = .{};
+        try expect(state.feed(greased.zeroRtt(&buf, version)) == .not_applicable);
+        try expect(state.feed(resumed.build(&buf, version, 0, 0, prefix)) == .need_more);
+        try expect(state.feed(greased.zeroRtt(buf[0..size], version)) == .need_more);
+        try expect(state.expected == 1 and state.crypto.count == 1);
+        try expectBytes(u8, "abc", state.feed(resumed.build(&buf, version, 1, prefix.len, "bc")).hello);
+    }
+}
+
+test "short standalone 0-RTT between Initials" {
+    try checkEarlyData(64);
+}
+
+test "full-sized standalone 0-RTT between Initials" {
+    try checkEarlyData(1200);
+}
+
+test "coalesced Initial + 0-RTT and 0-RTT + Initial" {
+    var buf: [1264]u8 = undefined;
+    const short: Initial = .{ .token = "saved", .scid = "client", .pad = false };
+    for ([_]u32{ 1, v2 }) |version| {
+        var state: State = .{};
+        const first = short.build(&buf, version, 0, 0, prefix);
+        _ = greased.zeroRtt(buf[first.len..], version);
+        try expect(state.feed(&buf) == .need_more);
+        _ = resumed.zeroRtt(buf[0..64], version);
+        _ = resumed.build(buf[64..], version, 1, prefix.len, "bc");
+        const result = state.feed(&buf);
+        try expect(result == .hello);
+        try expectBytes(u8, "abc", result.hello);
+    }
+}
+
+test "0-RTT needs matching version and SCID, a complete sample and an intact following Initial" {
+    var buf: [1264]u8 = undefined;
+    const other: Initial = .{ .scid = "other" };
+    for ([_]u32{ 1, v2 }) |version| {
+        var state: State = .{};
+        try expect(state.feed(resumed.build(&buf, version, 0, 0, prefix)) == .need_more);
+        try expect(state.feed(other.zeroRtt(&buf, version)) == .not_applicable);
+        try expect(state.feed(resumed.zeroRtt(&buf, if (version == 1) v2 else 1)) == .not_applicable);
+
+        const header_len = 1 + 4 + 1 + resumed.dcid.len + 1 + resumed.scid.len + 2;
+        try expect(state.feed(resumed.zeroRtt(buf[0 .. header_len + 19], version)) == .not_applicable);
+        const data = greased.zeroRtt(buf[0 .. header_len + 20], version);
+        for (0..data.len) |n| try expect(state.feed(data[0..n]) == .not_applicable);
+        try expect(state.feed(data) == .need_more);
+
+        _ = greased.zeroRtt(buf[0..64], version);
+        _ = resumed.build(buf[64..], version, 1, prefix.len, "bc");
+        buf[buf.len - 1] ^= 1;
+        try expect(state.feed(&buf) == .not_applicable);
+        try expect(state.expected == 1 and state.crypto.count == 1);
+        buf[buf.len - 1] ^= 1;
+        try expectBytes(u8, "abc", state.feed(&buf).hello);
+    }
+}
+
+test "invalid non-Initial padding does not end authenticated reassembly" {
+    const short: Initial = .{ .pad = false };
+    var buf: [1201]u8 = undefined;
+    for ([_]u32{ 1, v2 }) |version| {
+        var state: State = .{};
+        const first = short.build(&buf, version, 0, 0, prefix);
+        const padding = buf[first.len..];
+        @memset(padding, 0xff);
+        try expect(state.feed(&buf) == .need_more);
+        try expect(state.feed(padding) == .not_applicable);
+        _ = short.zeroRtt(padding, version);
+        try expect(state.feed(buf[0..1200]) == .need_more);
+        try expectBytes(u8, "abc", state.feed(packet(&buf, version, 1, prefix.len, "bc")).hello);
+    }
+}
+
+test "a different DCID cannot complete a coalesced Initial, but can change across datagrams" {
+    const changed: Initial = .{ .dcid = "server", .key_dcid = Initial.original };
+    var buf: [2400]u8 = undefined;
+    for ([_]u32{ 1, v2 }) |version| {
+        var state: State = .{};
+        _ = packet(&buf, version, 0, 0, prefix);
+        const tail = changed.build(buf[1200..], version, 1, prefix.len, "bc");
+        try expect(state.feed(&buf) == .need_more);
+        try expect(state.server_dcid == null and state.expected == 1);
+        try expectBytes(u8, "abc", state.feed(tail).hello);
+    }
+}
+
+test "0-RTT sets the datagram DCID and unrelated packets do not hide a matching Initial" {
+    const other: Initial = .{ .dcid = "other", .key_dcid = Initial.original };
+    var buf: [2464]u8 = undefined;
+    for ([_]u32{ 1, v2 }) |version| {
+        var state: State = .{};
+        try expect(state.feed(packet(&buf, version, 0, 0, prefix)) == .need_more);
+        _ = (Initial{}).zeroRtt(buf[0..64], version);
+        _ = other.build(buf[64..], version, 2, prefix.len, "xy");
+        _ = packet(buf[1264..], version, 1, prefix.len, "bc");
+        const result = state.feed(&buf);
+        try expect(result == .hello);
+        try expectBytes(u8, "abc", result.hello);
+        try expect(state.server_dcid == null and state.expected == 2);
+    }
+}
+
+test "malformed coalesced Initial is not padding" {
+    var buf: [2400]u8 = undefined;
+    for ([_]u32{ 1, v2 }) |version| {
+        var state: State = .{};
+        _ = packet(&buf, version, 0, 0, prefix);
+        _ = packet(buf[1200..], if (version == 1) v2 else 1, 1, prefix.len, "bc");
+        try expect(state.feed(&buf) == .not_applicable);
+        const other: Initial = .{ .scid = "other" };
+        _ = other.build(buf[1200..], version, 1, prefix.len, "bc");
+        try expect(state.feed(&buf) == .not_applicable);
+        _ = packet(buf[1200..], version, 1, prefix.len - 1, "x");
+        try expect(state.feed(&buf) == .not_applicable);
+        _ = packet(buf[1200..], version, 1, prefix.len, "bc");
+        try expect(state.feed(buf[0..1201]) == .not_applicable);
+        buf[buf.len - 1] ^= 1;
+        try expect(state.feed(&buf) == .not_applicable);
+    }
+}
+
+test "short Initial requires an authenticated flow and an intact packet" {
+    const short: Initial = .{ .pad = false };
+    var buf: [1200]u8 = undefined;
+    for ([_]u32{ 1, v2 }) |version| {
+        var state: State = .{};
+        try expect(state.feed(short.build(&buf, version, 0, 0, prefix)) == .not_applicable);
+        try expect(state.feed(packet(&buf, version, 0, 0, prefix)) == .need_more);
+        for ([_]Initial{
+            .{ .pad = false, .scid = "other" },
+            .{ .pad = false, .dcid = "another1" },
+        }) |other| try expect(state.feed(other.build(&buf, version, 1, prefix.len, "bc")) == .not_applicable);
+        try expect(state.feed(short.build(&buf, if (version == 1) v2 else 1, 1, prefix.len, "bc")) == .not_applicable);
+        try expect(state.feed(short.build(&buf, version, 1, prefix.len - 1, "x")) == .not_applicable);
+        const data = short.build(&buf, version, 1, prefix.len, "bc");
+        try expect(data.len < 1200);
+        buf[data.len - 1] ^= 1;
+        try expect(state.feed(data) == .not_applicable);
+        buf[data.len - 1] ^= 1;
+        const result = state.feed(data);
+        try expect(result == .hello);
+        try expectBytes(u8, "abc", result.hello);
+    }
+}
+
 test "16 KiB CRYPTO in 64 reverse-order fragments" {
     var hello: [16384]u8 = undefined;
     hello[0..4].* = .{ 1, 0, 0x3f, 0xfc };
