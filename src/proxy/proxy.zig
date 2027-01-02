@@ -53,6 +53,8 @@ limit: usize = 0,
 buffered_bytes: usize = 0,
 high: usize = buffer_high,
 low: usize = buffer_low,
+accept_retry: i64 = never,
+tcp_paused: bool = false,
 overloaded: bool = false,
 pressure_dirty: bool = false,
 // IDs, unlike fds and pointers, cannot be reused within an epoll batch.
@@ -237,6 +239,8 @@ fn closePoller(self: *Proxy) void {
     self.reload = -1;
     self.epoll = -1;
     self.wake = -1;
+    self.accept_retry = never;
+    self.tcp_paused = false;
     self.next_deadline = never;
 }
 
@@ -282,23 +286,37 @@ fn run(self: *Proxy) void {
 
 fn waitTimeout(self: *Proxy) i32 {
     self.refreshInterests();
-    const time = self.now();
-    if (time >= self.next_deadline) {
-        self.expire(time);
-        self.refreshInterests();
-    }
-    const deadline = @min(self.next_deadline, self.pool.expire(time) orelse never);
+    const deadline = self.nextDeadline(self.now());
     if (deadline == never) return -1;
     return @intCast(std.math.clamp(deadline - self.now(), 0, std.math.maxInt(i32)));
 }
 
+fn nextDeadline(self: *Proxy, time: i64) i64 {
+    if (time >= self.next_deadline) {
+        self.expire(time);
+        self.refreshInterests();
+    }
+    if (time >= self.accept_retry) {
+        self.accept_retry = never;
+        self.syncTcpListener();
+    }
+    return @min(self.next_deadline, self.accept_retry, self.pool.expire(time) orelse never);
+}
+
+const batch_size = 64;
+// Limit retries on a level-triggered listener to ten per second.
+const accept_backoff_ms = std.time.ms_per_s / 10;
+
+// TODO: One epoll worker suffices for plaintext and SOCKS5. Shard flows across
+// workers if AEAD, TLS or WireGuard makes a single core the bottleneck.
 fn serve(self: *Proxy) !void {
-    var events: [64]linux.epoll_event = undefined;
+    var events: [batch_size]linux.epoll_event = undefined;
     var packet: Datagram = undefined;
     while (true) {
         const timeout = self.waitTimeout();
-        // Old programs can still enqueue packets while the loop is parked.
-        const draining = !self.current.enabled and self.sessions.count() == 0;
+        // Old programs can still enqueue packets while parked. A paused listener
+        // must be rearmed before an empty batch can prove that we have drained.
+        const draining = !self.current.enabled and self.sessions.count() == 0 and !self.tcp_paused;
         const n = linux.epoll_wait(self.epoll, &events, events.len, if (draining) 0 else timeout);
         if (linux.errno(n) == .INTR) continue;
         try errors.check(n);
@@ -306,49 +324,66 @@ fn serve(self: *Proxy) !void {
             self.drained = true;
             return;
         }
-        for (events[0..n]) |ev| {
-            const id = ev.data.u64;
-            switch (id) {
-                0 => return,
-                3 => {
-                    var count: u64 = undefined;
-                    const rc = linux.read(self.reload, std.mem.asBytes(&count), @sizeOf(u64));
-                    if (retry(rc)) continue;
-                    try errors.check(rc);
-                    _ = self.handoff(false);
-                },
-                1, 2 => {
-                    if (id == 1 and self.overloaded) continue;
-                    if (ev.events & (EP.ERR | EP.HUP) != 0) return error.ListenerFailed;
-                    // Bound each listener to one epoll batch so established flows get a turn.
-                    for (0..events.len) |_| {
-                        var active: ?*Session = null;
-                        const result = if (id == 1) Tcp.accept(self, &active) else Udp.receive(self, &packet, &active);
-                        result catch |err| {
-                            if (active) |s| self.fail(s, err) else self.listenerError(err, id == 2);
-                            if (err == error.EINTR) continue;
-                            break;
-                        };
-                    }
-                },
-                else => {
-                    const key = id & ~@as(u64, 1);
-                    if (self.assoc_ids.get(key)) |a| {
-                        Udp.assocReady(self, a, id != key, &packet) catch |err| Udp.closeAssociation(self, a, err);
-                    } else if (self.sessions.get(key)) |s| {
-                        Tcp.ready(self, s, id != key, &packet) catch |err| self.fail(s, err);
-                    }
-                },
-            }
+        if (!try self.dispatch(events[0..n], &packet)) return;
+    }
+}
+
+fn dispatch(self: *Proxy, events: []const linux.epoll_event, packet: *Datagram) !bool {
+    var reload_pending = false;
+    for (events) |ev| {
+        const id = ev.data.u64;
+        switch (id) {
+            0 => return false,
+            3 => reload_pending = true,
+            1, 2 => {
+                if (id == 1 and self.tcp_paused) continue;
+                if (ev.events & (EP.ERR | EP.HUP) != 0) return error.ListenerFailed;
+                // Bound each listener to one epoll batch so established flows get a turn.
+                for (0..batch_size) |_| {
+                    var active: ?*Session = null;
+                    const result = if (id == 1) Tcp.accept(self, &active) else Udp.receive(self, packet, &active);
+                    result catch |err| {
+                        if (active) |s| self.fail(s, err) else self.listenerError(err, id == 2);
+                        if (err == error.EINTR) continue;
+                        break;
+                    };
+                }
+            },
+            else => {
+                const key = id & ~@as(u64, 1);
+                if (self.assoc_ids.get(key)) |a| {
+                    Udp.assocReady(self, a, id != key, packet) catch |err| Udp.closeAssociation(self, a, err);
+                } else if (self.sessions.get(key)) |s| {
+                    Tcp.ready(self, s, id != key, packet) catch |err| self.fail(s, err);
+                }
+            },
         }
     }
+    if (reload_pending) {
+        var count: u64 = undefined;
+        const rc = linux.read(self.reload, std.mem.asBytes(&count), @sizeOf(u64));
+        if (retry(rc)) return true;
+        try errors.check(rc);
+        _ = self.handoff(false);
+    }
+    return true;
 }
 
 fn listenerError(self: *Proxy, err: anyerror, udp: bool) void {
     switch (err) {
-        error.EAGAIN, error.EINTR, error.ECONNRESET, error.EPIPE => {},
-        error.SessionLimit => self.limit_warning.log(self.now(), "session rejected", err),
-        else => if (udp) self.drop(err) else self.warning.log(self.now(), "accept", err),
+        error.EAGAIN, error.EINTR, error.ECONNRESET, error.EPIPE => return,
+        error.SessionLimit => return self.limit_warning.log(self.now(), "session rejected", err),
+        else => {},
+    }
+    if (udp) return self.drop(err);
+    const time = self.now();
+    self.warning.log(time, "accept", err);
+    switch (err) {
+        error.EMFILE, error.ENFILE, error.ENOBUFS, error.ENOMEM => {
+            self.accept_retry = time + accept_backoff_ms;
+            self.syncTcpListener();
+        },
+        else => {},
     }
 }
 
@@ -389,6 +424,8 @@ pub fn schedule(self: *Proxy, s: *Session, deadline: i64) void {
     self.next_deadline = @min(self.next_deadline, deadline);
 }
 
+// TODO: O(N) is fine for at most 8192 sessions. Consider a timing wheel or
+// min-heap if a much higher limit coincides with frequent short timeouts.
 fn expire(self: *Proxy, time: i64) void {
     defer self.updatePressure();
     self.next_deadline = never;
@@ -548,12 +585,25 @@ pub fn updatePressure(self: *Proxy) void {
     if (overloaded == self.overloaded) return;
     self.overloaded = overloaded;
     self.pressure_dirty = true;
-    if (self.net.tcp >= 0) {
-        self.watch(self.net.tcp, if (overloaded) EP.CTL_DEL else EP.CTL_ADD, EP.IN, 1) catch |err| {
-            log.err("flow control: {t}", .{err});
-            network.signal(self.wake);
-        };
+    self.syncTcpListener();
+}
+
+fn syncTcpListener(self: *Proxy) void {
+    const paused = self.overloaded or self.accept_retry != never;
+    if (paused == self.tcp_paused or self.net.tcp < 0) return;
+    const op: u32 = if (paused) EP.CTL_DEL else EP.CTL_ADD;
+    self.watch(self.net.tcp, op, EP.IN, 1) catch |err| return self.listenerWatchError(op, err);
+    self.tcp_paused = paused;
+}
+
+fn listenerWatchError(self: *Proxy, op: u32, err: anyerror) void {
+    if (op == EP.CTL_ADD and (err == error.ENOMEM or err == error.ENOSPC)) {
+        const time = self.now();
+        self.accept_retry = time + accept_backoff_ms;
+        return self.warning.log(time, "resume TCP listener", err);
     }
+    log.err("TCP listener: {t}", .{err});
+    network.signal(self.wake);
 }
 
 // Only between batches: a failed registration can remove any session, and
@@ -577,6 +627,91 @@ fn refreshInterests(self: *Proxy) void {
 
 pub fn drop(self: *Proxy, err: anyerror) void {
     self.drop_warning.log(self.now(), "UDP packet dropped", err);
+}
+
+test "proxy epoll defers reload until the batch completes and gives stop priority" {
+    const t = std.testing;
+    var gen: Generation = undefined;
+    var ctrl: Controller = undefined;
+    ctrl.guard = false;
+    gen.controller = &ctrl;
+    var proxy = init(t.io, t.allocator, undefined, &gen);
+    proxy.reload = try descriptor(linux.eventfd(1, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC));
+    defer _ = linux.close(proxy.reload);
+    proxy.proceed.set(t.io);
+    var packet: Datagram = undefined;
+    const reload_event: linux.epoll_event = .{ .events = EP.IN, .data = .{ .u64 = 3 } };
+    const stop_event: linux.epoll_event = .{ .events = EP.IN, .data = .{ .u64 = 0 } };
+    try t.expect(!try proxy.dispatch(&.{ reload_event, stop_event }, &packet));
+    try t.expect(!proxy.paused.isSet());
+
+    const failed: linux.epoll_event = .{ .events = EP.ERR, .data = .{ .u64 = 2 } };
+    try t.expectError(error.ListenerFailed, proxy.dispatch(&.{ reload_event, failed }, &packet));
+    try t.expect(!proxy.paused.isSet());
+    try t.expect(try proxy.dispatch(&.{reload_event}, &packet));
+    try t.expect(proxy.ack.isSet());
+}
+
+test "proxy epoll pauses a ready TCP listener after accept resource exhaustion" {
+    const t = std.testing;
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    const client = try listener.socket.address.connect(t.io, .{ .mode = .stream });
+    defer client.close(t.io);
+    var net: network.Network = undefined;
+    net.tcp = listener.socket.handle;
+    var proxy = init(t.io, t.allocator, &net, undefined);
+    proxy.epoll = try descriptor(linux.epoll_create1(EP.CLOEXEC));
+    defer _ = linux.close(proxy.epoll);
+    proxy.wake = try descriptor(linux.eventfd(0, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC));
+    defer _ = linux.close(proxy.wake);
+    try proxy.watch(proxy.wake, EP.CTL_ADD, EP.IN, 0);
+    try proxy.watch(net.tcp, EP.CTL_ADD, EP.IN, 1);
+    var events: [2]linux.epoll_event = undefined;
+    try t.expectEqual(1, linux.epoll_wait(proxy.epoll, &events, events.len, 0));
+
+    proxy.listenerError(error.ENOBUFS, true);
+    try t.expectEqual(never, proxy.accept_retry);
+    for ([_]anyerror{ error.EMFILE, error.ENFILE, error.ENOBUFS, error.ENOMEM }, 0..) |err, i| {
+        proxy.listenerError(err, false);
+        try t.expectEqual(0, linux.epoll_wait(proxy.epoll, &events, events.len, 0));
+        const at = proxy.accept_retry;
+        try t.expect(at != never);
+        try t.expectEqual(at, proxy.nextDeadline(at - 1));
+
+        proxy.charge(proxy.high);
+        proxy.updatePressure();
+        // Alternate which pause ends first. A duplicate ADD/DEL signals wake.
+        const retry_first = i % 2 == 0;
+        if (retry_first) {
+            try t.expectEqual(never, proxy.nextDeadline(at));
+        } else {
+            proxy.uncharge(proxy.high);
+            proxy.updatePressure();
+        }
+        try t.expectEqual(0, linux.epoll_wait(proxy.epoll, &events, events.len, 0));
+        if (retry_first) {
+            proxy.uncharge(proxy.high);
+            proxy.updatePressure();
+        } else try t.expectEqual(never, proxy.nextDeadline(at));
+        try t.expectEqual(1, linux.epoll_wait(proxy.epoll, &events, events.len, 0));
+        try t.expectEqual(1, events[0].data.u64);
+    }
+
+    // Inject a failed ADD at the end of a backoff, then let epoll rearm normally.
+    for ([_]anyerror{ error.ENOMEM, error.ENOSPC }) |err| {
+        proxy.listenerError(error.EMFILE, false);
+        proxy.accept_retry = never;
+        proxy.listenerWatchError(EP.CTL_ADD, err);
+        try t.expectEqual(0, linux.epoll_wait(proxy.epoll, &events, events.len, 0));
+        const at = proxy.accept_retry;
+        try t.expect(proxy.tcp_paused and at != never);
+        try t.expectEqual(at, proxy.nextDeadline(at - 1));
+        try t.expectEqual(never, proxy.nextDeadline(at));
+        try t.expectEqual(1, linux.epoll_wait(proxy.epoll, &events, events.len, 0));
+        try t.expectEqual(1, events[0].data.u64);
+    }
 }
 
 test "session capacity reserves half NOFILE without charging unused buffers" {

@@ -85,6 +85,7 @@ const stack_size = 512 * 1024;
 // Keep the original TCP budget of 2 MiB per CPU, up to 30 MiB.
 // Only backpressured clients allocate an incomplete frame.
 const clients_per_cpu = 2 * 1024 * 1024 / @sizeOf(Buffer);
+const max_tcp_clients = 30 * 1024 * 1024 / @sizeOf(Buffer);
 // Linux resolv.conf's default retry interval; RFC 7766 §6.2.3 advises
 // a few seconds of idle time, not a fresh timeout for each TCP segment.
 const timeout_ms = 5 * std.time.ms_per_s;
@@ -141,7 +142,7 @@ const Budget = struct {
         const slots = fds / 2 - 2 * workers;
         return .{
             .workers = workers,
-            .tcp = @min(slots, cpu_count *| clients_per_cpu, 30 * 1024 * 1024 / @sizeOf(Buffer)),
+            .tcp = @min(slots, cpu_count *| clients_per_cpu, max_tcp_clients),
             .pool = @min(clients_per_cpu, slots / workers),
         };
     }
@@ -457,6 +458,47 @@ fn run(self: *Server, epoll: i32, transport: Transport, storage: []Session, reco
     };
 }
 
+fn clientTimeout(self: *Server, clients: *std.ArrayList(Session), time: i64) i32 {
+    if (clients.items.len == 0) return -1;
+    if (clients.items[0].deadline > time) return @intCast(clients.items[0].deadline - time);
+
+    // A complete frame may have queued while this worker waited upstream.
+    // Probe the expired prefix together and allow one final transfer.
+    var fds: [max_tcp_clients]linux.pollfd = undefined;
+    var expired: usize = 0;
+    for (clients.items) |client| {
+        if (client.deadline > time) break;
+        fds[expired] = .{ .fd = client.fd, .events = if (client.writing) linux.POLL.OUT else linux.POLL.IN };
+        expired += 1;
+    }
+    const n = std.posix.poll(fds[0..expired], 0) catch |err| blk: {
+        self.clientError(err);
+        break :blk 0;
+    };
+    var ready: usize = 0;
+    for (clients.items[0..expired], fds[0..expired]) |client, fd| {
+        if (n != 0 and fd.revents != 0) {
+            clients.items[ready] = client;
+            ready += 1;
+        } else client.close(self.gpa);
+    }
+    if (expired > ready) clients.replaceRangeAssumeCapacity(ready, expired - ready, &.{});
+    return if (ready == clients.items.len) -1 else @intCast(clients.items[ready].deadline - time);
+}
+
+fn addClient(self: *Server, epoll: i32, clients: *std.ArrayList(Session), accepted: i32, source: Source) void {
+    watch(epoll, accepted, linux.EPOLL.CTL_ADD, linux.EPOLL.IN) catch |err| {
+        _ = linux.close(accepted);
+        return self.clientError(err);
+    };
+    if (clients.items.len == clients.capacity) clients.orderedRemove(0).close(self.gpa);
+    clients.appendAssumeCapacity(.{
+        .fd = accepted,
+        .source = source,
+        .deadline = self.now() + timeout_ms,
+    });
+}
+
 fn serve(self: *Server, epoll: i32, transport: Transport, storage: []Session, records: ?*Cache.Records) !void {
     var request: Buffer = undefined;
     var reply: ReplyBuffers = .{ .records = records };
@@ -464,23 +506,11 @@ fn serve(self: *Server, epoll: i32, transport: Transport, storage: []Session, re
     defer for (clients.items) |client| client.close(self.gpa);
     while (true) {
         const time = self.now();
-        // A complete frame may already be queued after a slow upstream exchange.
-        const timeout: i32 = if (clients.items.len == 0) -1 else @intCast(@max(0, clients.items[0].deadline - time));
+        const timeout = self.clientTimeout(&clients, time);
         var events: [1]linux.epoll_event = undefined;
         const rc = linux.epoll_wait(epoll, &events, 1, timeout);
-        if (linux.errno(rc) == .INTR) continue;
+        if (linux.errno(rc) == .INTR or rc == 0) continue;
         try errors.check(rc);
-        if (rc == 0) {
-            const now_ms = self.now();
-            var expired: usize = 0;
-            for (clients.items) |client| {
-                if (client.deadline > now_ms) break;
-                client.close(self.gpa);
-                expired += 1;
-            }
-            clients.replaceRangeAssumeCapacity(0, expired, &.{});
-            continue;
-        }
         const fd = events[0].data.fd;
         if (fd == self.wake) return;
         if (transport == .udp) {
@@ -515,14 +545,7 @@ fn serve(self: *Server, epoll: i32, transport: Transport, storage: []Session, re
                 }
                 continue;
             };
-            errdefer _ = linux.close(accepted);
-            try watch(epoll, accepted, linux.EPOLL.CTL_ADD, linux.EPOLL.IN);
-            if (clients.items.len == storage.len) clients.orderedRemove(0).close(self.gpa);
-            clients.appendAssumeCapacity(.{
-                .fd = accepted,
-                .source = if (fd == self.dns_tcp) .hijack else .listen,
-                .deadline = self.now() + timeout_ms,
-            });
+            self.addClient(epoll, &clients, accepted, if (fd == self.dns_tcp) .hijack else .listen);
         }
     }
 }
@@ -721,6 +744,83 @@ test "a UDP send rejected by the kernel for size retries with matching TC" {
     var received: [512]u8 = undefined;
     try t.expectEqual(query.len, linux.read(client, &received, received.len));
     try t.expectEqualSlices(u8, "\x12\x34\x83\x80" ++ query[4..], received[0..query.len]);
+}
+
+test "DNS TCP expires idle clients while another fd remains ready" {
+    const t = std.testing;
+    var server: Server = .{ .io = t.io, .gpa = t.allocator };
+    const epoll = try descriptor(linux.epoll_create1(linux.EPOLL.CLOEXEC));
+    defer _ = linux.close(epoll);
+    const deadlines = [_]i64{ 9, 9, 10, 10, 20 };
+    var storage: [deadlines.len]Session = undefined;
+    var clients = std.ArrayList(Session).initBuffer(&storage);
+    defer for (clients.items) |c| c.close(t.allocator);
+    var peers: [deadlines.len]i32 = @splat(-1);
+    defer for (peers) |fd| {
+        if (fd >= 0) _ = linux.close(fd);
+    };
+    for (&peers, deadlines) |*peer, deadline| {
+        var pair: [2]i32 = undefined;
+        try errors.check(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | flags, 0, &pair));
+        peer.* = pair[1];
+        server.addClient(epoll, &clients, pair[0], .listen);
+        clients.items[clients.items.len - 1].deadline = deadline;
+    }
+    const writer = clients.items[1].fd;
+    const reader = clients.items[3].fd;
+    const live = clients.items[4].fd;
+    clients.items[1].writing = true;
+    try watch(epoll, writer, linux.EPOLL.CTL_MOD, linux.EPOLL.OUT);
+    try t.expectEqual(1, linux.write(peers[3], "x", 1));
+    var events: [2]linux.epoll_event = undefined;
+    try t.expectEqual(2, linux.epoll_wait(epoll, &events, events.len, 0));
+    try t.expectEqual(10, server.clientTimeout(&clients, 10));
+    try t.expectEqual(3, clients.items.len);
+    try t.expectEqual(writer, clients.items[0].fd);
+    try t.expectEqual(reader, clients.items[1].fd);
+    try t.expectEqual(live, clients.items[2].fd);
+    var byte: u8 = undefined;
+    for ([_]i32{ peers[0], peers[2] }) |fd| try t.expectEqual(0, linux.read(fd, @ptrCast(&byte), 1));
+    clients.orderedRemove(0).close(t.allocator);
+    try t.expectEqual(-1, server.clientTimeout(&clients, 20));
+    try t.expectEqual(1, clients.items.len);
+    try t.expectEqual(1, linux.epoll_wait(epoll, &events, events.len, 0));
+    try t.expectEqual(reader, events[0].data.fd);
+
+    // A partial length prefix cannot buy a new idle window.
+    var request: Buffer = undefined;
+    var reply: ReplyBuffers = .{};
+    try t.expect(!try server.session(epoll, &clients.items[0], &request, &reply));
+    try t.expectEqual(-1, server.clientTimeout(&clients, 20));
+    try t.expectEqual(0, clients.items.len);
+}
+
+test "DNS TCP registration failure closes only the new client at capacity" {
+    const t = std.testing;
+    var server: Server = .{ .io = t.io, .gpa = t.allocator };
+    const epoll = try descriptor(linux.epoll_create1(linux.EPOLL.CLOEXEC));
+    defer _ = linux.close(epoll);
+    var storage: [1]Session = undefined;
+    var clients = std.ArrayList(Session).initBuffer(&storage);
+    defer for (clients.items) |c| c.close(t.allocator);
+    var pair: [2]i32 = undefined;
+    try errors.check(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | flags, 0, &pair));
+    defer _ = linux.close(pair[1]);
+    server.addClient(epoll, &clients, pair[0], .listen);
+    var rejected: [2]i32 = undefined;
+    try errors.check(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | flags, 0, &rejected));
+    defer _ = linux.close(rejected[1]);
+    // Force EPOLL_CTL_ADD to fail with EEXIST.
+    try watch(epoll, rejected[0], linux.EPOLL.CTL_ADD, linux.EPOLL.IN);
+    server.addClient(epoll, &clients, rejected[0], .listen);
+    var byte: u8 = undefined;
+    try t.expectEqual(0, linux.read(rejected[1], @ptrCast(&byte), 1));
+    try t.expectEqual(1, clients.items.len);
+    try t.expectEqual(pair[0], clients.items[0].fd);
+    try t.expectEqual(1, linux.write(pair[1], "x", 1));
+    var events: [1]linux.epoll_event = undefined;
+    try t.expectEqual(1, linux.epoll_wait(epoll, &events, 1, 0));
+    try t.expectEqual(pair[0], events[0].data.fd);
 }
 
 test "backpressured DNS client resumes on EPOLLOUT after shared buffers are reused" {
