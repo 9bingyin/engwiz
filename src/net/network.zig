@@ -76,6 +76,18 @@ pub fn noDelay(fd: i32) !void {
     try std.posix.setsockopt(fd, linux.IPPROTO.TCP, linux.TCP.NODELAY, std.mem.asBytes(&@as(i32, 1)));
 }
 
+pub fn bindUdp(version: u8) !i32 {
+    const address: IpAddress = if (version == 4) .{ .ip4 = .unspecified(0) } else .{ .ip6 = .unspecified(0) };
+    var addr: Io.Threaded.PosixAddress = undefined;
+    const len = Io.Threaded.addressToPosix(&address, &addr);
+    const fd = try descriptor(linux.socket(addr.any.family, linux.SOCK.DGRAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0));
+    errdefer _ = linux.close(fd);
+    try markBypass(fd);
+    if (version == 6) try std.posix.setsockopt(fd, linux.SOL.IPV6, linux.IPV6.V6ONLY, std.mem.asBytes(&@as(i32, 1)));
+    try errors.check(linux.bind(fd, &addr.any, len));
+    return fd;
+}
+
 pub fn connect(address: IpAddress, kind: u32) !i32 {
     var addr: Io.Threaded.PosixAddress = undefined;
     const len = Io.Threaded.addressToPosix(&address, &addr);

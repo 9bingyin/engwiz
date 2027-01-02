@@ -414,6 +414,18 @@ def strict_socks_client(address, port):
         assert r2 == b"STRICT_2:two", r2
 
 
+def udp_mapping(address, expected):
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    data, = packets("stun", "")
+    with socket.socket(family, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(6)
+        for port in (8000, 8001):
+            sock.sendto(data, (address, port))
+            reply, source = sock.recvfrom(1024)
+            assert source[:2] == (address, port), source
+            assert reply == expected.encode() + b"\n" + data, reply
+
+
 def udp_reload_client(address, port, stages, sync_dir):
     """Verify one bound UDP socket seamlessly switches routes across hot reloads (dae #1138)."""
     family = socket.AF_INET6 if ":" in address else socket.AF_INET
@@ -1018,6 +1030,8 @@ if __name__ == "__main__":
         strict_socks_server(sys.argv[2], sys.argv[3], sys.argv[4])
     elif sys.argv[1] == "strict-socks-client":
         strict_socks_client(sys.argv[2], sys.argv[3])
+    elif sys.argv[1] == "udp-mapping":
+        udp_mapping(*sys.argv[2:])
     elif sys.argv[1] == "udp-reload":
         udp_reload_client(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])
     elif sys.argv[1] == "tcp-reorder":

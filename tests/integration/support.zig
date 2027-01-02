@@ -149,6 +149,12 @@ pub fn halfClose(client: i32, server: i32) !void {
     try eof(client);
 }
 
+pub fn sendUdp(fd: i32, dst: linux.sockaddr.in, payload: []const u8) !void {
+    const sent = linux.sendto(fd, payload.ptr, payload.len, 0, @ptrCast(&dst), @sizeOf(linux.sockaddr.in));
+    try check(sent);
+    try std.testing.expectEqual(payload.len, sent);
+}
+
 pub fn dnsRead(fd: i32, tcp: bool, expected: []const u8, peer: ?*linux.sockaddr.in) !void {
     var buf: [512]u8 = undefined;
     var len: linux.socklen_t = @sizeOf(linux.sockaddr.in);

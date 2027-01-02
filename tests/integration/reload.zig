@@ -121,6 +121,19 @@ fn processCases(daemon: Daemon, peer: Peer, fixed: it.Socks, moving: it.Socks) !
     try fixed.datagram(udp, target, target, "after");
     (try Stream.proxy(dst, fixed, null, "tcp")).close();
 
+    // Rebuilding the only flow on an unchanged endpoint must retain its control socket.
+    try daemon.reload(gateway ++
+        \\"outbounds":{"moving":{"address":"127.0.0.1:1082"},"fixed":{"address":"127.0.0.1:1080"}},
+        \\"route":{"rules":["PROCESS-NAME,engwiz-integration,fixed","MATCH,block"]}}
+    );
+    try it.writeBytes(udp, "same");
+    try fixed.datagram(udp, target, target, "same");
+    var unchanged = [_]linux.pollfd{
+        .{ .fd = control, .events = linux.POLL.IN },
+        .{ .fd = fixed.listener, .events = linux.POLL.IN },
+    };
+    try t.expect(try std.posix.poll(&unchanged, 0) == 0);
+
     // Same numeric slot, different endpoint, then the same slot with UDP disabled/enabled.
     const reordered = gateway ++
         \\"outbounds":{"moving":{"address":"127.0.0.1:1082"},"fixed":{"address":"127.0.0.1:1080"}},

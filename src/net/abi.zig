@@ -91,7 +91,26 @@ pub const Path = extern struct {
     dst: [6]u8,
     local: u8,
     ethernet: u8,
-    reserved: u16 = 0,
+    inbound: u8 = 0,
+    reserved: u8 = 0,
+    seen_ns: u64,
+};
+
+pub const UdpEndpoint = extern struct {
+    src: Ip,
+    sport: u16,
+    version: u8,
+    pad: u8 = 0,
+};
+
+pub const UdpReturn = extern struct {
+    ifindex: u32,
+    src: [6]u8,
+    dst: [6]u8,
+    local: u8,
+    ethernet: u8,
+    ambiguous: u8,
+    reserved: u8,
     seen_ns: u64,
 };
 
@@ -195,6 +214,8 @@ test "C and Zig map and rodata layouts" {
     try checkLayout(Event, c.struct_engwiz_event);
     try checkLayout(CachedRoute, c.struct_engwiz_cached_route);
     try checkLayout(Path, c.struct_engwiz_path);
+    try checkLayout(UdpEndpoint, c.struct_engwiz_udp_endpoint);
+    try checkLayout(UdpReturn, c.struct_engwiz_udp_return);
     try checkLayout(Bitmap, c.struct_engwiz_bitmap);
     try checkLayout(Projection, c.struct_engwiz_projection);
     try checkLayout(ServiceRules, c.struct_engwiz_service_rules);

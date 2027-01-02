@@ -41,7 +41,7 @@ test "entry filters, ordered match and pending candidate" {
     defer engine.deinit(t.allocator);
     const entries = &[_]sniff.Entry{ .{ .protocol = .tls }, entry };
     try t.expect(try engine.feed(t.allocator, entries, tcp, 80, request) == .need_more);
-    try check(try engine.feed(t.allocator, entries, tcp, 80, request ++ "Host: a.test\r\n\r\n"), .http, "a.test");
+    try check(try engine.feed(t.allocator, entries, tcp, 80, request ++ "Host: a.test\r\nContent-Length: 2\r\n\r\n\x00\xff"), .http, "a.test");
     try t.expect(try engine.feed(t.allocator, entries, tcp, 81, request) == .not_applicable);
     const both = "\x23\x01\x00\x1c" ++ binding[4..] ++ "\x00\x01\x00\x18" ++ zeros[0..24];
     try check(try engine.feed(t.allocator, &.{ .{ .protocol = .stun }, .{ .protocol = .ntp } }, udp, 123, both), .stun, null);

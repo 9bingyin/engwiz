@@ -63,6 +63,22 @@ test "route logs distinguish sniffed host from SOCKS target and escape fields" {
     try std.testing.expectFmt(flow ++ " proc=curl\\n block", "{f}", .{entry});
 }
 
+test "full-cone logs use the current outbound and escape the local process" {
+    const gen = try testGeneration(1,
+        \\{"gateway":{"wan":["wan"]},"outbounds":{"jp":{"address":"127.0.0.1:1082"}},"route":{"rules":["MATCH,jp"]}}
+    );
+    defer gen.release();
+    var s = testSession(linux.IPPROTO.UDP, 443, 0);
+    s.flow.src.bytes[0..4].* = .{ 192, 168, 1, 5 };
+    s.flow.sport = std.mem.nativeToBig(u16, 51234);
+    const entry: Session.FullConeLog = .{ .session = &s, .gen = gen };
+    const flow = "udp 192.168.1.5:51234 <- 203.0.113.1:443";
+    try std.testing.expectFmt(flow ++ " via=fullcone direct", "{f}", .{entry});
+    s.outbound = 1;
+    s.process_name = .{ .bytes = "game\n".* ++ @as([59]u8, @splat(0)) };
+    try std.testing.expectFmt(flow ++ " proc=game\\n via=fullcone out=jp peer=127.0.0.1:1082", "{f}", .{entry});
+}
+
 test "reloading without a DNS entry retains only the original DNS identity" {
     const policy =
         \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"address":"127.0.0.1:1080"}},
@@ -354,7 +370,7 @@ test "TCP relay moves a full scratch buffer without allocating" {
     var scratch: Datagram = undefined;
     const payload: Datagram = @splat(0x5a);
     try t.expectEqual(payload.len, linux.write(pair[1], &payload, payload.len));
-    try t.expect(try d.up.move(&proxy, pair[0], pair[0], &scratch, &sent));
+    try t.expect(try d.up.move(&proxy, pair[0], pair[0], &scratch, &sent, null));
     try t.expectEqual(payload.len, sent);
     try t.expectEqual(0, d.up.pending.len);
     @memset(&scratch, 0);
@@ -382,20 +398,20 @@ fn checkBackpressure(gpa: std.mem.Allocator) !void {
     var payload: Datagram = undefined;
     for (&payload, 0..) |*byte, i| byte.* = @truncate(i);
     try t.expectEqual(payload.len, linux.write(pair[1], &payload, payload.len));
-    try t.expect(try d.up.move(&proxy, pair[0], pair[0], &scratch, &sent));
+    try t.expect(try d.up.move(&proxy, pair[0], pair[0], &scratch, &sent, null));
     try t.expect(sent > 0 and sent < payload.len);
     @memset(&scratch, 0);
     try t.expectEqualSlices(u8, payload[sent..], d.up.pending);
     try t.expectEqual(payload.len - sent, proxy.buffered_bytes);
     try t.expectEqual(0, d.up.events(&d.down));
     try t.expect(d.down.events(&d.up) & linux.EPOLL.OUT != 0);
-    try t.expect(!try d.up.move(&proxy, pair[0], pair[0], &scratch, &sent));
+    try t.expect(!try d.up.move(&proxy, pair[0], pair[0], &scratch, &sent, null));
 
     // The same full send buffer forces EAGAIN on a fresh read, not just a retry.
     try t.expectEqual(4, linux.write(pair[1], "next", 4));
     try check(linux.shutdown(pair[1], linux.SHUT.WR));
     var other: u64 = 0;
-    try t.expect(try d.down.move(&proxy, pair[0], pair[0], &scratch, &other));
+    try t.expect(try d.down.move(&proxy, pair[0], pair[0], &scratch, &other, null));
     try t.expectEqual(0, other);
     try t.expectEqualStrings("next", d.down.pending);
     d.down.clear(&proxy);
@@ -408,14 +424,14 @@ fn checkBackpressure(gpa: std.mem.Allocator) !void {
         try t.expectEqualSlices(u8, payload[received..][0..n], scratch[0..n]);
         received += n;
         try t.expectEqual(received, sent);
-        if (received < payload.len) try t.expect(try d.up.move(&proxy, pair[0], pair[0], &scratch, &sent));
+        if (received < payload.len) try t.expect(try d.up.move(&proxy, pair[0], pair[0], &scratch, &sent, null));
     }
     try t.expectEqual(0, d.up.pending.len);
     try t.expectEqual(0, d.up.start);
     try t.expectEqual(0, proxy.buffered_bytes);
     try t.expectEqual(linux.EPOLL.IN, d.up.events(&d.down));
     try t.expectEqual(linux.EPOLL.IN, d.down.events(&d.up));
-    try t.expect(try d.up.move(&proxy, pair[0], pair[0], &scratch, &sent));
+    try t.expect(try d.up.move(&proxy, pair[0], pair[0], &scratch, &sent, null));
     try t.expect(d.up.eof);
     try t.expectEqual(0, linux.read(pair[1], &scratch, scratch.len));
 }

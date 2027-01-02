@@ -78,8 +78,20 @@ struct engwiz_path {
     struct engwiz_route route;
     __u32 ifindex;
     __u8 src[6], dst[6];
-    __u8 local, ethernet;
-    __u16 reserved;
+    __u8 local, ethernet, inbound, reserved;
+    __u64 seen_ns;
+};
+
+struct engwiz_udp_endpoint {
+    struct engwiz_ip src;
+    __be16 sport;
+    __u8 version, pad;
+};
+
+struct engwiz_udp_return {
+    __u32 ifindex;
+    __u8 src[6], dst[6];
+    __u8 local, ethernet, ambiguous, reserved;
     __u64 seen_ns;
 };
 

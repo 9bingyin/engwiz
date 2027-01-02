@@ -399,6 +399,16 @@ with subtest("strict RFC 1928 UDP ASSOCIATE: unspecified addr, FRAG drop, TCP-cl
         server.wait_until_succeeds(f"test -f /run/{unit}.out", timeout=ready)
         assert server.succeed(f"cat /run/{unit}.out").strip() == "OK:2"
 
+with subtest("UDP endpoint-independent mapping through Mihomo and userspace direct"):
+    for outbound, peers in (("m", mihomo), ("direct", wan)):
+        configure(routed, [f"PROTOCOL,stun,{outbound}", "MATCH,block"],
+                  sniffing={"enable": True, "protocols": ["stun,8000,8001"]})
+        for address, expected in zip(origin, peers):
+            client.succeed(f"python3 /etc/probe.py udp-mapping {address} {expected}")
+            # The origin records the full peer tuple, including the external source port.
+            first, second = server.succeed("tail -n2 /run/peers").splitlines()
+            assert first.startswith("8000 ") and second == "8001 " + first[5:], (first, second)
+
 with subtest("active UDP socket switches routes across consecutive hot reloads (dae #1138)"):
     for i, addr in enumerate(origin):
         sync = f"/run/udp-reload-{i}"

@@ -5,6 +5,7 @@ const abi = @import("abi.zig");
 const linux = std.os.linux;
 const network = @import("network.zig");
 const Network = network.Network;
+const transparent = @import("transparent.zig");
 const Policy = @import("../route/policy.zig").Policy;
 const errors = @import("../errors.zig");
 const rtnl = @import("rtnetlink.zig");
@@ -100,23 +101,61 @@ pub fn deleteDomain(self: *const Controller, address: abi.Address) !void {
     try deleteAddress(try self.map("engwiz_domains"), address);
 }
 
-fn lookupFlow(comptime T: type, m: *c.struct_bpf_map, flow: abi.Flow) !?T {
+fn lookupMap(comptime T: type, m: *c.struct_bpf_map, key: anytype) !?T {
     var value: T = undefined;
-    errors.check(c.bpf_map__lookup_elem(m, &flow, @sizeOf(abi.Flow), &value, @sizeOf(T), 0)) catch |err| {
+    errors.check(c.bpf_map__lookup_elem(m, &key, @sizeOf(@TypeOf(key)), &value, @sizeOf(T), 0)) catch |err| {
         if (err == error.ENOENT) return null;
         return err;
     };
     return value;
 }
 
+pub fn prepareInbound(self: *const Controller, flow: abi.Flow, index: u32, now_ns: u64) !void {
+    const dst: abi.Address = .{ .ip = flow.dst, .version = flow.version };
+    if (try lookupMap(u8, try self.map("engwiz_local"), dst) != null) return error.UnexpectedSource;
+    const endpoint: abi.UdpEndpoint = .{ .src = flow.src, .sport = flow.sport, .version = flow.version };
+    const ret = try lookupMap(abi.UdpReturn, try self.map("engwiz_udp_return"), endpoint) orelse return error.MissingRoute;
+    if (ret.ambiguous != 0 or (if (ret.local != 0) 0 else ret.ifindex) != index or
+        now_ns -| ret.seen_ns >= transparent.udp_stream_idle_ms * std.time.ns_per_ms)
+        return error.UnexpectedSource;
+    if (self.guard) {
+        if (try lookupMap(abi.CachedRoute, self.routes, flow)) |cached| {
+            if (cached.ifindex != index and now_ns -| cached.seen_ns < transparent.udp_idle_ms * std.time.ns_per_ms)
+                return error.UnexpectedSource;
+        }
+    }
+    const paths = try self.map("engwiz_paths");
+    if (try lookupMap(abi.Path, paths, flow)) |path| {
+        if (path.route.action != .proxy) return error.UnexpectedSource;
+        if (self.guard and path.ifindex != ret.ifindex and now_ns -| path.seen_ns < transparent.udp_idle_ms * std.time.ns_per_ms)
+            return error.UnexpectedSource;
+        try deleteFlow(paths, flow);
+    }
+    const pins = try self.map("engwiz_inbound");
+    try errors.check(c.bpf_map__update_elem(pins, &flow, @sizeOf(abi.Flow), &index, @sizeOf(u32), c.BPF_NOEXIST));
+}
+
+fn deleteFlow(m: *c.struct_bpf_map, flow: abi.Flow) !void {
+    errors.check(c.bpf_map__delete_elem(m, &flow, @sizeOf(abi.Flow), 0)) catch |err| {
+        if (err != error.ENOENT) return err;
+    };
+}
+
+pub fn forgetInbound(self: *const Controller, flow: abi.Flow) !void {
+    try deleteFlow(try self.map("engwiz_inbound"), flow);
+    const paths = try self.map("engwiz_paths");
+    const path = try lookupMap(abi.Path, paths, flow) orelse return;
+    if (path.inbound != 0) try deleteFlow(paths, flow);
+}
+
 pub fn lookup(self: *const Controller, flow: abi.Flow) !?abi.Route {
-    const cached = try lookupFlow(abi.CachedRoute, self.routes, flow) orelse return null;
+    const cached = try lookupMap(abi.CachedRoute, self.routes, flow) orelse return null;
     return cached.route;
 }
 
 pub fn interceptedRoute(self: *const Controller, flow: abi.Flow) !abi.CachedRoute {
-    const cached = try lookupFlow(abi.CachedRoute, self.routes, flow) orelse blk: {
-        const path = try lookupFlow(abi.Path, try self.map("engwiz_paths"), flow) orelse return error.MissingRoute;
+    const cached = try lookupMap(abi.CachedRoute, self.routes, flow) orelse blk: {
+        const path = try lookupMap(abi.Path, try self.map("engwiz_paths"), flow) orelse return error.MissingRoute;
         break :blk abi.CachedRoute{ .route = path.route, .ifindex = if (path.local == 0) path.ifindex else 0, .seen_ns = path.seen_ns };
     };
     if (cached.route.action != .proxy) return error.UnexpectedRoute;
@@ -134,7 +173,11 @@ pub fn release(self: *const Controller, flow: abi.Flow) !void {
 
 pub fn process(self: *const Controller, flow: abi.Flow) !?abi.ProcessName {
     const m = self.processes orelse return null;
-    if (try lookupFlow(abi.ProcessName, m, flow)) |name| return name;
+    if (try lookupMap(abi.ProcessName, m, flow)) |name| return name;
+    return self.socketProcess(flow);
+}
+
+pub fn socketProcess(self: *const Controller, flow: abi.Flow) !?abi.ProcessName {
     const prog = self.process_lookup orelse return null;
     const header = c.ETH_HLEN;
     var frame: [header + @sizeOf(abi.ProcessName)]u8 = @splat(0);
@@ -375,7 +418,7 @@ pub fn prepare(gpa: std.mem.Allocator, net: *const Network, interfaces: *const n
     errdefer self.deinit();
     self.guard = interfaces.multi_lan and policy.usesProxy();
     if (previous) |old| {
-        for ([_][:0]const u8{ "engwiz_sockets", "engwiz_paths", "engwiz_routes", "engwiz_udp", "engwiz_local", "engwiz_sk_process" }) |name|
+        for ([_][:0]const u8{ "engwiz_sockets", "engwiz_paths", "engwiz_routes", "engwiz_udp", "engwiz_udp_return", "engwiz_inbound", "engwiz_local", "engwiz_sk_process" }) |name|
             try self.reuse(old, name);
         if (self.guard and old.guard) try self.reuse(old, "engwiz_owners");
     } else self.address_fd = try rtnl.subscribeAddresses();
@@ -490,7 +533,7 @@ test "libbpf opens embedded BTF and recognizes TCX hooks and maps" {
     var self = try open(std.testing.allocator);
     defer self.deinit();
     try std.testing.expect(c.bpf_object__btf(self.object) != null);
-    inline for (.{ "engwiz_flow_process", "engwiz_syn" }) |name|
+    inline for (.{ "engwiz_flow_process", "engwiz_syn", "engwiz_udp_return", "engwiz_inbound" }) |name|
         try std.testing.expectEqual(8192, c.bpf_map__max_entries(try self.map(name)));
     inline for (.{ "engwiz_paths", "engwiz_routes", "engwiz_udp" }) |name|
         try std.testing.expectEqual(65536, c.bpf_map__max_entries(try self.map(name)));
@@ -504,11 +547,13 @@ test "libbpf opens embedded BTF and recognizes TCX hooks and maps" {
         .{ "engwiz_sockets", c.BPF_MAP_TYPE_SOCKMAP, abi.Slot, u64 },
         .{ "engwiz_routes", c.BPF_MAP_TYPE_LRU_HASH, abi.Flow, abi.CachedRoute },
         .{ "engwiz_owners", c.BPF_MAP_TYPE_HASH, abi.Flow, u32 },
+        .{ "engwiz_inbound", c.BPF_MAP_TYPE_HASH, abi.Flow, u32 },
         .{ "engwiz_sk_process", c.BPF_MAP_TYPE_SK_STORAGE, u32, abi.ProcessName },
         .{ "engwiz_processes", c.BPF_MAP_TYPE_HASH, abi.ProcessName, abi.Projection },
         .{ "engwiz_flow_process", c.BPF_MAP_TYPE_LRU_HASH, abi.Flow, abi.ProcessName },
         .{ "engwiz_paths", c.BPF_MAP_TYPE_LRU_HASH, abi.Flow, abi.Path },
         .{ "engwiz_udp", c.BPF_MAP_TYPE_LRU_HASH, abi.Flow, u64 },
+        .{ "engwiz_udp_return", c.BPF_MAP_TYPE_LRU_HASH, abi.UdpEndpoint, abi.UdpReturn },
         .{ "engwiz_ifaces", c.BPF_MAP_TYPE_HASH, u32, abi.Iface },
         .{ "engwiz_local", c.BPF_MAP_TYPE_HASH, abi.Address, u8 },
         .{ "engwiz_hijack", c.BPF_MAP_TYPE_HASH, abi.HijackKey, u8 },

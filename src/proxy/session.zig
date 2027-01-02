@@ -12,6 +12,7 @@ const DomainTable = @import("../dns/service.zig").DomainTable;
 const resolver = @import("../dns/resolver.zig");
 const errors = @import("../errors.zig");
 const network = @import("../net/network.zig");
+const transparent = @import("../net/transparent.zig");
 const retry = network.retry;
 const sniff = @import("../sniff/sniff.zig");
 const logging = @import("../log.zig");
@@ -80,16 +81,64 @@ const Socket = struct {
     }
 };
 
+pub const Association = struct {
+    pub const Key = struct {
+        src: abi.Ip,
+        sport: u16,
+        version: u8,
+        ifindex: u32,
+        outbound: u32,
+    };
+
+    id: u64,
+    key: Key,
+    // The relay fd doubles as the DNS socket while resolving a named relay.
+    relay: Socket = .{},
+    control: Socket = .{},
+    phase: union(enum) { connecting, handshake: *socks.Handshake, resolving: *resolver.Lookup, relay } = .connecting,
+    deadline: i64 = never,
+    head: ?*Session = null,
+
+    pub fn attach(self: *Association, s: *Session) void {
+        std.debug.assert(s.link.assoc == null);
+        s.link = .{ .assoc = self, .next = self.head };
+        if (self.head) |first| first.link.prev = s;
+        self.head = s;
+        s.outbound = self.key.outbound;
+    }
+
+    pub fn releaseSetup(self: *Association, gpa: Allocator) void {
+        switch (self.phase) {
+            .handshake => |h| gpa.destroy(h),
+            .resolving => |lookup| gpa.destroy(lookup),
+            else => {},
+        }
+    }
+
+    pub fn close(self: *Association, gpa: Allocator) void {
+        self.releaseSetup(gpa);
+        if (self.control.fd >= 0) _ = linux.close(self.control.fd);
+        if (self.relay.fd >= 0) _ = linux.close(self.relay.fd);
+        gpa.destroy(self);
+    }
+};
+
 pub const Session = struct {
     id: u64,
     opened_ms: i64,
     tx_bytes: u64 = 0,
     rx_bytes: u64 = 0,
     flow: abi.Flow,
-    phase: union(enum) { sniffing: ?abi.Route, connecting, handshake: socks.Handshake, resolving: resolver.Lookup, relay, blocked } = .{ .sniffing = null },
+    phase: union(enum) { sniffing: ?abi.Route, connecting, handshake: *socks.Handshake, waiting, relay, blocked } = .{ .sniffing = null },
     deadline: i64 = never,
-    // Front is the accepted TCP or connected UDP socket. Back is always TCP:
-    // upstream transport for streams, association control for proxied datagrams.
+    link: struct {
+        assoc: ?*Association = null,
+        prev: ?*Session = null,
+        next: ?*Session = null,
+    } = .{},
+    resolved_origin: ?IpAddress = null,
+    inbound: bool = false,
+    replied: bool = false,
     front: Socket = .{},
     back: Socket = .{},
     target: socks.Target,
@@ -127,11 +176,29 @@ pub const Session = struct {
             } else {
                 try w.print(" target={f}", .{s.target.ip});
             }
-            const gen = s.gen.?;
-            const index = self.route.outbound - 1;
-            try w.print(" out={f} peer={f}", .{ std.zig.fmtString(gen.cfg.settings.outbounds.keys()[index]), gen.nodes[index] });
+            try writeOutbound(w, s.gen.?, self.route.outbound);
         }
     };
+
+    pub const FullConeLog = struct {
+        session: *const Session,
+        gen: *const Generation,
+
+        pub fn format(self: FullConeLog, w: *Io.Writer) Io.Writer.Error!void {
+            const s = self.session;
+            const client = transparent.endpoint(s.flow.src, s.flow.version, s.flow.sport);
+            try w.print("udp {f} <- {f}", .{ client, s.target.ip });
+            if (s.process_name) |*process| try process.format(w);
+            try w.writeAll(" via=fullcone");
+            if (s.outbound == 0) return w.writeAll(" direct");
+            try writeOutbound(w, self.gen, s.outbound);
+        }
+    };
+
+    fn writeOutbound(w: *Io.Writer, gen: *const Generation, slot: u32) Io.Writer.Error!void {
+        const index = slot - 1;
+        try w.print(" out={f} peer={f}", .{ std.zig.fmtString(gen.cfg.settings.outbounds.keys()[index]), gen.nodes[index] });
+    }
 
     pub fn address(self: *const Session) abi.Address {
         return .{ .ip = self.flow.dst, .version = self.flow.version };
@@ -234,6 +301,10 @@ pub const Session = struct {
         prev.release();
     }
 
+    pub fn udpIdle(self: *const Session) i64 {
+        return if (self.replied and self.phase != .blocked) transparent.udp_stream_idle_ms else transparent.udp_idle_ms;
+    }
+
     pub fn reusable(self: *Session, current: *Generation, cached: abi.CachedRoute, process: ?abi.ProcessName) bool {
         return self.generation == current.id and self.index == cached.ifindex and
             std.meta.eql(self.intercepted, cached.route) and std.meta.eql(self.process_name, process);
@@ -241,6 +312,8 @@ pub const Session = struct {
 
     pub fn destroy(self: *Session, proxy: *Proxy) void {
         const gpa = proxy.gpa;
+        proxy.detach(self);
+        if (self.phase == .handshake) gpa.destroy(self.phase.handshake);
         if (self.front.fd >= 0) _ = linux.close(self.front.fd);
         if (self.back.fd >= 0) _ = linux.close(self.back.fd);
         if (self.claimed) proxy.release(self.flow);
@@ -269,9 +342,13 @@ const Pipe = struct {
         self.* = .{};
     }
 
-    pub fn move(self: *Pipe, proxy: *Proxy, src: i32, dst: i32, scratch: *Datagram, transferred: *u64) !bool {
+    pub fn move(self: *Pipe, proxy: *Proxy, src: i32, dst: i32, scratch: *Datagram, transferred: *u64, ready_fd: ?i32) !bool {
         if (self.eof) return false;
         const reading = self.pending.len == 0;
+        if (ready_fd) |fd| {
+            const waiting_on = if (reading) src else dst;
+            if (fd != waiting_on) return false;
+        }
         const data = if (reading) blk: {
             // Reserve enough room to keep the entire read if send returns EAGAIN.
             const limit = @min(scratch.len, proxy.room());

@@ -488,12 +488,19 @@ fn conflictingLan(controller: *Controller, io: std.Io) !void {
     const key = it.flow(src, dst, linux.IPPROTO.UDP);
     const reverse = it.flow(dst, src, linux.IPPROTO.UDP);
     const now: u64 = @intCast(std.Io.Clock.awake.now(io).toNanoseconds());
-    var request: abi.CachedRoute = .{ .route = .{}, .ifindex = c.if_nametoindex("lan2"), .seen_ns = now };
+    // dae #1097: a concurrent CPU can publish a timestamp newer than this packet's clock sample.
+    const future = now + std.time.ns_per_s;
+    const udp = c.bpf_object__find_map_by_name(controller.object, "engwiz_udp") orelse return error.MissingMap;
+    try check(c.bpf_map__update_elem(udp, &reverse, @sizeOf(abi.Flow), &future, @sizeOf(u64), 0));
+    try it.verdict(controller, &frame, c.TCX_NEXT, .{});
+    try it.evict(controller, "engwiz_udp", reverse);
+
+    var request: abi.CachedRoute = .{ .route = .{}, .ifindex = c.if_nametoindex("lan2"), .seen_ns = future };
     try check(c.bpf_map__update_elem(controller.routes, &reverse, @sizeOf(abi.Flow), &request, @sizeOf(abi.CachedRoute), 0));
     try it.verdict(controller, &frame, c.TCX_NEXT, .{});
     try it.evict(controller, "engwiz_udp", reverse);
     // The VM may have been up for less than one idle interval.
-    request.seen_ns -%= engwiz.transparent.udp_idle_ms * std.time.ns_per_ms;
+    request.seen_ns = now -% (engwiz.transparent.udp_idle_ms * std.time.ns_per_ms);
     try check(c.bpf_map__update_elem(controller.routes, &reverse, @sizeOf(abi.Flow), &request, @sizeOf(abi.CachedRoute), 0));
     try it.verdict(controller, &frame, c.TCX_REDIRECT, .{});
     frame[4] = 8;
@@ -504,13 +511,36 @@ fn conflictingLan(controller: *Controller, io: std.Io) !void {
     try check(c.bpf_map__lookup_elem(map, &key, @sizeOf(abi.Flow), &path, @sizeOf(abi.Path), 0));
     try expect(path.ifindex == c.if_nametoindex("lan") and path.src[4] == 7 and path.dst[4] == 7);
 
+    // A direct flow on lan2 has a cached route but no path or proxy owner.
+    var direct = key;
+    direct.dport = be(u16, 9001);
+    request.seen_ns = now;
+    try check(c.bpf_map__update_elem(controller.routes, &direct, @sizeOf(abi.Flow), &request, @sizeOf(abi.CachedRoute), 0));
+    try std.testing.expectError(error.UnexpectedSource, controller.prepareInbound(direct, path.ifindex, now));
+    try controller.prepareInbound(direct, path.ifindex, now + engwiz.transparent.udp_idle_ms * std.time.ns_per_ms);
+    try controller.forgetInbound(direct);
+
+    // Each LRU alone must protect the first LAN before userspace claims the flow.
+    try it.evict(controller, "engwiz_routes", key);
+    path.seen_ns = future;
+    try check(c.bpf_map__update_elem(map, &key, @sizeOf(abi.Flow), &path, @sizeOf(abi.Path), c.BPF_EXIST));
+    try it.verdict(controller, &frame, c.TCX_DROP, .{ .ifindex = c.if_nametoindex("lan2") });
+    try it.evict(controller, "engwiz_paths", key);
+    request.ifindex = path.ifindex;
+    request.seen_ns = future;
+    try check(c.bpf_map__update_elem(controller.routes, &key, @sizeOf(abi.Flow), &request, @sizeOf(abi.CachedRoute), 0));
+    try it.verdict(controller, &frame, c.TCX_DROP, .{ .ifindex = c.if_nametoindex("lan2") });
     try controller.claim(key, path.ifindex);
     try it.evict(controller, "engwiz_routes", key);
-    try it.evict(controller, "engwiz_paths", key);
     try it.verdict(controller, &frame, c.TCX_DROP, .{ .ifindex = c.if_nametoindex("lan2") });
     try expect(try controller.lookup(key) == null);
     try controller.release(key);
     try it.verdict(controller, &frame, c.TCX_REDIRECT, .{ .ifindex = c.if_nametoindex("lan2") });
+    // A different remote tuple cannot disambiguate the same endpoint on two LANs.
+    var inbound = key;
+    inbound.dport = be(u16, 9000);
+    try std.testing.expectError(error.UnexpectedSource, controller.prepareInbound(inbound, path.ifindex, now));
+    try std.testing.expectError(error.UnexpectedSource, controller.prepareInbound(inbound, c.if_nametoindex("lan2"), now));
 }
 
 fn observedFragments(controller: *Controller, egress: bool) !void {

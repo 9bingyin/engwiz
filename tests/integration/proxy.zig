@@ -9,6 +9,7 @@ const check = engwiz.errors.check;
 const expect = std.testing.expect;
 const be = std.mem.nativeToBig;
 const it = @import("support.zig");
+const sendUdp = it.sendUdp;
 const dnsAnswer = @import("dns.zig").dnsAnswer;
 const dnsQuery = @import("dns.zig").dnsQuery;
 
@@ -38,7 +39,8 @@ fn hello(comptime quic: bool) []const u8 {
 const ProxyCases = struct {
     v4: it.Socks,
     v6: it.Socks,
-    controller: *const Controller,
+    controller: *Controller,
+    proxy: *engwiz.Proxy,
 
     fn exchange(self: ProxyCases) !void {
         const dst4: linux.sockaddr.in = .{ .addr = be(u32, 0xcb007101), .port = be(u16, 8443) };
@@ -62,6 +64,111 @@ const ProxyCases = struct {
         try self.v6.udp(dst6, ip6);
     }
 
+    fn occupyReplyPort(fd: *i32) !void {
+        const addr: linux.sockaddr.in = .{ .addr = 0, .port = be(u16, 9001) };
+        fd.* = try it.socket(linux.AF.INET, linux.SOCK.DGRAM);
+        errdefer _ = linux.close(fd.*);
+        try check(linux.bind(fd.*, @ptrCast(&addr), @sizeOf(linux.sockaddr.in)));
+    }
+
+    fn lanCone(self: ProxyCases) !void {
+        try self.fullCone(false);
+    }
+
+    fn fullCone(self: ProxyCases, local: bool) !void {
+        const client = try it.socket(linux.AF.INET, linux.SOCK.DGRAM);
+        defer _ = linux.close(client);
+        const first: linux.sockaddr.in = .{ .addr = be(u32, 0xcb007101), .port = be(u16, 8443) };
+        const second: linux.sockaddr.in = .{ .addr = be(u32, 0xcb007102), .port = be(u16, 8444) };
+        const third: linux.sockaddr.in = .{ .addr = be(u32, 0xcb007109), .port = be(u16, if (local) @as(u16, 9002) else 9000) };
+        // Both requests arrive before the single ASSOCIATE handshake completes.
+        try sendUdp(client, first, "one");
+        try sendUdp(client, second, "two");
+        const control = try self.v4.handshake(null);
+        defer _ = linux.close(control);
+        var a: linux.sockaddr.in = undefined;
+        var b: linux.sockaddr.in = undefined;
+        const header = "\x00\x00\x00\x01";
+        const one = header ++ "\xcb\x00\x71\x01\x20\xfbone";
+        const two = header ++ "\xcb\x00\x71\x02\x20\xfctwo";
+        var buf: [64]u8 = undefined;
+        var len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+        try it.readable(self.v4.relay);
+        const n = linux.recvfrom(self.v4.relay, &buf, buf.len, 0, @ptrCast(&a), &len);
+        try check(n);
+        if (std.mem.eql(u8, buf[0..n], one)) {
+            try it.dnsRead(self.v4.relay, false, two, &b);
+        } else {
+            try std.testing.expectEqualSlices(u8, two, buf[0..n]);
+            try it.dnsRead(self.v4.relay, false, one, &b);
+        }
+        try expect(a.port == b.port and a.addr == b.addr);
+        var pending = [_]linux.pollfd{.{ .fd = self.v4.listener, .events = linux.POLL.IN }};
+        try expect(try std.posix.poll(&pending, 0) == 0);
+
+        // Neither a blocked port, a special/local IP nor an unrelated IPv6 origin may be admitted.
+        for ([_][]const u8{
+            header ++ "\xcb\x00\x71\x09\x20\xfdblocked",
+            header ++ "\x7f\x00\x00\x01\x23\x28loopback",
+            header ++ "\xc0\xa8\x07\x01\x23\x28local",
+            "\x00\x00\x00\x04\x20\x01\x0d\xb8" ++ @as([11]u8, @splat(0)) ++ "\x03\x23\x28v6",
+        }) |bad| try sendUdp(self.v4.relay, a, bad);
+        // A failed first transparent bind must not retain a session, pin or LAN owner.
+        var busy: i32 = undefined;
+        try self.proxy.net.ns.withNetns(&busy, occupyReplyPort);
+        defer _ = linux.close(busy);
+        try sendUdp(self.v4.relay, a, header ++ "\xcb\x00\x71\x09\x23\x29busy");
+        // Port 9002 is allowed only by the local process rule.
+        const from_c = if (local) header ++ "\xcb\x00\x71\x09\x23\x2a" else header ++ "\xcb\x00\x71\x09\x23\x28";
+        try sendUdp(self.v4.relay, a, from_c ++ "incoming");
+        var source: linux.sockaddr.in = undefined;
+        try it.dnsRead(client, false, "incoming", &source);
+        try expect(source.addr == third.addr and source.port == third.port);
+        try check(linux.connect(client, &third, @sizeOf(linux.sockaddr.in)));
+        const src = try it.source(client, linux.sockaddr.in);
+        const inbound = it.flow(src, third, linux.IPPROTO.UDP);
+        var failed = inbound;
+        failed.dport = be(u16, 9001);
+        try std.testing.expectError(error.ENOENT, it.evict(self.controller, "engwiz_inbound", failed));
+        try std.testing.expectError(error.ENOENT, it.evict(self.controller, "engwiz_owners", failed));
+        const reverse = it.flow(third, src, linux.IPPROTO.UDP);
+        const udp = c.bpf_object__find_map_by_name(self.controller.object, "engwiz_udp") orelse return error.MissingMap;
+        const now: u64 = @intCast(std.Io.Clock.awake.now(self.proxy.io).toNanoseconds());
+        try check(c.bpf_map__update_elem(udp, &reverse, @sizeOf(abi.Flow), &now, @sizeOf(u64), 0));
+        try sendUdp(client, source, "response");
+        try it.dnsRead(self.v4.relay, false, from_c ++ "response", &b);
+        try expect(a.port == b.port and a.addr == b.addr);
+        try it.evict(self.controller, "engwiz_udp", reverse);
+        try it.evict(self.controller, "engwiz_paths", inbound);
+        try it.evict(self.controller, "engwiz_routes", inbound);
+        try sendUdp(client, source, "evicted");
+        try it.dnsRead(self.v4.relay, false, from_c ++ "evicted", &b);
+        try expect(a.port == b.port and a.addr == b.addr);
+        try check(linux.connect(client, &first, @sizeOf(linux.sockaddr.in)));
+        try sendUdp(self.v4.relay, a, one);
+        try it.dnsRead(client, false, "one", &source);
+        try expect(source.addr == first.addr and source.port == first.port);
+        {
+            try self.proxy.stage(self.proxy.current);
+            defer self.proxy.publish(null);
+            try expect(!self.proxy.datagrams.contains(failed));
+            for ([_]linux.sockaddr.in{ first, second, third }) |dst| {
+                const s = self.proxy.datagrams.get(it.flow(src, dst, linux.IPPROTO.UDP)) orelse return error.MissingSession;
+                try expect(s.inbound == (dst.port == third.port));
+                if (s.inbound) try expect((s.process_name != null) == (s.index == 0));
+                try expect(s.replied == (dst.port != second.port));
+                try expect(s.udpIdle() == @as(i64, if (s.replied) 120_000 else 30_000));
+            }
+        }
+        try check(linux.shutdown(control, linux.SHUT.WR));
+        try it.eof(control);
+        try std.testing.expectError(error.ENOENT, it.evict(self.controller, "engwiz_inbound", inbound));
+        try sendUdp(client, second, "again");
+        const fresh = try self.v4.handshake(null);
+        defer _ = linux.close(fresh);
+        try it.dnsRead(self.v4.relay, false, header ++ "\xcb\x00\x71\x02\x20\xfcagain", null);
+    }
+
     fn destinations(self: ProxyCases) !void {
         const unique: linux.sockaddr.in = .{ .addr = be(u32, 0xc0000266), .port = be(u16, 443) };
         const tls = comptime hello(false); // b.test would select auth, not plain.
@@ -77,7 +184,8 @@ const ProxyCases = struct {
         const cidr: linux.sockaddr.in = .{ .addr = be(u32, 0xc0000267), .port = be(u16, 443) };
         const b = "\x03\x06b.test\x01\xbb";
         try self.v4.tcp(cidr, b, tls);
-        try self.v4.tcp(cidr, "\x03\x06a.test\x01\xbb", http_a);
+        // honk #709: binary body bytes arriving with the headers must survive sniffing.
+        try self.v4.tcp(cidr, "\x03\x06a.test\x01\xbb", "POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 6\r\n\r\n\x00\xff\r\n\x80\x01");
         try self.v4.tcp(cidr, "\x01\xc0\x00\x02\x67\x01\xbb", "opaque");
         try self.quicTarget(cidr, b, 1);
 
@@ -102,7 +210,8 @@ const ProxyCases = struct {
         try expectProxy(self.controller, udp, dst, linux.IPPROTO.UDP, outbound);
         const control = try self.v4.handshake(null);
         defer _ = linux.close(control);
-        try self.v4.datagram(udp, target, target, packet);
+        const origin = if (target[0] == 3) "\x04\x20\x01\x0d\xb8" ++ @as([11]u8, @splat(0)) ++ "\x03\x01\xbb" else target;
+        try self.v4.datagram(udp, target, origin, packet);
     }
 
     fn sniffing(self: ProxyCases) !void {
@@ -185,6 +294,8 @@ const Echo = struct {
     const udp_dst: linux.sockaddr.in = .{ .addr = dst.addr, .port = be(u16, 8081) };
     listener: i32,
     udp: i32,
+    second: i32,
+    third: i32,
     denied: i32,
 
     fn open(self: *Echo) !void {
@@ -192,6 +303,10 @@ const Echo = struct {
         errdefer _ = linux.close(self.listener);
         self.udp = try it.bound(udp_dst, linux.SOCK.DGRAM);
         errdefer _ = linux.close(self.udp);
+        self.second = try it.bound(linux.sockaddr.in{ .addr = dst.addr, .port = be(u16, 8083) }, linux.SOCK.DGRAM);
+        errdefer _ = linux.close(self.second);
+        self.third = try it.bound(linux.sockaddr.in{ .addr = dst.addr, .port = be(u16, 8084) }, linux.SOCK.DGRAM);
+        errdefer _ = linux.close(self.third);
         self.denied = try it.bound(linux.sockaddr.in{ .addr = dst.addr, .port = be(u16, 8444) }, linux.SOCK.DGRAM);
     }
 
@@ -260,6 +375,8 @@ const Echo = struct {
     fn direct(self: Echo, controller: *const Controller) !void {
         defer _ = linux.close(self.listener);
         defer _ = linux.close(self.udp);
+        defer _ = linux.close(self.second);
+        defer _ = linux.close(self.third);
         defer _ = linux.close(self.denied);
         const socks = try it.Socks.init(linux.sockaddr.in{ .addr = be(u32, 0x7f000001), .port = be(u16, 1080) }, false);
         defer socks.deinit();
@@ -325,6 +442,22 @@ const Echo = struct {
         try std.testing.expectEqual(stun.len, linux.sendto(self.udp, stun, stun.len, 0, @ptrCast(&peer), @sizeOf(@TypeOf(peer))));
         try it.dnsRead(udp, false, stun, null);
         try expectProxy(controller, udp, udp_dst, linux.IPPROTO.UDP, 0);
+
+        const cone = try it.socket(linux.AF.INET, linux.SOCK.DGRAM);
+        defer _ = linux.close(cone);
+        try sendUdp(cone, udp_dst, stun);
+        try it.dnsRead(self.udp, false, stun, &peer);
+        try expect(peer.port != (try it.source(cone, linux.sockaddr.in)).port);
+        try sendUdp(cone, try it.source(self.second, linux.sockaddr.in), stun);
+        var other: linux.sockaddr.in = undefined;
+        try it.dnsRead(self.second, false, stun, &other);
+        try expect(peer.addr == other.addr and peer.port == other.port);
+        try sendUdp(self.third, peer, "incoming");
+        try it.dnsRead(cone, false, "incoming", &other);
+        try expect(other.addr == dst.addr and other.port == be(u16, 8084));
+        try sendUdp(cone, other, "response");
+        try it.dnsRead(self.third, false, "response", &other);
+        try expect(peer.addr == other.addr and peer.port == other.port);
     }
 };
 
@@ -333,7 +466,7 @@ const proxy_rules =
     \\ "sniffing":{"enable":true,"timeout_ms":5000,"protocols":["http,443","tls,443","quic,443"],"skip":["IP-CIDR,203.0.113.2/32"]},
     \\ "route":{"rules":["IP-CIDR,192.0.2.103/32,plain","DOMAIN,e.test,plain","DOMAIN,f.test,plain",
     \\ "DOMAIN,c.test,block","DOMAIN,a.test,plain","DOMAIN,b.test,auth","PROTOCOL,http,block",
-    \\ "IP-CIDR6,2001:db8:1::/48,auth","MATCH,plain"]}}
+    \\ "IP-CIDR6,2001:db8:1::/48,auth",
 ;
 
 const ProxyMode = enum { lan, wan, both, original_ip };
@@ -394,15 +527,17 @@ fn proxyIntegration(init: std.process.Init, client: network.Namespace, mode: Pro
         .lan =>
         \\{"gateway":{"lan":["lan"]},
         \\ "dns":{"listen":["127.0.0.1:5353","[::1]:5353"],"upstream":"tcp+udp://127.0.0.1:5354","reject_qtypes":["HTTPS"]},
-        ++ proxy_rules,
-        .both => "{\"gateway\":{\"lan\":[\"lan\",\"wan\"],\"wan\":[\"wan\"]}," ++ proxy_rules,
+        ++ proxy_rules ++ "\"MATCH,plain\"]}}",
+        .both => "{\"gateway\":{\"lan\":[\"lan\",\"wan\"],\"wan\":[\"wan\"]}," ++ proxy_rules ++
+            \\"DST-PORT,8445,block","DST-PORT,8443-8444,plain","DST-PORT,443,plain","PROCESS-NAME,engwiz-integration,direct","DST-PORT,9002,block","MATCH,direct"]}}
+        ,
         .original_ip =>
         \\{"gateway":{"lan":["lan"]},"sniffing":{"enable":true,"override_destination":false,"protocols":["tls","quic"]},
         \\ "outbounds":{"plain":{"address":"127.0.0.1:1080"}},"route":{"rules":["DOMAIN,b.test,plain","MATCH,block"]}}
         ,
         // Use the existing client veth as a real upstream on the WAN.
         .wan =>
-        \\{"gateway":{"wan":["lan"]},"sniffing":{"enable":true,"timeout_ms":1000,"protocols":["http,8080,8082","tls,8080","stun,8081","quic,8081"]},
+        \\{"gateway":{"wan":["lan"]},"sniffing":{"enable":true,"timeout_ms":1000,"protocols":["http,8080,8082","tls,8080","stun,8081,8083","quic,8081"]},
         \\ "dns":{"listen":["127.0.0.1:5353","[::1]:5353"],"upstream":"tcp+udp://127.0.0.1:5354","reject_qtypes":["HTTPS"]},
         \\ "outbounds":{"plain":{"address":"127.0.0.1:1080"},"tcp-only":{"address":"127.0.0.1:1080","udp":false},"other":{"address":"127.0.0.1:1082"}},
         \\ "route":{"rules":["DST-PORT,8082,plain","DOMAIN,c.test,tcp-only","DOMAIN,e.test,plain","DOMAIN,f.test,other","PROTOCOL,stun,direct","DST-PORT,8444,tcp-only","DOMAIN,a.test,direct","DOMAIN,b.test,plain","DOMAIN,g.test,plain","MATCH,direct"]}}
@@ -449,7 +584,7 @@ fn proxyIntegration(init: std.process.Init, client: network.Namespace, mode: Pro
     defer v4.deinit();
     const v6 = try it.Socks.init(linux.sockaddr.in6{ .addr = @as([15]u8, @splat(0)) ++ .{1}, .port = be(u16, 1081), .scope_id = 0, .flowinfo = 0 }, true);
     defer v6.deinit();
-    const cases: ProxyCases = .{ .v4 = v4, .v6 = v6, .controller = &controller };
+    const cases: ProxyCases = .{ .v4 = v4, .v6 = v6, .controller = &controller, .proxy = &proxy };
     if (mode == .original_ip) {
         try client.withNetns(cases, ProxyCases.originalIp);
         std.log.info("TLS/QUIC domain routing with original SOCKS IP passed", .{});
@@ -458,6 +593,8 @@ fn proxyIntegration(init: std.process.Init, client: network.Namespace, mode: Pro
     try client.withNetns(cases, ProxyCases.exchange);
     if (mode == .both) {
         try cases.exchange();
+        try client.withNetns(cases, ProxyCases.lanCone);
+        try cases.fullCone(true);
 
         // Leave the accepted stream queued while only the return path retains the route.
         proxy.stop();

@@ -14,6 +14,7 @@ pub fn run(init: std.process.Init) !void {
     const io = init.io;
     try it.setupWan(io, true);
     try queuedReload(init);
+    try inboundReload(init);
     var cfg = try it.routingConfig(init);
     defer cfg.deinit();
     var net = try network.Network.init(io, init.gpa, &.{}, &.{"wan"}, .auto);
@@ -21,6 +22,105 @@ pub fn run(init: std.process.Init) !void {
     var controller = try Controller.init(init.gpa, &net, &cfg.policy);
     defer controller.deinit();
     try argvCapture(init, &controller);
+}
+
+const other: abi.ProcessName = .{ .bytes = "other".* ++ @as([59]u8, @splat(0)) };
+
+fn changeProcess(controller: *const Controller, udp: i32) !void {
+    const tags = c.bpf_object__find_map_by_name(controller.object, "engwiz_sk_process") orelse return error.MissingMap;
+    try check(c.bpf_map__update_elem(tags, &udp, @sizeOf(i32), &other, @sizeOf(abi.ProcessName), c.BPF_EXIST));
+}
+
+fn expectLocalPin(pins: *c.struct_bpf_map, flow: abi.Flow, present: bool) !void {
+    var index: u32 = undefined;
+    const result = check(c.bpf_map__lookup_elem(pins, &flow, @sizeOf(abi.Flow), &index, @sizeOf(u32), 0));
+    if (!present) return std.testing.expectError(error.ENOENT, result);
+    try result;
+    try expect(index == 0);
+}
+
+fn inboundReload(init: std.process.Init) !void {
+    const Proxy = engwiz.Proxy;
+    const prefix =
+        \\{"gateway":{"wan":["wan"]},"outbounds":{"p":{"address":"127.0.0.1:1080"},"q":{"address":"127.0.0.1:1081"}},
+        \\ "route":{"rules":[
+    ;
+    const gen = try Proxy.Generation.load(init.io, init.gpa, 1, "proxy", prefix ++
+        \\"PROCESS-NAME,other,q","MATCH,p"]}}
+    );
+    defer gen.release();
+    try gen.resolve(init.io, gen.resolver, -1);
+    const direct = try Proxy.Generation.load(init.io, init.gpa, 2, "direct", prefix ++ "\"MATCH,direct\"]}}");
+    defer direct.release();
+    try direct.resolve(init.io, direct.resolver, -1);
+    var net = try network.Network.init(init.io, init.gpa, &.{}, &.{"wan"}, .auto);
+    defer net.deinit(init.io);
+    var first = try Controller.init(init.gpa, &net, &gen.cfg.policy);
+    defer first.deinit();
+    gen.controller = &first;
+    var last = try Controller.prepare(init.gpa, &net, &net.ifaces, &direct.cfg.policy, .{}, &first);
+    defer last.deinit();
+    direct.controller = &last;
+    var proxy = Proxy.init(init.io, init.gpa, &net, gen);
+    try proxy.start();
+    defer proxy.stop();
+    const p = try it.Socks.init(linux.sockaddr.in{ .addr = be(u32, 0x7f000001), .port = be(u16, 1080) }, false);
+    defer p.deinit();
+    const q = try it.Socks.init(linux.sockaddr.in{ .addr = be(u32, 0x7f000001), .port = be(u16, 1081) }, false);
+    defer q.deinit();
+    const udp = try it.bound(linux.sockaddr.in{ .addr = be(u32, 0xc000020a), .port = 0 }, linux.SOCK.DGRAM);
+    defer _ = linux.close(udp);
+    const src = try it.source(udp, linux.sockaddr.in);
+    try it.sendUdp(udp, .{ .addr = be(u32, 0xcb007101), .port = be(u16, 8443) }, "seed");
+    const control = try p.handshake(null);
+    defer _ = linux.close(control);
+    var relay: linux.sockaddr.in = undefined;
+    const header = "\x00\x00\x00\x01\xcb\x00\x71";
+    try it.dnsRead(p.relay, false, header ++ "\x01\x20\xfbseed", &relay);
+
+    // Simulate a concurrent endpoint refresh after host_ingress sampled its clock.
+    const returns = c.bpf_object__find_map_by_name(first.object, "engwiz_udp_return") orelse return error.MissingMap;
+    const endpoint: abi.UdpEndpoint = .{ .src = it.address(src), .sport = src.port, .version = 4 };
+    var ret: abi.UdpReturn = undefined;
+    try check(c.bpf_map__lookup_elem(returns, &endpoint, @sizeOf(abi.UdpEndpoint), &ret, @sizeOf(abi.UdpReturn), 0));
+    const future: u64 = @intCast(std.Io.Clock.awake.now(init.io).toNanoseconds() + 10 * std.time.ns_per_s);
+    ret.seen_ns = future;
+    try check(c.bpf_map__update_elem(returns, &endpoint, @sizeOf(abi.UdpEndpoint), &ret, @sizeOf(abi.UdpReturn), c.BPF_EXIST));
+    const target = "\x01\xcb\x00\x71\x02\x23\x28";
+    try it.sendUdp(p.relay, relay, "\x00\x00\x00" ++ target ++ "move");
+    var move: linux.sockaddr.in = undefined;
+    try it.dnsRead(udp, false, "move", &move);
+    try check(c.bpf_map__lookup_elem(returns, &endpoint, @sizeOf(abi.UdpEndpoint), &ret, @sizeOf(abi.UdpReturn), 0));
+    try std.testing.expectEqual(future, ret.seen_ns);
+    try it.sendUdp(p.relay, relay, header ++ "\x03\x23\x28stay");
+    var stay: linux.sockaddr.in = undefined;
+    try it.dnsRead(udp, false, "stay", &stay);
+
+    // Reuse the pinned tuple under another process. Only the moved flow must switch to q.
+    const pins = c.bpf_object__find_map_by_name(first.object, "engwiz_inbound") orelse return error.MissingMap;
+    const moved = it.flow(src, move, linux.IPPROTO.UDP);
+    const retained = it.flow(src, stay, linux.IPPROTO.UDP);
+    try expectLocalPin(pins, moved, true);
+    try changeProcess(&first, udp);
+    try it.sendUdp(udp, move, "moved");
+    const switched = try q.handshake(null);
+    defer _ = linux.close(switched);
+    try q.datagram(udp, target, target, "moved");
+    try expectLocalPin(pins, moved, false);
+    try expectLocalPin(pins, retained, true);
+
+    // Keep both outbounds configured, but disable interception entirely.
+    try proxy.stage(direct);
+    {
+        errdefer proxy.publish(null);
+        try last.commit(&net, &first);
+    }
+    proxy.publish(direct);
+    try it.eof(control);
+    try it.eof(switched);
+    try it.readable(proxy.failureFd());
+    try expect(proxy.reap());
+    try expectLocalPin(pins, retained, false);
 }
 
 fn queuedReload(init: std.process.Init) !void {
@@ -80,9 +180,7 @@ fn queuedReload(init: std.process.Init) !void {
     try socks.datagram(udp, target, target, "queued");
 
     // A new sender has the same tuple and pending protocol slot, but not the same process rule.
-    const tags = c.bpf_object__find_map_by_name(second.object, "engwiz_sk_process") orelse return error.MissingMap;
-    const other: abi.ProcessName = .{ .bytes = "other".* ++ @as([59]u8, @splat(0)) };
-    try check(c.bpf_map__update_elem(tags, &udp, @sizeOf(i32), &other, @sizeOf(abi.ProcessName), c.BPF_EXIST));
+    try changeProcess(&second, udp);
     try it.writeBytes(udp, "denied");
     try it.eof(control);
     const key = it.flow(src, dst, linux.IPPROTO.UDP);

@@ -124,6 +124,7 @@ fn replySocket(dst: Address) !i32 {
     return fd;
 }
 
+pub const udp_stream_idle_ms = 120 * std.time.ms_per_s;
 pub const udp_idle_ms = 30 * std.time.ms_per_s; // Same lifetime as engwiz_udp.
 
 pub const Pool = struct {

@@ -82,7 +82,16 @@ pub const Handshake = struct {
     auth_len: usize = 0,
     buf: [513]u8 = undefined,
 
-    pub fn init(out: *const Outbound, command: enum { connect, associate }, target: Target) !Handshake {
+    const Command = enum { connect, associate };
+
+    pub fn create(gpa: std.mem.Allocator, out: *const Outbound, command: Command, target: Target) !*Handshake {
+        const value = try init(out, command, target);
+        const self = try gpa.create(Handshake);
+        self.* = value;
+        return self;
+    }
+
+    pub fn init(out: *const Outbound, command: Command, target: Target) !Handshake {
         if (target.domain) |domain| try checkDomain(domain);
         var self: Handshake = .{ .target = target, .command = if (command == .connect) 1 else 3 };
         if (out.username != null or out.password != null) {
