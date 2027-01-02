@@ -19,6 +19,7 @@ pub fn run(init: std.process.Init, client: network.Namespace) !void {
     try proxyIntegration(init, client, .original_ip);
     try it.setupWan(init.io, true);
     try proxyIntegration(init, client, .both);
+    try proxyIntegration(init, client, .mixed);
 }
 
 const http_a = "GET / HTTP/1.1\r\nHost: a.test\r\n\r\n";
@@ -154,10 +155,10 @@ const ProxyCases = struct {
             try expect(!self.proxy.datagrams.contains(failed));
             for ([_]linux.sockaddr.in{ first, second, third }) |dst| {
                 const s = self.proxy.datagrams.get(it.flow(src, dst, linux.IPPROTO.UDP)) orelse return error.MissingSession;
-                try expect(s.inbound == (dst.port == third.port));
-                if (s.inbound) try expect((s.process_name != null) == (s.index == 0));
-                try expect(s.replied == (dst.port != second.port));
-                try expect(s.udpIdle() == @as(i64, if (s.replied) 120_000 else 30_000));
+                try expect(s.transport.udp.inbound == (dst.port == third.port));
+                if (s.transport.udp.inbound) try expect((s.process_name != null) == (s.index == 0));
+                try expect(s.transport.udp.replied == (dst.port != second.port));
+                try expect(s.udpIdle() == @as(i64, if (s.transport.udp.replied) 120_000 else 30_000));
             }
         }
         try check(linux.shutdown(control, linux.SHUT.WR));
@@ -192,6 +193,71 @@ const ProxyCases = struct {
         // Both DNS names select plain. SNI may change the target, not the outbound.
         const shared: linux.sockaddr.in = .{ .addr = be(u32, 0xc0000268), .port = be(u16, 443) };
         try self.v4.tcp(shared, b, tls);
+    }
+
+    const udp_dst = linux.sockaddr.in{ .addr = be(u32, 0xc000026d), .port = be(u16, 8443) };
+
+    fn lanUdp(fd: *i32) !void {
+        fd.* = try it.dial(udp_dst, linux.SOCK.DGRAM);
+    }
+
+    fn moveToLocal(self: ProxyCases, client: network.Namespace) !void {
+        var fd: i32 = undefined;
+        try client.withNetns(&fd, lanUdp);
+        defer _ = linux.close(fd);
+        const src = try it.source(fd, linux.sockaddr.in);
+        const ip = "\x01\xc0\x00\x02\x6d\x20\xfb";
+        try it.writeBytes(fd, "lan");
+        const first = try self.v4.handshake(null);
+        defer _ = linux.close(first);
+        try self.v4.datagram(fd, ip, ip, "lan");
+
+        // Same tuple, generation and DNS state, but now a local process owns the address.
+        try it.ip(self.proxy.io, &.{ "ip", "addr", "add", "192.168.7.2/32", "dev", "lo" });
+        try self.controller.refreshAddresses();
+        const local = try it.bound(src, linux.SOCK.DGRAM);
+        defer _ = linux.close(local);
+        try sendUdp(local, udp_dst, "local");
+        try it.eof(first);
+        const second = try self.v6.handshake(null);
+        defer _ = linux.close(second);
+        try self.v6.datagram(local, ip, ip, "local");
+    }
+
+    fn domainChange(self: ProxyCases, client: network.Namespace) !void {
+        var fd: i32 = undefined;
+        try client.withNetns(&fd, lanUdp);
+        defer _ = linux.close(fd);
+        const ip = "\x01\xc0\x00\x02\x6d\x20\xfb";
+        try it.writeBytes(fd, "initial");
+        const first = try self.v4.handshake(null);
+        defer _ = linux.close(first);
+        try self.v4.datagram(fd, ip, ip, "initial");
+        try it.writeBytes(fd, "repeat");
+        try self.v4.datagram(fd, ip, ip, "repeat");
+
+        // TCX already classified this packet when the new DNS projection is published.
+        {
+            try self.proxy.stage(self.proxy.current);
+            defer self.proxy.publish(null);
+            try it.writeBytes(fd, "queued");
+            try it.readable(self.proxy.net.udp);
+            try dnsQuery(false, 'b', 109, 60);
+        }
+        try self.v4.datagram(fd, ip, ip, "queued");
+        try it.writeBytes(fd, "mapped");
+        try it.eof(first);
+        const second = try self.v6.handshake(null);
+        defer _ = linux.close(second);
+        const domain = "\x03\x06b.test\x20\xfb";
+        try self.v6.datagram(fd, domain, domain, "mapped");
+
+        try dnsQuery(false, 'b', 109, 0);
+        try it.writeBytes(fd, "expired");
+        try it.eof(second);
+        const last = try self.v4.handshake(null);
+        defer _ = linux.close(last);
+        try self.v4.datagram(fd, ip, ip, "expired");
     }
 
     fn originalIp(self: ProxyCases) !void {
@@ -469,7 +535,7 @@ const proxy_rules =
     \\ "IP-CIDR6,2001:db8:1::/48,auth",
 ;
 
-const ProxyMode = enum { lan, wan, both, original_ip };
+const ProxyMode = enum { lan, wan, both, mixed, original_ip };
 
 fn replyPool(init: std.process.Init, ns: network.Namespace) !void {
     const transparent = engwiz.transparent;
@@ -531,6 +597,9 @@ fn proxyIntegration(init: std.process.Init, client: network.Namespace, mode: Pro
         .both => "{\"gateway\":{\"lan\":[\"lan\",\"wan\"],\"wan\":[\"wan\"]}," ++ proxy_rules ++
             \\"DST-PORT,8445,block","DST-PORT,8443-8444,plain","DST-PORT,443,plain","PROCESS-NAME,engwiz-integration,direct","DST-PORT,9002,block","MATCH,direct"]}}
         ,
+        .mixed => "{\"gateway\":{\"lan\":[\"lan\"],\"wan\":[\"wan\"]}," ++ proxy_rules ++
+            \\"PROCESS-NAME,engwiz-integration,auth","MATCH,plain"]}}
+        ,
         .original_ip =>
         \\{"gateway":{"lan":["lan"]},"sniffing":{"enable":true,"override_destination":false,"protocols":["tls","quic"]},
         \\ "outbounds":{"plain":{"address":"127.0.0.1:1080"}},"route":{"rules":["DOMAIN,b.test,plain","MATCH,block"]}}
@@ -585,6 +654,7 @@ fn proxyIntegration(init: std.process.Init, client: network.Namespace, mode: Pro
     const v6 = try it.Socks.init(linux.sockaddr.in6{ .addr = @as([15]u8, @splat(0)) ++ .{1}, .port = be(u16, 1081), .scope_id = 0, .flowinfo = 0 }, true);
     defer v6.deinit();
     const cases: ProxyCases = .{ .v4 = v4, .v6 = v6, .controller = &controller, .proxy = &proxy };
+    if (mode == .mixed) return cases.moveToLocal(client);
     if (mode == .original_ip) {
         try client.withNetns(cases, ProxyCases.originalIp);
         std.log.info("TLS/QUIC domain routing with original SOCKS IP passed", .{});
@@ -637,6 +707,7 @@ fn proxyIntegration(init: std.process.Init, client: network.Namespace, mode: Pro
         try it.eof(server);
         try it.eof(pending);
     } else {
+        try cases.domainChange(client);
         try dnsQuery(false, 'c', 101, 60);
         try dnsQuery(true, 'a', 101, 60);
         try dnsQuery(false, 'b', 101, 60);

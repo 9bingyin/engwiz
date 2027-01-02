@@ -4,7 +4,6 @@ const check = @import("../errors.zig").check;
 const abi = @import("../net/abi.zig");
 const config = @import("../config/compile.zig");
 const sniff = @import("../sniff/sniff.zig");
-const transparent = @import("../net/transparent.zig");
 const session = @import("session.zig");
 const Proxy = @import("proxy.zig");
 const Generation = session.Generation;
@@ -23,7 +22,6 @@ pub fn testSession(l4: u8, port: u16, outbound: u32) Session {
         .opened_ms = 0,
         .flow = flow,
         .transport = if (l4 == linux.IPPROTO.TCP) .{ .tcp = .{} } else .{ .udp = .{} },
-        .target = .{ .ip = transparent.endpoint(flow.dst, flow.version, flow.dport) },
         .intercepted = .{ .action = .proxy, .outbound = outbound },
     };
 }
@@ -46,18 +44,19 @@ test "route logs distinguish sniffed host from SOCKS target and escape fields" {
     s.flow.sport = std.mem.nativeToBig(u16, 51234);
     const flow = "tcp 192.168.1.5:51234 -> 203.0.113.1:443";
     var entry: Session.RouteLog = .{ .session = &s, .route = s.intercepted };
-    s.route_host = "sni.test";
+    defer s.clearIdentity(std.testing.allocator);
+    try s.setHost(std.testing.allocator, "sni.test");
+    s.name_source = .route_only;
     s.detected_protocol = .tls;
     try std.testing.expectFmt(flow ++ " host=sni.test via=sniff proto=tls target=203.0.113.1:443 out=jp peer=127.0.0.1:1082", "{f}", .{entry});
-    s.target.domain = s.route_host;
+    s.name_source = .sniff;
     try std.testing.expectFmt(flow ++ " host=sni.test via=sniff proto=tls target=sni.test:443 out=jp peer=127.0.0.1:1082", "{f}", .{entry});
-    s.route_host = null;
     s.detected_protocol = null;
-    s.setHost("dns\r.test");
+    try s.setHost(std.testing.allocator, "dns\r.test");
     entry.route = .{};
     try std.testing.expectFmt(flow ++ " host=dns\\r.test via=dns direct", "{f}", .{entry});
-    s.target.domain = null;
-    s.process_name = .{ .bytes = @splat(0) };
+    s.clearIdentity(std.testing.allocator);
+    try s.setProcess(std.testing.allocator, .{ .bytes = @splat(0) });
     @memcpy(s.process_name.?.bytes[0..5], "curl\n");
     entry.route = .{ .action = .block };
     try std.testing.expectFmt(flow ++ " proc=curl\\n block", "{f}", .{entry});
@@ -75,7 +74,8 @@ test "full-cone logs use the current outbound and escape the local process" {
     const flow = "udp 192.168.1.5:51234 <- 203.0.113.1:443";
     try std.testing.expectFmt(flow ++ " via=fullcone direct", "{f}", .{entry});
     s.outbound = 1;
-    s.process_name = .{ .bytes = "game\n".* ++ @as([59]u8, @splat(0)) };
+    defer s.clearIdentity(std.testing.allocator);
+    try s.setProcess(std.testing.allocator, .{ .bytes = "game\n".* ++ @as([59]u8, @splat(0)) });
     try std.testing.expectFmt(flow ++ " proc=game\\n via=fullcone out=jp peer=127.0.0.1:1082", "{f}", .{entry});
 }
 
@@ -91,22 +91,23 @@ test "reloading without a DNS entry retains only the original DNS identity" {
     defer next.release();
     var s = testSession(linux.IPPROTO.TCP, 443, 1);
     s.index = 1;
-    s.setHost("a.test");
+    defer s.clearIdentity(std.testing.allocator);
+    try s.setHost(std.testing.allocator, "a.test");
     s.detected_protocol = .tls;
     s.outbound = 1;
     s.gen = old.retain();
     defer s.releaseGeneration();
-    try s.revalidate(next);
+    try s.revalidate(std.testing.allocator, next);
     try std.testing.expect(s.gen == next);
 
     // A destination override from a sniffer is not a DNS binding.
-    s.route_host = s.target.domain;
+    s.name_source = .sniff;
     const last = try testGeneration(3,
         \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"address":"127.0.0.1:1080"}},
         \\ "route":{"rules":["DOMAIN,a.test,p","MATCH,direct"]}}
     );
     defer last.release();
-    try std.testing.expectError(error.Blocked, s.revalidate(last));
+    try std.testing.expectError(error.Blocked, s.revalidate(std.testing.allocator, last));
 }
 
 test "TCP reload compares resolved endpoints and both credentials, not outbound slots" {
@@ -129,7 +130,7 @@ test "TCP reload compares resolved endpoints and both credentials, not outbound 
     s.gen = old.retain();
     s.outbound = 1;
     defer s.releaseGeneration();
-    try s.revalidate(same);
+    try s.revalidate(std.testing.allocator, same);
     try t.expectEqual(2, s.outbound);
     try t.expectEqual(1, old.refs.load(.monotonic));
     try t.expectEqual(2, same.refs.load(.monotonic));
@@ -143,12 +144,12 @@ test "TCP reload compares resolved endpoints and both credentials, not outbound 
     }) |text| {
         const changed = try testGeneration(3, text);
         defer changed.release();
-        try t.expectError(error.Blocked, s.revalidate(changed));
+        try t.expectError(error.Blocked, s.revalidate(std.testing.allocator, changed));
         try t.expectEqual(1, changed.refs.load(.monotonic));
     }
     for ([_]u8{ linux.IPPROTO.TCP, linux.IPPROTO.UDP }) |l4| {
         var queued = testSession(l4, 443, 1);
-        try t.expectEqual(2, (try queued.prepare(&same.cfg, t.allocator, 1)).?.outbound);
+        try t.expectEqual(2, (try queued.prepare(&same.cfg, t.allocator, 1, null)).?.outbound);
     }
     var udp = testSession(linux.IPPROTO.UDP, 53, 1);
     udp.generation = old.id;
@@ -177,28 +178,31 @@ test "in-flight sniff keeps old regex and arena alive, then revalidates direct T
             \\"route":{"rules":["DOMAIN-REGEX,^old[.]test$,direct","MATCH,p"]}}
         );
         defer old.release();
-        try t.expect(try s.prepare(&old.cfg, t.allocator, 0) == null);
+        try t.expect(try s.prepare(&old.cfg, t.allocator, 0, null) == null);
         s.gen = old.retain();
     }
     defer s.releaseGeneration();
     var proxy = Proxy.init(t.io, t.allocator, undefined, undefined);
     defer s.stopSniff(&proxy);
+    defer s.clearIdentity(t.allocator);
     const result = try s.sniffer.?.feed(t.allocator, 1, "GET / HTTP/1.1\r\nHost: old.test\r\n\r\n");
-    try t.expectEqual(.direct, (try s.finishSniff(&s.gen.?.cfg, result)).action);
-    try t.expect(s.target.domain == null);
-    try s.revalidate(next);
+    try t.expectEqual(.direct, (try s.finishSniff(&s.gen.?.cfg, std.testing.allocator, result)).action);
+    s.stopSniff(&proxy);
+    try t.expectEqualStrings("old.test", s.name.?);
+    try t.expect(s.target().domain == null);
+    try s.revalidate(t.allocator, next);
     try t.expect(s.gen == next);
     const restricted = try testGeneration(3,
         \\{"gateway":{"wan":["eth"]},"sniffing":{"enable":true,"protocols":["http,81","tls,80"]},
         \\"route":{"rules":["PROTOCOL,http,block","PROTOCOL,tls,block","DOMAIN,old.test,block","MATCH,direct"]}}
     );
     defer restricted.release();
-    try s.revalidate(restricted);
+    try s.revalidate(std.testing.allocator, restricted);
     const changed = try testGeneration(4, base ++
         \\"route":{"rules":["DOMAIN,old.test,p","MATCH,direct"]}}
     );
     defer changed.release();
-    try t.expectError(error.Blocked, s.revalidate(changed));
+    try t.expectError(error.Blocked, s.revalidate(std.testing.allocator, changed));
 }
 
 test "unique DNS rechecks a cached proxy route before dialing" {
@@ -212,10 +216,10 @@ test "unique DNS rechecks a cached proxy route before dialing" {
     defer cfg.deinit();
     for ([_][]const u8{ "b.test", "blocked.test" }, [_]abi.Route{ .{ .action = .proxy, .outbound = 2 }, .{ .action = .block } }) |name, expected| {
         var s = testSession(linux.IPPROTO.TCP, 443, 1);
-        s.setHost(name);
-        s.projection = .{ .bits = try cfg.policy.matchDomain(name) };
-        try t.expectEqual(expected, (try s.prepare(&cfg, arena.allocator(), 0)).?);
-        try t.expectEqualStrings(name, s.target.domain.?);
+        try s.setHost(arena.allocator(), name);
+        const projection: abi.Projection = .{ .bits = try cfg.policy.matchDomain(name) };
+        try t.expectEqual(expected, (try s.prepare(&cfg, arena.allocator(), 0, projection)).?);
+        try t.expectEqualStrings(name, s.target().domain.?);
     }
 }
 
@@ -230,10 +234,10 @@ test "UDP-disabled proxy skips destination sniff but still allows protocol routi
     );
     defer cfg.deinit();
     var fixed = testSession(linux.IPPROTO.UDP, 443, 1);
-    try t.expectEqual(cfg.policy.fallback, try fixed.prepare(&cfg, t.failing_allocator, 0));
+    try t.expectEqual(cfg.policy.fallback, try fixed.prepare(&cfg, t.failing_allocator, 0, null));
     var pending = testSession(linux.IPPROTO.UDP, 3478, 0);
-    try t.expect(try pending.prepare(&cfg, arena.allocator(), 0) == null);
-    try t.expectEqual(.direct, (try pending.finishSniff(&cfg, .{ .found = .{ .protocol = .stun, .domain = null } })).action);
+    try t.expect(try pending.prepare(&cfg, arena.allocator(), 0, null) == null);
+    try t.expectEqual(.direct, (try pending.finishSniff(&cfg, arena.allocator(), .{ .found = .{ .protocol = .stun, .domain = null } })).action);
 }
 
 test "unique DNS wins over SNI; disabling destination override still routes by SNI without DNS" {
@@ -249,17 +253,22 @@ test "unique DNS wins over SNI; disabling destination override still routes by S
     try t.expect(!cfg.settings.sniffing.override_destination);
     const tls: sniff.Result = .{ .found = .{ .protocol = .tls, .domain = "sni.test" } };
     var dns = testSession(linux.IPPROTO.TCP, 443, 0);
-    dns.setHost("dns.test");
-    try t.expect(try dns.prepare(&cfg, arena.allocator(), 0) == null);
-    try t.expectEqual(1, (try dns.finishSniff(&cfg, tls)).outbound);
-    try t.expectEqualStrings("dns.test", dns.target.domain.?);
+    try dns.setHost(arena.allocator(), "dns.test");
+    try t.expect(try dns.prepare(&cfg, arena.allocator(), 0, null) == null);
+    try t.expectEqual(1, (try dns.finishSniff(&cfg, arena.allocator(), tls)).outbound);
+    try t.expectEqualStrings("dns.test", dns.target().domain.?);
 
     var unknown = testSession(linux.IPPROTO.TCP, 443, 0);
-    const original = unknown.target.ip;
-    try t.expect(try unknown.prepare(&cfg, arena.allocator(), 0) == null);
-    try t.expectEqual(2, (try unknown.finishSniff(&cfg, tls)).outbound);
-    try t.expect(unknown.target.domain == null);
-    try t.expectEqual(original, unknown.target.ip);
+    const original = unknown.target().ip;
+    try t.expect(try unknown.prepare(&cfg, arena.allocator(), 0, null) == null);
+    try t.expectEqual(2, (try unknown.finishSniff(&cfg, arena.allocator(), tls)).outbound);
+    try t.expect(unknown.target().domain == null);
+    try t.expectEqual(original, unknown.target().ip);
+
+    var projected = testSession(linux.IPPROTO.TCP, 443, 0);
+    const projection: abi.Projection = .{ .bits = try cfg.policy.matchDomain("dns.test") };
+    try t.expect(try projected.prepare(&cfg, arena.allocator(), 0, projection) == null);
+    try t.expectEqual(1, (try projected.finishSniff(&cfg, arena.allocator(), .not_applicable)).outbound);
 }
 
 test "only eligible proxy flows sniff for the destination, never for a second route" {
@@ -281,7 +290,7 @@ test "only eligible proxy flows sniff for the destination, never for a second ro
         .{ tcp, 443, 1, .tls }, .{ tcp, 80, 0, .http }, .{ udp, 443, 1, .quic },
     }) |case| {
         var s = testSession(case[0], case[1], case[2]);
-        try t.expect(try s.prepare(&cfg, a, 10) == null);
+        try t.expect(try s.prepare(&cfg, a, 10, null) == null);
         try t.expectEqual(cfg.policy.fallback, s.phase.sniffing.?);
         const state = s.sniffer.?;
         try t.expectEqual(3, state.entries.len);
@@ -290,26 +299,26 @@ test "only eligible proxy flows sniff for the destination, never for a second ro
         }
         const result = try state.feed(a, 40, "");
         try t.expect(result == .not_applicable);
-        try t.expectEqual(cfg.policy.fallback, try s.finishSniff(&cfg, result));
-        try t.expect(s.target.domain == null);
+        try t.expectEqual(cfg.policy.fallback, try s.finishSniff(&cfg, a, result));
+        try t.expect(s.target().domain == null);
     }
     for ([_]struct { u8, u16, abi.Action }{
         .{ udp, 80, .proxy },    .{ tcp, 3478, .proxy }, .{ udp, 123, .proxy },
         .{ tcp, 8080, .direct }, .{ tcp, 8888, .block },
     }) |case| {
         var s = testSession(case[0], case[1], 0);
-        try t.expectEqual(case[2], (try s.prepare(&cfg, a, 0)).?.action);
+        try t.expectEqual(case[2], (try s.prepare(&cfg, a, 0, null)).?.action);
         try t.expect(s.sniffer == null);
     }
     var skipped = testSession(tcp, 443, 1);
-    skipped.projection = .{ .skip = 1 };
-    try t.expectEqual(cfg.policy.fallback, (try skipped.prepare(&cfg, a, 0)).?);
-    skipped.projection = null;
+
+    try t.expectEqual(cfg.policy.fallback, (try skipped.prepare(&cfg, a, 0, .{ .skip = 1 })).?);
+
     skipped.flow.dst.bytes[3] = 2;
-    try t.expectEqual(cfg.policy.fallback, (try skipped.prepare(&cfg, a, 0)).?);
+    try t.expectEqual(cfg.policy.fallback, (try skipped.prepare(&cfg, a, 0, null)).?);
     var known = testSession(tcp, 443, 1);
-    known.setHost("dns.test");
-    try t.expectEqual(cfg.policy.fallback, (try known.prepare(&cfg, a, 0)).?);
+    try known.setHost(a, "dns.test");
+    try t.expectEqual(cfg.policy.fallback, (try known.prepare(&cfg, a, 0, null)).?);
 }
 
 test "multiple DNS names with one proxy action allow a new target but not a new route" {
@@ -325,12 +334,12 @@ test "multiple DNS names with one proxy action allow a new target but not a new 
     var names: @import("../route/policy.zig").DomainSet = .{};
     for ([_][]const u8{ "a.test", "b.test" }) |name| names.add(&cfg.policy, try cfg.policy.domainHits(name));
     var s = testSession(linux.IPPROTO.TCP, 80, 0);
-    s.projection = names.projection(&cfg.policy);
-    try t.expect(!s.projection.?.pending());
-    try t.expect(try s.prepare(&cfg, arena.allocator(), 0) == null);
+    const projection = names.projection(&cfg.policy);
+    try t.expect(!projection.pending());
+    try t.expect(try s.prepare(&cfg, arena.allocator(), 0, projection) == null);
     const result = try s.sniffer.?.feed(arena.allocator(), 1, "GET / HTTP/1.1\r\nHost: other.test\r\n\r\n");
-    try t.expectEqual(1, (try s.finishSniff(&cfg, result)).outbound);
-    try t.expectEqualStrings("other.test", s.target.domain.?);
+    try t.expectEqual(1, (try s.finishSniff(&cfg, arena.allocator(), result)).outbound);
+    try t.expectEqualStrings("other.test", s.target().domain.?);
 }
 
 test "destination sniff requires both enable and override_destination" {
@@ -342,7 +351,7 @@ test "destination sniff requires both enable and override_destination" {
             "\"sniffing\":{" ++ options ++ ",\"protocols\":[\"tls\"]},\"route\":{\"rules\":[\"MATCH,p\"]}}");
         defer cfg.deinit();
         var s = testSession(linux.IPPROTO.TCP, 443, 1);
-        try t.expectEqual(cfg.policy.fallback, (try s.prepare(&cfg, arena.allocator(), 0)).?);
+        try t.expectEqual(cfg.policy.fallback, (try s.prepare(&cfg, arena.allocator(), 0, null)).?);
         try t.expect(s.sniffer == null);
     }
 }

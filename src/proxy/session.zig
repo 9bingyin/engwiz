@@ -56,6 +56,10 @@ pub const Generation = struct {
             node.* = try resolver.resolveUntil(io, self.gpa, out.address, bootstrap, std.math.maxInt(i64), stop_fd);
     }
 
+    pub fn domainEpoch(self: *const Generation) u64 {
+        return if (self.table) |table| table.epoch.load(.acquire) else 0;
+    }
+
     pub fn retain(self: *Generation) *Generation {
         _ = self.refs.fetchAdd(1, .monotonic);
         return self;
@@ -100,9 +104,9 @@ pub const Association = struct {
     head: ?*Session = null,
 
     pub fn attach(self: *Association, s: *Session) void {
-        std.debug.assert(s.link.assoc == null);
-        s.link = .{ .assoc = self, .next = self.head };
-        if (self.head) |first| first.link.prev = s;
+        std.debug.assert(s.transport.udp.link.assoc == null);
+        s.transport.udp.link = .{ .assoc = self, .next = self.head };
+        if (self.head) |first| first.transport.udp.link.prev = s;
         self.head = s;
         s.outbound = self.key.outbound;
     }
@@ -123,14 +127,8 @@ pub const Association = struct {
     }
 };
 
-pub const Session = struct {
-    id: u64,
-    opened_ms: i64,
-    tx_bytes: u64 = 0,
-    rx_bytes: u64 = 0,
-    flow: abi.Flow,
-    phase: union(enum) { sniffing: ?abi.Route, connecting, handshake: *socks.Handshake, waiting, relay, blocked } = .{ .sniffing = null },
-    deadline: i64 = never,
+const Udp = struct {
+    queue: Queue = .{},
     link: struct {
         assoc: ?*Association = null,
         prev: ?*Session = null,
@@ -139,22 +137,31 @@ pub const Session = struct {
     resolved_origin: ?IpAddress = null,
     inbound: bool = false,
     replied: bool = false,
+    domain_epoch: u64 = 0,
+};
+
+pub const Session = struct {
+    id: u64,
+    opened_ms: i64,
+    tx_bytes: u64 = 0,
+    rx_bytes: u64 = 0,
+    flow: abi.Flow,
+    phase: union(enum) { sniffing: ?abi.Route, connecting, handshake: *socks.Handshake, waiting, relay, blocked } = .{ .sniffing = null },
+    deadline: i64 = never,
     front: Socket = .{},
     back: Socket = .{},
-    target: socks.Target,
-    name: [std.Io.net.HostName.max_len]u8 = undefined,
+    name: ?[]const u8 = null,
+    name_source: enum { dns, sniff, route_only } = .dns,
     intercepted: abi.Route,
     claimed: bool = false,
     index: u32 = 0,
     gen: ?*Generation = null,
     generation: u64 = 0,
-    process_name: ?abi.ProcessName = null,
+    process_name: ?*abi.ProcessName = null,
     detected_protocol: ?sniff.Protocol = null,
-    route_host: ?[]const u8 = null,
-    projection: ?abi.Projection = null,
     outbound: u32 = 0,
     sniffer: ?*sniff.Session = null,
-    transport: union(enum) { tcp: Duplex, udp: Queue },
+    transport: union(enum) { tcp: Duplex, udp: Udp },
 
     pub const RouteLog = struct {
         session: *const Session,
@@ -163,18 +170,18 @@ pub const Session = struct {
         pub fn format(self: RouteLog, w: *Io.Writer) Io.Writer.Error!void {
             const s = self.session;
             try w.print("{f}", .{s.flow});
-            if (s.process_name) |*process| try process.format(w);
-            if (s.target.domain orelse s.route_host) |host| {
+            if (s.process_name) |name| try name.format(w);
+            if (s.name) |host| {
                 if (host.len != 0) try w.print(" host={f} via={s}", .{
-                    std.zig.fmtString(host), if (s.route_host != null) "sniff" else "dns",
+                    std.zig.fmtString(host), if (s.name_source == .dns) "dns" else "sniff",
                 });
             }
             if (s.detected_protocol) |protocol| try w.print(" proto={t}", .{protocol});
             if (self.route.action != .proxy) return w.print(" {t}", .{self.route.action});
-            if (s.target.domain) |host| {
-                try w.print(" target={f}:{d}", .{ std.zig.fmtString(host), s.target.ip.getPort() });
+            if (s.target().domain) |host| {
+                try w.print(" target={f}:{d}", .{ std.zig.fmtString(host), s.targetPort() });
             } else {
-                try w.print(" target={f}", .{s.target.ip});
+                try w.print(" target={f}", .{s.target().ip});
             }
             try writeOutbound(w, s.gen.?, self.route.outbound);
         }
@@ -187,8 +194,8 @@ pub const Session = struct {
         pub fn format(self: FullConeLog, w: *Io.Writer) Io.Writer.Error!void {
             const s = self.session;
             const client = transparent.endpoint(s.flow.src, s.flow.version, s.flow.sport);
-            try w.print("udp {f} <- {f}", .{ client, s.target.ip });
-            if (s.process_name) |*process| try process.format(w);
+            try w.print("udp {f} <- {f}", .{ client, s.target().ip });
+            if (s.process_name) |name| try name.format(w);
             try w.writeAll(" via=fullcone");
             if (s.outbound == 0) return w.writeAll(" direct");
             try writeOutbound(w, self.gen, s.outbound);
@@ -204,28 +211,64 @@ pub const Session = struct {
         return .{ .ip = self.flow.dst, .version = self.flow.version };
     }
 
-    pub fn setHost(self: *Session, name: []const u8) void {
-        const dest = self.name[0..name.len];
-        @memcpy(dest, name);
-        self.target.domain = dest;
+    pub fn target(self: *const Session) socks.Target {
+        return .{
+            .ip = transparent.endpoint(self.flow.dst, self.flow.version, self.flow.dport),
+            .domain = if (self.name_source == .route_only) null else self.name,
+        };
     }
 
-    pub fn prepare(self: *Session, cfg: *const config.Config, gpa: Allocator, now_ms: i64) !?abi.Route {
-        const host = self.target.domain;
+    pub fn targetPort(self: *const Session) u16 {
+        return std.mem.bigToNative(u16, self.flow.dport);
+    }
+
+    pub fn setHost(self: *Session, gpa: Allocator, name: []const u8) !void {
+        const copy = try gpa.dupe(u8, name);
+        if (self.name) |old| gpa.free(old);
+        self.name = copy;
+        self.name_source = .dns;
+    }
+
+    pub fn setProcess(self: *Session, gpa: Allocator, name: ?abi.ProcessName) !void {
+        if (name) |value| {
+            const ptr = self.process_name orelse try gpa.create(abi.ProcessName);
+            ptr.* = value;
+            self.process_name = ptr;
+        } else if (self.process_name) |ptr| {
+            gpa.destroy(ptr);
+            self.process_name = null;
+        }
+    }
+
+    fn process(self: *const Session) ?abi.ProcessName {
+        return if (self.process_name) |ptr| ptr.* else null;
+    }
+
+    pub fn clearIdentity(self: *Session, gpa: Allocator) void {
+        if (self.name) |host| gpa.free(host);
+        self.name = null;
+        self.name_source = .dns;
+        if (self.process_name) |ptr| gpa.destroy(ptr);
+        self.process_name = null;
+    }
+
+    pub fn prepare(self: *Session, cfg: *const config.Config, gpa: Allocator, now_ms: i64, projection: ?abi.Projection) !?abi.Route {
+        const host = self.name;
         const ip = self.address();
         const l4 = self.flow.protocol;
-        const port = self.target.ip.getPort();
-        var attempt = try cfg.beginFlowSniff(gpa, host, self.projection, ip, l4, port, now_ms, self.process_name);
+        const port = self.targetPort();
+        var attempt = try cfg.beginFlowSniff(gpa, host, projection, ip, l4, port, now_ms, self.process());
         if (attempt == .started) {
             self.sniffer = attempt.started;
+            attempt.started.projection = projection;
             return null;
         }
         // A queued first packet can carry an outbound index from the previous object.
-        const action = try cfg.policy.matchFlow(host, self.projection, ip, l4, port, null, self.process_name);
+        const action = try cfg.policy.matchFlow(host, projection, ip, l4, port, null, self.process());
         if (attempt == .none and action.action == .proxy and host == null and
             (l4 != linux.IPPROTO.UDP or (try cfg.settings.outbound(action.outbound)).udp))
         {
-            attempt = try cfg.beginDestinationSniff(gpa, self.projection, ip, l4, port, now_ms, self.process_name);
+            attempt = try cfg.beginDestinationSniff(gpa, projection, ip, l4, port, now_ms, self.process());
         }
         switch (attempt) {
             .started => |state| {
@@ -239,19 +282,18 @@ pub const Session = struct {
         return action;
     }
 
-    pub fn finishSniff(self: *Session, cfg: *const config.Config, result: sniff.Result) !abi.Route {
+    pub fn finishSniff(self: *Session, cfg: *const config.Config, gpa: Allocator, result: sniff.Result) !abi.Route {
         const protocol = if (result == .found) result.found.protocol else null;
         const detected = if (result == .found) result.found.domain else null;
         self.detected_protocol = protocol;
-        if (self.target.domain == null) {
+        if (self.name == null) {
             if (detected) |name| {
-                self.setHost(name);
-                self.route_host = self.target.domain;
-                if (!cfg.settings.sniffing.override_destination) self.target.domain = null;
+                try self.setHost(gpa, name);
+                self.name_source = if (cfg.settings.sniffing.override_destination) .sniff else .route_only;
             }
         }
         if (self.phase.sniffing) |fixed_route| return fixed_route;
-        return cfg.policy.matchFlow(self.target.domain orelse self.route_host, self.projection, self.address(), self.flow.protocol, self.target.ip.getPort(), protocol, self.process_name);
+        return cfg.policy.matchFlow(self.name, self.sniffer.?.projection, self.address(), self.flow.protocol, self.targetPort(), protocol, self.process());
     }
 
     pub fn stopSniff(self: *Session, proxy: *Proxy) void {
@@ -267,22 +309,22 @@ pub const Session = struct {
         self.gen = null;
     }
 
-    pub fn revalidate(self: *Session, next: *Generation) !void {
+    pub fn revalidate(self: *Session, gpa: Allocator, next: *Generation) !void {
         const prev = self.gen.?;
         if (prev == next) return;
-        if (self.index == 0 and self.process_name == null) self.process_name = try next.controller.process(self.flow);
+        if (self.index == 0 and self.process_name == null) try self.setProcess(gpa, try next.controller.process(self.flow));
         var buf: [Io.net.HostName.max_len]u8 = undefined;
         const snapshot: DomainTable.Snapshot = if (next.table) |table| table.lookup(&buf, self.address()) else .{};
         // A missing or ambiguous reverse mapping does not invalidate the original DNS binding.
-        const dns_host = snapshot.host orelse if (self.route_host == null) self.target.domain else null;
+        const dns_host = snapshot.host orelse if (self.name_source == .dns) self.name else null;
         const policy = &next.cfg.policy;
-        const port = self.target.ip.getPort();
+        const port = self.targetPort();
         const sniffed = for (policy.sniffers) |entry| {
             if (entry.protocol == self.detected_protocol and entry.accepts(self.flow.protocol, port))
-                break try policy.shouldSniffFlow(dns_host, snapshot.projection, self.address(), self.flow.protocol, port, self.process_name);
+                break try policy.shouldSniffFlow(dns_host, snapshot.projection, self.address(), self.flow.protocol, port, self.process());
         } else false;
-        const host = dns_host orelse if (sniffed) self.route_host else null;
-        const action = try policy.matchFlow(host, snapshot.projection, self.address(), self.flow.protocol, port, if (sniffed) self.detected_protocol else null, self.process_name);
+        const host = dns_host orelse if (sniffed) self.name else null;
+        const action = try policy.matchFlow(host, snapshot.projection, self.address(), self.flow.protocol, port, if (sniffed) self.detected_protocol else null, self.process());
         switch (action.action) {
             .dns => unreachable,
             .block => return error.Blocked,
@@ -302,17 +344,18 @@ pub const Session = struct {
     }
 
     pub fn udpIdle(self: *const Session) i64 {
-        return if (self.replied and self.phase != .blocked) transparent.udp_stream_idle_ms else transparent.udp_idle_ms;
+        return if (self.transport.udp.replied and self.phase != .blocked) transparent.udp_stream_idle_ms else transparent.udp_idle_ms;
     }
 
-    pub fn reusable(self: *Session, current: *Generation, cached: abi.CachedRoute, process: ?abi.ProcessName) bool {
+    pub fn reusable(self: *Session, current: *Generation, cached: abi.CachedRoute, current_process: ?abi.ProcessName) bool {
         return self.generation == current.id and self.index == cached.ifindex and
-            std.meta.eql(self.intercepted, cached.route) and std.meta.eql(self.process_name, process);
+            std.meta.eql(self.intercepted, cached.route) and std.meta.eql(self.process(), current_process);
     }
 
     pub fn destroy(self: *Session, proxy: *Proxy) void {
         const gpa = proxy.gpa;
-        proxy.detach(self);
+        if (self.transport == .udp) proxy.detach(self);
+        self.clearIdentity(gpa);
         if (self.phase == .handshake) gpa.destroy(self.phase.handshake);
         if (self.front.fd >= 0) _ = linux.close(self.front.fd);
         if (self.back.fd >= 0) _ = linux.close(self.back.fd);
@@ -323,7 +366,7 @@ pub const Session = struct {
                 stream.up.clear(proxy);
                 stream.down.clear(proxy);
             },
-            .udp => |*queue| queue.clear(proxy),
+            .udp => |*udp| udp.queue.clear(proxy),
         }
         self.releaseGeneration();
         gpa.destroy(self);

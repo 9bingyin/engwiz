@@ -685,10 +685,14 @@ fn dnsProjection(init: std.process.Init) !void {
     table.capacity = 2;
     table.mutex.unlock(init.io);
     try dnsQuery(false, 'b', 107, 60);
+    const epoch = table.epoch.load(.acquire);
     try dnsQuery(false, 'b', 107, 60);
+    try std.testing.expectEqual(epoch, table.epoch.load(.acquire));
     try dnsQuery(false, 'a', 107, 60);
     try it.dnsVerdict(&controller, 107, 445, .{});
+    const before_eviction = table.epoch.load(.acquire);
     try dnsQuery(false, 's', 106, 60);
+    try std.testing.expectEqual(before_eviction + 2, table.epoch.load(.acquire));
     try it.dnsVerdict(&controller, 107, 445, .{ .action = .block });
     table.mutex.lockUncancelable(init.io);
     table.capacity = abi.domain_capacity;

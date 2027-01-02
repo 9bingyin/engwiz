@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 const Map = std.array_hash_map;
 const abi = @import("../net/abi.zig");
 const Controller = @import("../net/controller.zig");
+const DomainTable = @import("../dns/service.zig").DomainTable;
 const log = @import("../log.zig").scoped(.proxy);
 const duration = @import("../log.zig").duration;
 const errors = @import("../errors.zig");
@@ -85,7 +86,8 @@ pub fn start(self: *Proxy) !void {
 fn sessionLimit(budget: usize) usize {
     // Two sockets and a cached reply fd per flow. Leave 8x headroom in engwiz_paths.
     const setup = @max(@sizeOf(socks.Handshake), @sizeOf(resolver.Lookup));
-    const static_limit = 128 * 1024 * 1024 / (@sizeOf(Session) + @sizeOf(sniff.Session) + @sizeOf(Association) + setup);
+    const identity = Io.net.HostName.max_len + @sizeOf(abi.ProcessName);
+    const static_limit = 128 * 1024 * 1024 / (@sizeOf(Session) + @sizeOf(sniff.Session) + @sizeOf(Association) + setup + identity);
     return @min((budget -| 4) / 3, static_limit, 8192);
 }
 
@@ -173,16 +175,23 @@ fn apply(self: *Proxy, next: *Generation) void {
         i -= 1;
         const s = self.sessions.values()[i];
         s.claimed = next.controller.guard and s.index != 0;
-        if (!next.enabled and (s.inbound or s.phase == .blocked)) {
+        const inbound = s.transport == .udp and s.transport.udp.inbound;
+        if (!next.enabled and (inbound or s.phase == .blocked)) {
             self.closeSession(s, "reload", error.Disabled);
-        } else if (s.inbound) {
-            s.process_name = self.checkInbound(s.link.assoc.?, s.flow) catch |err| {
+        } else if (inbound) {
+            const epoch = next.domainEpoch();
+            const process = self.checkInbound(s.transport.udp.link.assoc.?, s.flow) catch |err| {
                 self.closeSession(s, "reload", err);
                 continue;
             };
+            s.setProcess(self.gpa, process) catch |err| {
+                self.closeSession(s, "reload", err);
+                continue;
+            };
+            s.transport.udp.domain_epoch = epoch;
             s.generation = next.id;
         } else if (s.transport == .tcp and s.phase == .relay) {
-            s.revalidate(next) catch |err| {
+            s.revalidate(self.gpa, next) catch |err| {
                 if (err != error.Blocked) self.warning.log(self.now(), "revalidate", err);
                 self.closeSession(s, "reload", err);
             };
@@ -204,7 +213,7 @@ fn apply(self: *Proxy, next: *Generation) void {
         }
         self.associations.putAssumeCapacityNoClobber(a.key, a);
         var member = a.head;
-        while (member) |s| : (member = s.link.next) s.outbound = a.key.outbound;
+        while (member) |s| : (member = s.transport.udp.link.next) s.outbound = a.key.outbound;
     }
     self.kept = self.sessions.count();
     self.closed = before - self.kept;
@@ -440,7 +449,6 @@ fn create(self: *Proxy, flow: abi.Flow, client: i32, intercepted: abi.Route) !*S
         .intercepted = intercepted,
         .front = .{ .fd = client },
         .transport = if (client >= 0) .{ .tcp = .{} } else .{ .udp = .{} },
-        .target = .{ .ip = transparent.endpoint(flow.dst, flow.version, flow.dport) },
     };
     self.next_id += 2;
     try self.sessions.putNoClobber(self.gpa, s.id, s);
@@ -487,17 +495,15 @@ fn begin(self: *Proxy, s: *Session, index: u32, process: ?abi.ProcessName) !void
     s.gen = gen.retain();
     s.generation = gen.id;
     s.index = index;
-    s.process_name = process;
+    try s.setProcess(self.gpa, process);
     if (!s.claimed and gen.controller.guard and index != 0) {
         try self.claim(gen.controller, s.flow, index);
         s.claimed = true;
     }
-    if (gen.table) |table| {
-        const snapshot = table.lookup(&s.name, s.address());
-        s.target.domain = snapshot.host;
-        s.projection = snapshot.projection;
-    }
-    if (try s.prepare(&gen.cfg, self.gpa, self.now())) |action| return self.dial(s, action);
+    var buf: [Io.net.HostName.max_len]u8 = undefined;
+    const snapshot: DomainTable.Snapshot = if (gen.table) |table| table.lookup(&buf, s.address()) else .{};
+    if (snapshot.host) |host| try s.setHost(self.gpa, host);
+    if (try s.prepare(&gen.cfg, self.gpa, self.now(), snapshot.projection)) |action| return self.dial(s, action);
     self.schedule(s, s.sniffer.?.deadline_ms);
     if (s.transport == .tcp) try s.front.interest(self, s.id, EP.IN);
 }
@@ -508,7 +514,7 @@ fn route(self: *Proxy, s: *Session, result: sniff.Result, time: i64) !void {
             s.id, duration(time - s.opened_ms), if (time >= s.sniffer.?.deadline_ms) "timeout" else "none",
         });
     }
-    const action = try s.finishSniff(&s.gen.?.cfg, result);
+    const action = try s.finishSniff(&s.gen.?.cfg, self.gpa, result);
     s.stopSniff(self);
     try self.dial(s, action);
 }
@@ -534,7 +540,7 @@ fn dial(self: *Proxy, s: *Session, action: abi.Route) !void {
         s.id, duration(self.now() - s.opened_ms), Session.RouteLog{ .session = s, .route = action },
     });
     const udp = s.transport == .udp;
-    var peer = s.target.ip;
+    var peer = s.target().ip;
     switch (action.action) {
         .dns => unreachable,
         .block => {
@@ -563,7 +569,7 @@ fn dial(self: *Proxy, s: *Session, action: abi.Route) !void {
 
 fn block(self: *Proxy, s: *Session) void {
     self.detach(s);
-    s.transport.udp.clear(self);
+    s.transport.udp.queue.clear(self);
     s.releaseGeneration();
     s.phase = .blocked;
     self.schedule(s, self.now() + s.udpIdle());
@@ -598,7 +604,7 @@ fn ready(self: *Proxy, s: *Session, back: bool, packet: *Datagram) !void {
             if (s.outbound == 0) return self.streamReady(s, packet);
             const gen = s.gen.?;
             const out = try gen.cfg.settings.outbound(s.outbound);
-            const pending = try socks.Handshake.create(self.gpa, out, .connect, s.target);
+            const pending = try socks.Handshake.create(self.gpa, out, .connect, s.target());
             s.phase = .{ .handshake = pending };
         },
         .handshake => {},
@@ -656,11 +662,11 @@ fn attach(self: *Proxy, s: *Session, slot: u32) !void {
         .ifindex = s.index,
         .outbound = remapOutbound(s.gen.?, self.current, slot) orelse return error.GenerationChanged,
     };
-    if (s.link.assoc) |old| {
+    if (s.transport.udp.link.assoc) |old| {
         if (!std.meta.eql(key, old.key)) self.detach(s);
     }
     const a = self.associations.get(key) orelse try self.openAssociation(key);
-    if (s.link.assoc == null) a.attach(s) else s.outbound = key.outbound;
+    if (s.transport.udp.link.assoc == null) a.attach(s) else s.outbound = key.outbound;
     s.releaseGeneration();
     s.phase = .waiting;
     s.deadline = never;
@@ -668,16 +674,17 @@ fn attach(self: *Proxy, s: *Session, slot: u32) !void {
 }
 
 pub fn detach(self: *Proxy, s: *Session) void {
-    const a = s.link.assoc orelse return;
-    if (s.inbound) {
+    const udp = &s.transport.udp;
+    const a = udp.link.assoc orelse return;
+    if (udp.inbound) {
         self.current.controller.forgetInbound(s.flow) catch |err| self.release_warning.log(self.now(), "release inbound UDP", err);
-        s.inbound = false;
+        udp.inbound = false;
     }
-    if (s.link.prev) |prev| prev.link.next = s.link.next else a.head = s.link.next;
-    if (s.link.next) |next| next.link.prev = s.link.prev;
-    s.link = .{};
-    s.replied = false;
-    s.resolved_origin = null;
+    if (udp.link.prev) |prev| prev.transport.udp.link.next = udp.link.next else a.head = udp.link.next;
+    if (udp.link.next) |next| next.transport.udp.link.prev = udp.link.prev;
+    udp.link = .{};
+    udp.replied = false;
+    udp.resolved_origin = null;
     if (a.head != null) return;
     if (self.associations.get(a.key) == a) _ = self.associations.swapRemove(a.key);
     _ = self.assoc_ids.swapRemove(a.id);
@@ -694,7 +701,7 @@ fn closeAssociation(self: *Proxy, a: *Association, err: anyerror) void {
     }
     var member = a.head;
     while (member) |s| {
-        member = s.link.next;
+        member = s.transport.udp.link.next;
         self.closeSession(s, @tagName(a.phase), err);
     }
 }
@@ -790,7 +797,7 @@ fn resolveNext(self: *Proxy, a: *Association, reason: anyerror) !void {
 }
 
 fn streamReady(self: *Proxy, s: *Session, packet: *Datagram) !void {
-    try s.revalidate(self.current);
+    try s.revalidate(self.gpa, self.current);
     if (s.phase == .handshake) self.gpa.destroy(s.phase.handshake);
     s.phase = .relay;
     s.deadline = never;
@@ -861,18 +868,40 @@ fn refreshInterests(self: *Proxy) void {
 
 fn receive(self: *Proxy, packet: *Datagram, active: *?*Session) !void {
     const incoming = try transparent.receive(self.net.udp, packet);
-    // TCX classifies every UDP datagram. Compare its decision, not the sniffed outbound.
-    const cached = try self.current.controller.interceptedRoute(incoming.flow);
-    const process = if (cached.ifindex == 0) try self.current.controller.process(incoming.flow) else null;
-    const old = self.datagrams.get(incoming.flow);
-    const s = old orelse try self.create(incoming.flow, -1, cached.route);
+    const s = try self.datagramSession(self.current.controller, incoming.flow, active);
+    try self.handleDatagram(s, incoming.data);
+}
+
+fn datagramSession(self: *Proxy, controller: anytype, flow: abi.Flow, active: *?*Session) !*Session {
+    // Sample before the route lookup so a concurrent change cannot stamp an old route with a new epoch.
+    const epoch = self.current.domainEpoch();
+    const old = self.datagrams.get(flow);
+    if (old) |s| {
+        // A WAN hook can deliver a local process's packet under the same LAN tuple.
+        if (!controller.guard and self.current.cfg.settings.gateway.wan.len == 0 and
+            s.index != 0 and s.generation == self.current.id and
+            (s.phase == .relay or s.phase == .blocked) and
+            (self.current.table == null or s.transport.udp.domain_epoch == epoch))
+        {
+            active.* = s;
+            return s;
+        }
+    }
+
+    const cached = try controller.interceptedRoute(flow);
+    const process = if (cached.ifindex == 0) try controller.process(flow) else null;
+    const s = old orelse try self.create(flow, -1, cached.route);
     active.* = s;
     if (old == null) {
         try self.begin(s, cached.ifindex, process);
     } else if (!s.reusable(self.current, cached, process)) {
         try self.reclassify(s, cached, process);
     }
-    try self.handleDatagram(s, incoming.data);
+    if (self.current.table) |table| {
+        // A queued datagram may carry a TCX decision made before this epoch.
+        if (cached.seen_ns > table.published_ns.load(.monotonic)) s.transport.udp.domain_epoch = epoch;
+    }
+    return s;
 }
 
 // Preserve ordinary outbound mappings through a slot reorder. An inbound
@@ -880,24 +909,22 @@ fn receive(self: *Proxy, packet: *Datagram, active: *?*Session) !void {
 fn reclassify(self: *Proxy, s: *Session, cached: abi.CachedRoute, process: ?abi.ProcessName) !void {
     self.logClose(s, @tagName(s.phase), if (s.generation != self.current.id) error.GenerationChanged else error.RouteChanged);
     s.stopSniff(self);
-    s.transport.udp.clear(self);
+    s.transport.udp.queue.clear(self);
     s.releaseGeneration();
     if (s.index != cached.ifindex and s.claimed) {
         self.release(s.flow);
         s.claimed = false;
     }
-    if (s.index != cached.ifindex or s.inbound) self.detach(s);
+    if (s.index != cached.ifindex or s.transport.udp.inbound) self.detach(s);
     const fresh: Session = .{
         .id = s.id,
         .opened_ms = self.now(),
         .flow = s.flow,
         .intercepted = cached.route,
-        .target = .{ .ip = s.target.ip },
-        .transport = .{ .udp = .{} },
-        .link = s.link,
+        .transport = .{ .udp = .{ .link = s.transport.udp.link, .replied = s.transport.udp.replied } },
         .claimed = s.claimed,
-        .replied = s.replied,
     };
+    s.clearIdentity(self.gpa);
     s.* = fresh;
     try self.begin(s, cached.ifindex, process);
 }
@@ -920,9 +947,9 @@ fn handleDatagram(self: *Proxy, s: *Session, data: []const u8) !void {
         },
         .blocked => self.schedule(s, self.now() + s.udpIdle()),
         else => {
-            const queued = try s.transport.udp.append(self, data, sniffing);
+            const queued = try s.transport.udp.queue.append(self, data, sniffing);
             if (!queued) self.drop(error.PendingQueueFull);
-            if (s.phase == .sniffing and (!queued or s.transport.udp.full(true)))
+            if (s.phase == .sniffing and (!queued or s.transport.udp.queue.full(true)))
                 try self.route(s, .not_applicable, self.now());
         },
     }
@@ -941,7 +968,7 @@ fn startRelay(self: *Proxy, a: *Association, peer: IpAddress) !void {
     a.deadline = never;
     var member = a.head;
     while (member) |s| {
-        member = s.link.next;
+        member = s.transport.udp.link.next;
         if (s.phase == .waiting) self.flushDatagrams(s) catch |err| self.fail(s, err);
     }
 }
@@ -949,27 +976,28 @@ fn startRelay(self: *Proxy, a: *Association, peer: IpAddress) !void {
 fn flushDatagrams(self: *Proxy, s: *Session) !void {
     s.phase = .relay;
     self.schedule(s, self.now() + s.udpIdle());
-    for (s.transport.udp.packets.items) |data| try self.sendDatagram(s, data);
-    s.transport.udp.clear(self);
+    for (s.transport.udp.queue.packets.items) |data| try self.sendDatagram(s, data);
+    s.transport.udp.queue.clear(self);
     self.updatePressure();
 }
 
 fn sendDatagram(self: *Proxy, s: *Session, data: []const u8) !void {
     var header: [socks.max_udp_header]u8 = undefined;
-    const size = if (s.outbound == 0) 0 else try socks.udpHeader(&header, s.target);
+    const target = s.target();
+    const size = if (s.outbound == 0) 0 else try socks.udpHeader(&header, target);
     const vec = [_]std.posix.iovec_const{ .{ .base = &header, .len = size }, .{ .base = data.ptr, .len = data.len } };
     // Avoid passing an unmapped zero-length slice pointer (e.g. from gpa.dupe(u8, "")) to sendmsg.
     var addr: Io.Threaded.PosixAddress = undefined;
     const msg: linux.msghdr_const = .{
         .name = if (s.outbound == 0) &addr.any else null,
-        .namelen = if (s.outbound == 0) Io.Threaded.addressToPosix(&s.target.ip, &addr) else 0,
+        .namelen = if (s.outbound == 0) Io.Threaded.addressToPosix(&target.ip, &addr) else 0,
         .iov = &vec,
         .iovlen = if (data.len == 0) 1 else 2,
         .control = null,
         .controllen = 0,
         .flags = 0,
     };
-    network.sendDatagram(s.link.assoc.?.relay.fd, &msg, size + data.len) catch |err| return self.datagramError(err);
+    network.sendDatagram(s.transport.udp.link.assoc.?.relay.fd, &msg, size + data.len) catch |err| return self.datagramError(err);
     s.tx_bytes += data.len;
 }
 
@@ -1000,7 +1028,7 @@ fn assocReply(self: *Proxy, a: *Association, packet: *Datagram) !void {
     };
     const s = self.replySession(a, target) catch |err| return self.drop(err);
     const time = self.now();
-    const first_inbound = s.inbound and !s.replied;
+    const first_inbound = s.transport.udp.inbound and !s.transport.udp.replied;
     self.pool.send(s.flow, data, time) catch |err| {
         if (first_inbound) self.remove(s);
         return self.drop(err);
@@ -1009,7 +1037,7 @@ fn assocReply(self: *Proxy, a: *Association, packet: *Datagram) !void {
         s.id, duration(time - s.opened_ms), Session.FullConeLog{ .session = s, .gen = self.current },
     });
     s.rx_bytes += data.len;
-    s.replied = true;
+    s.transport.udp.replied = true;
     self.schedule(s, time + s.udpIdle());
 }
 
@@ -1019,9 +1047,9 @@ fn replySession(self: *Proxy, a: *Association, target: socks.Target) !*Session {
     if (target.domain) |actual| {
         var match: ?*Session = null;
         var member = a.head;
-        while (member) |s| : (member = s.link.next) {
-            if (s.phase != .relay or s.target.ip.getPort() != port) continue;
-            const expected = s.target.domain orelse continue;
+        while (member) |s| : (member = s.transport.udp.link.next) {
+            if (s.phase != .relay or s.targetPort() != port) continue;
+            const expected = s.target().domain orelse continue;
             if (!std.ascii.eqlIgnoreCase(expected, actual)) continue;
             if (match != null) return error.UnexpectedSource;
             match = s;
@@ -1043,7 +1071,7 @@ fn replySession(self: *Proxy, a: *Association, target: socks.Target) !*Session {
     };
     if (dst.version == flow.version) {
         if (self.datagrams.get(flow)) |s| {
-            if (s.link.assoc != a or s.phase != .relay) return error.UnexpectedSource;
+            if (s.transport.udp.link.assoc != a or s.phase != .relay) return error.UnexpectedSource;
             return s;
         }
     }
@@ -1051,15 +1079,15 @@ fn replySession(self: *Proxy, a: *Association, target: socks.Target) !*Session {
         var member = a.head;
         var candidate: ?*Session = null;
         var multiple = false;
-        while (member) |s| : (member = s.link.next) {
-            if (s.phase != .relay or s.target.domain == null or s.target.ip.getPort() != port) continue;
-            if (s.resolved_origin) |ip| if (ip.eql(&origin)) return s;
+        while (member) |s| : (member = s.transport.udp.link.next) {
+            if (s.phase != .relay or s.target().domain == null or s.targetPort() != port) continue;
+            if (s.transport.udp.resolved_origin) |ip| if (ip.eql(&origin)) return s;
             if (candidate != null) multiple = true;
             candidate = s;
         }
         if (!multiple) {
             if (candidate) |s| {
-                s.resolved_origin = origin;
+                s.transport.udp.resolved_origin = origin;
                 return s;
             }
         }
@@ -1081,14 +1109,14 @@ fn checkInbound(self: *Proxy, a: *Association, flow: abi.Flow) !?abi.ProcessName
     if (a.key.ifindex == 0 and ctrl.processes != null) {
         const live = try ctrl.socketProcess(flow) orelse return error.UnexpectedSource;
         var member = a.head;
-        while (member) |s| : (member = s.link.next) {
-            if (s.process_name) |name| if (!std.meta.eql(name, live)) return error.UnexpectedSource;
+        while (member) |s| : (member = s.transport.udp.link.next) {
+            if (s.process_name) |name| if (!std.meta.eql(name.*, live)) return error.UnexpectedSource;
         }
         process = live;
     }
     const dst: abi.Address = .{ .ip = flow.dst, .version = flow.version };
     var name: [Io.net.HostName.max_len]u8 = undefined;
-    const snapshot: @import("../dns/service.zig").DomainTable.Snapshot = if (self.current.table) |table| table.lookup(&name, dst) else .{};
+    const snapshot: DomainTable.Snapshot = if (self.current.table) |table| table.lookup(&name, dst) else .{};
     const decision = try self.current.cfg.policy.matchFlow(snapshot.host, snapshot.projection, dst, flow.protocol, std.mem.bigToNative(u16, flow.dport), null, process);
     if (decision.action == .block) return error.Blocked;
     return process;
@@ -1096,18 +1124,20 @@ fn checkInbound(self: *Proxy, a: *Association, flow: abi.Flow) !?abi.ProcessName
 
 fn admit(self: *Proxy, a: *Association, flow: abi.Flow) !*Session {
     if (self.sessions.count() >= self.limit) return error.SessionLimit;
+    const epoch = self.current.domainEpoch();
     const process = try self.checkInbound(a, flow);
     const ctrl = self.current.controller;
     const s = try self.create(flow, -1, .{ .action = .proxy });
     errdefer self.remove(s);
+    try s.setProcess(self.gpa, process);
     s.index = a.key.ifindex;
     if (ctrl.guard and s.index != 0) {
         try self.claim(ctrl, flow, s.index);
         s.claimed = true;
     }
     try ctrl.prepareInbound(flow, s.index, @intCast(Io.Clock.awake.now(self.io).toNanoseconds()));
-    s.inbound = true;
-    s.process_name = process;
+    s.transport.udp.inbound = true;
+    s.transport.udp.domain_epoch = epoch;
     s.phase = .relay;
     s.generation = self.current.id;
     a.attach(s);
@@ -1126,7 +1156,7 @@ test "UDP association isolates five-tuples, pins resolved domain origins and exp
     try proxy.associations.putNoClobber(t.allocator, a.key, a);
     const first = try proxy.create(key, -1, .{});
     a.attach(first);
-    first.setHost("a.test");
+    try first.setHost(t.allocator, "a.test");
     try proxy.flushDatagrams(first);
     const cdn: socks.Target = .{ .ip = try IpAddress.parse("2001:db8::1", 443) };
     try t.expect(try proxy.replySession(a, cdn) == first);
@@ -1135,32 +1165,32 @@ test "UDP association isolates five-tuples, pins resolved domain origins and exp
     key.dst.bytes[3] = 2;
     const second = try proxy.create(key, -1, .{});
     a.attach(second);
-    second.setHost("A.test");
+    try second.setHost(t.allocator, "A.test");
     try proxy.flushDatagrams(second);
     try t.expectError(error.UnexpectedSource, proxy.replySession(a, .{ .ip = cdn.ip, .domain = "a.test" }));
-    second.setHost("b.test");
+    try second.setHost(t.allocator, "b.test");
     try t.expect(try proxy.replySession(a, cdn) == first);
-    try t.expect(try proxy.replySession(a, second.target) == second);
+    try t.expect(try proxy.replySession(a, second.target()) == second);
     try t.expectError(error.UnexpectedSource, proxy.replySession(a, .{ .ip = try IpAddress.parse("2001:db8::2", 443) }));
 
     key.dst.bytes[3] = 3;
     const denied = try proxy.create(key, -1, .{});
     denied.phase = .relay;
-    try t.expectError(error.UnexpectedSource, proxy.replySession(a, denied.target));
+    try t.expectError(error.UnexpectedSource, proxy.replySession(a, denied.target()));
     proxy.block(denied);
-    try t.expectError(error.UnexpectedSource, proxy.replySession(a, denied.target));
+    try t.expectError(error.UnexpectedSource, proxy.replySession(a, denied.target()));
     try t.expectError(error.SessionLimit, proxy.replySession(a, .{ .ip = try IpAddress.parse("203.0.113.4", 9000) }));
     try t.expectError(error.UnexpectedSource, proxy.replySession(a, .{ .ip = try IpAddress.parse("203.0.113.4", 0) }));
     try t.expectError(error.UnexpectedSource, proxy.replySession(a, .{ .ip = try IpAddress.parse("169.254.1.1", 9000) }));
 
-    first.replied = true;
+    first.transport.udp.replied = true;
     try proxy.flushDatagrams(first);
     try t.expectEqual(120_000, first.udpIdle());
     try t.expectEqual(30_000, second.udpIdle());
     try t.expectEqual(30_000, denied.udpIdle());
     proxy.expire(@max(second.deadline, denied.deadline));
     try t.expectEqual(1, proxy.sessions.count());
-    try t.expect(a.head == first and first.link.next == null and first.link.prev == null);
+    try t.expect(a.head == first and first.transport.udp.link.next == null and first.transport.udp.link.prev == null);
     proxy.expire(first.deadline - 1);
     try t.expectEqual(1, proxy.assoc_ids.count());
     proxy.expire(first.deadline);
@@ -1470,19 +1500,147 @@ fn checkDatagramPressure(gpa: Allocator, gen: *Generation) !void {
             try t.expect(proxy.overloaded);
             try t.expectEqual(high, proxy.buffered_bytes);
             try t.expectEqual(@sizeOf(Quic), s.sniffer.?.engine.bufferedBytes());
-            try t.expectEqualStrings(chunk, s.transport.udp.packets.items[0]);
+            try t.expectEqualStrings(chunk, s.transport.udp.queue.packets.items[0]);
         } else {
             const queue_rejected = high == total - 1;
             try t.expectEqual(if (queue_rejected) @sizeOf(Quic) else @as(usize, 0), tracked.allocated_bytes - before);
             try t.expectEqual(queue_rejected, proxy.drop_warning.next.load(.monotonic) != 0);
             try t.expect(s.phase == .blocked and s.sniffer == null);
-            try t.expectEqual(0, s.transport.udp.packets.capacity);
+            try t.expectEqual(0, s.transport.udp.queue.packets.capacity);
         }
         proxy.clearSessions(error.Stopped);
         try t.expect(!proxy.overloaded);
         try t.expectEqual(0, proxy.buffered_bytes);
         try t.expectEqual(tracked.allocated_bytes, tracked.freed_bytes);
     }
+}
+
+test "UDP fast path invalidates on domain updates, including updates during route lookup" {
+    const t = std.testing;
+    const gen = try Generation.load(t.io, t.allocator, 1, "epoch",
+        \\{"gateway":{"lan":["lan"]},"route":{"rules":["MATCH,block"]}}
+    );
+    defer gen.release();
+    gen.enabled = true;
+    var controller: Controller = undefined;
+    controller.guard = false;
+    gen.controller = &controller;
+    var table: DomainTable = .{ .io = t.io, .gpa = t.allocator, .controller = &controller, .policy = &gen.cfg.policy };
+    gen.table = &table;
+    const Routes = struct {
+        guard: bool = false,
+        lookups: usize = 0,
+        change: ?*DomainTable = null,
+        cached: abi.CachedRoute = .{ .ifindex = 1, .route = .{ .action = .proxy }, .seen_ns = 1 },
+
+        fn interceptedRoute(self: *@This(), _: abi.Flow) !abi.CachedRoute {
+            self.lookups += 1;
+            if (self.change) |domains| _ = domains.epoch.fetchAdd(1, .release);
+            return self.cached;
+        }
+
+        fn process(_: *@This(), _: abi.Flow) !?abi.ProcessName {
+            return null;
+        }
+    };
+    var routes: Routes = .{};
+    var proxy = init(t.io, t.allocator, undefined, gen);
+    proxy.limit = 1;
+    defer proxy.clearSessions(error.Stopped);
+    const flow = @import("proxy_test.zig").testSession(linux.IPPROTO.UDP, 443, 0).flow;
+    var active: ?*Session = null;
+    const s = try proxy.datagramSession(&routes, flow, &active);
+    try t.expect(s.phase == .blocked);
+    active = null;
+    try t.expect(try proxy.datagramSession(&routes, flow, &active) == s and active == s);
+    s.phase = .relay;
+    _ = try proxy.datagramSession(&routes, flow, &active);
+    try t.expectEqual(1, routes.lookups);
+
+    _ = table.epoch.fetchAdd(1, .release);
+    routes.change = &table;
+    _ = try proxy.datagramSession(&routes, flow, &active);
+    try t.expectEqual(1, s.transport.udp.domain_epoch);
+    try t.expect(s.phase == .relay);
+    routes.change = null;
+    routes.cached.route.outbound = 2;
+    _ = try proxy.datagramSession(&routes, flow, &active);
+    try t.expect(s.phase == .blocked);
+    try t.expectEqual(2, s.intercepted.outbound);
+    _ = try proxy.datagramSession(&routes, flow, &active);
+    try t.expectEqual(3, routes.lookups);
+
+    // A queued route from before publication (or the same clock tick) cannot validate this epoch.
+    table.published_ns.store(2, .monotonic);
+    _ = table.epoch.fetchAdd(1, .release);
+    _ = try proxy.datagramSession(&routes, flow, &active);
+    routes.cached.seen_ns = 2;
+    _ = try proxy.datagramSession(&routes, flow, &active);
+    routes.cached.seen_ns = 3;
+    routes.cached.route.outbound = 1;
+    _ = try proxy.datagramSession(&routes, flow, &active);
+    try t.expectEqual(1, s.intercepted.outbound);
+    _ = try proxy.datagramSession(&routes, flow, &active);
+    try t.expectEqual(6, routes.lookups);
+
+    routes.guard = true;
+    _ = try proxy.datagramSession(&routes, flow, &active);
+    routes.guard = false;
+    s.phase = .waiting;
+    _ = try proxy.datagramSession(&routes, flow, &active);
+    s.phase = .relay;
+    s.generation = 0;
+    routes.cached.ifindex = 0;
+    _ = try proxy.datagramSession(&routes, flow, &active);
+    _ = try proxy.datagramSession(&routes, flow, &active);
+    try t.expectEqual(10, routes.lookups);
+}
+
+test "session identity survives failed replacement and is released on reclassification and teardown" {
+    const t = std.testing;
+    const gen = try Generation.load(t.io, t.allocator, 1, "identity",
+        \\{"gateway":{"wan":["wan"]},"route":{"rules":["MATCH,block"]}}
+    );
+    defer gen.release();
+    gen.enabled = true;
+    var controller: Controller = undefined;
+    controller.guard = false;
+    gen.controller = &controller;
+    try t.checkAllAllocationFailures(t.allocator, checkIdentity, .{gen});
+}
+
+fn checkIdentity(gpa: Allocator, gen: *Generation) !void {
+    const t = std.testing;
+    var proxy = init(t.io, gpa, undefined, gen);
+    proxy.limit = 1;
+    defer proxy.clearSessions(error.Stopped);
+    const flow = @import("proxy_test.zig").testSession(linux.IPPROTO.UDP, 443, 0).flow;
+    const s = try proxy.create(flow, -1, .{});
+    try proxy.begin(s, 1, null);
+    try t.expect(s.process_name == null and s.target().domain == null);
+    try s.setHost(gpa, "www.first.test");
+    s.name_source = .sniff;
+    try t.expectError(error.OutOfMemory, s.setHost(t.failing_allocator, "failed.test"));
+    try t.expectEqualStrings("www.first.test", s.name.?);
+    try t.expect(s.name_source == .sniff);
+    try s.setHost(gpa, s.name.?[4..]);
+    try t.expectEqualStrings("first.test", s.target().domain.?);
+    try t.expect(s.name_source == .dns);
+    s.name_source = .route_only;
+    const local: abi.CachedRoute = .{ .ifindex = 0, .route = .{ .action = .proxy }, .seen_ns = 0 };
+    var name: abi.ProcessName = .{ .bytes = @splat(1) };
+    try proxy.reclassify(s, local, name);
+    try t.expect(s.name == null);
+    name.bytes[0] = 2;
+    try t.expect(!s.reusable(gen, local, name));
+    try s.setProcess(gpa, name);
+    try t.expect(s.reusable(gen, local, name));
+    try s.setProcess(gpa, null);
+    try t.expect(s.process_name == null);
+    try s.setProcess(gpa, name);
+    try proxy.reclassify(s, local, name);
+    try s.setHost(gpa, "last.test");
+    s.name_source = .sniff;
 }
 
 test "reload counts retained UDP sessions and only closures made during apply" {

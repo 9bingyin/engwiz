@@ -111,6 +111,8 @@ pub const DomainTable = struct {
     capacity_warning: log.Warning = .{},
     projection_warning: log.Warning = .{},
     successor: ?*DomainTable = null,
+    epoch: std.atomic.Value(u64) = .init(0),
+    published_ns: std.atomic.Value(u64) = .init(0),
 
     pub const Snapshot = struct {
         count: usize = 0,
@@ -142,14 +144,20 @@ pub const DomainTable = struct {
         return bucket.projected;
     }
 
+    fn updateDomain(self: *DomainTable, controller: anytype, address: abi.Address, value: ?abi.Projection) !void {
+        if (value) |v| try controller.putDomain(address, v) else try controller.deleteDomain(address);
+        // Publish the cutoff in the same clock as TCX's bpf_ktime_get_ns().
+        self.published_ns.store(@intCast(std.Io.Clock.awake.now(self.io).toNanoseconds()), .monotonic);
+        _ = self.epoch.fetchAdd(1, .release);
+    }
+
     fn sync(self: *DomainTable, address: abi.Address, bucket: *Bucket, now: i64) ?abi.Projection {
         const before = bucket.names.count();
         const projection = bucket.refresh(self.gpa, self.policy, address, now);
         const value: ?abi.Projection = if (bucket.names.count() == 0) null else projection;
         self.bindings -= before - bucket.names.count();
         if (!std.meta.eql(value, bucket.projected)) {
-            const result = if (value) |v| self.controller.putDomain(address, v) else self.controller.deleteDomain(address);
-            result catch |err| {
+            self.updateDomain(self.controller, address, value) catch |err| {
                 self.projection_warning.log(now, "projection", err);
                 bucket.retry = true;
                 return value;
@@ -182,7 +190,7 @@ pub const DomainTable = struct {
             for (bucket.names.keys(), bucket.names.values()) |name, *binding|
                 binding.hits = try self.policy.domainHits(name);
             const projection = bucket.refresh(self.gpa, self.policy, address, now);
-            try controller.putDomain(address, projection);
+            try self.updateDomain(controller, address, projection);
             bucket.projected = projection;
         }
     }
@@ -205,7 +213,7 @@ pub const DomainTable = struct {
             const address = self.entries.keys()[i];
             const bucket = &self.entries.values()[i];
             if (old.entries.getPtr(address)) |source| if (bucket.syncExpiry(source, now)) continue;
-            if (bucket.projected != null) try controller.deleteDomain(address);
+            if (bucket.projected != null) try self.updateDomain(controller, address, null);
             self.bindings -= bucket.names.count();
             bucket.deinit(self.gpa);
             self.entries.swapRemoveAt(i);
@@ -219,7 +227,7 @@ pub const DomainTable = struct {
         const bucket = &self.entries.values()[i];
         // Evict the entire address, never leave a partial set of conflicting names.
         const address = self.entries.keys()[i];
-        try self.controller.deleteDomain(address);
+        try self.updateDomain(self.controller, address, null);
         if (self.capacity_warning.allow(now)) log.warn("DomainTable full: evict {f}", .{address});
         log.trace("map {f} evict", .{address});
         self.bindings -= bucket.names.count();
@@ -343,6 +351,7 @@ test "reload reprojects live names and retries a partial shadow update without c
     var sink: Sink = .{};
     try t.expectError(error.MapFull, next.inherit(&old, &sink));
     try t.expectEqual(1, sink.count);
+    try t.expectEqual(1, next.epoch.load(.acquire));
     try t.expectEqual(1, next.entries.get(first).?.names.count());
     try t.expectEqual(2, old.entries.get(first).?.names.count());
     // A refresh that arrived between the bulk copy and the final freeze.
@@ -350,6 +359,8 @@ test "reload reprojects live names and retries a partial shadow update without c
     sink.fail = false;
     try next.inherit(&old, &sink);
     try t.expectEqual(2, sink.count);
+    // Retrying deletes and reprojects the first address, then publishes the second.
+    try t.expectEqual(4, next.epoch.load(.acquire));
     try t.expectEqual(2, next.bindings);
     const bucket = next.entries.get(first).?;
     try t.expectEqual(expires + 100, bucket.next_expiry);
@@ -361,6 +372,7 @@ test "reload reprojects live names and retries a partial shadow update without c
     old.successor = &next;
     try old.remember("a.test", &.{.{ .address = first, .ttl = 600 }}, std.Io.Clock.boot.now(t.io).toMilliseconds(), .upstream);
     try t.expect(next.entries.get(first).?.next_expiry > expires + 100);
+    try t.expectEqual(4, next.epoch.load(.acquire));
     try t.expectEqual(expires + 100, old.entries.get(first).?.names.get("a.test").?.expires);
 }
 

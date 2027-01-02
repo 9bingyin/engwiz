@@ -62,6 +62,7 @@ pub const Session = struct {
     l4: u8,
     port: u16,
     deadline_ms: i64,
+    projection: ?@import("../net/abi.zig").Projection = null,
     engine: Engine = .{},
 
     pub fn deinit(self: *Session, gpa: Allocator) void {
