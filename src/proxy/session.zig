@@ -104,9 +104,14 @@ pub const Association = struct {
     head: ?*Session = null,
 
     pub fn attach(self: *Association, s: *Session) void {
-        std.debug.assert(s.transport.udp.link.assoc == null);
-        s.transport.udp.link = .{ .assoc = self, .next = self.head };
-        if (self.head) |first| first.transport.udp.link.prev = s;
+        const link = &s.transport.udp.link;
+        std.debug.assert(link.assoc == null and link.prev == null and link.next == null);
+        if (self.head) |first| {
+            const head = &first.transport.udp.link;
+            std.debug.assert(head.assoc == self and head.prev == null);
+            head.prev = s;
+        }
+        link.* = .{ .assoc = self, .next = self.head };
         self.head = s;
         s.outbound = self.key.outbound;
     }
@@ -120,6 +125,7 @@ pub const Association = struct {
     }
 
     pub fn close(self: *Association, gpa: Allocator) void {
+        std.debug.assert(self.head == null);
         self.releaseSetup(gpa);
         if (self.control.fd >= 0) _ = linux.close(self.control.fd);
         if (self.relay.fd >= 0) _ = linux.close(self.relay.fd);
@@ -139,6 +145,17 @@ const Udp = struct {
     replied: bool = false,
     domain_epoch: u64 = 0,
 };
+
+pub const Sniffing = struct {
+    session: sniff.Session,
+    projection: ?abi.Projection = null,
+};
+
+test "session memory budget" {
+    const budget = comptime if (builtin.mode.runtimeSafety()) 312 else 304;
+    try std.testing.expectEqual(budget, @sizeOf(Session));
+    try std.testing.expectEqual(352, @sizeOf(Sniffing));
+}
 
 pub const Session = struct {
     id: u64,
@@ -160,7 +177,7 @@ pub const Session = struct {
     process_name: ?*abi.ProcessName = null,
     detected_protocol: ?sniff.Protocol = null,
     outbound: u32 = 0,
-    sniffer: ?*sniff.Session = null,
+    sniffer: ?*Sniffing = null,
     transport: union(enum) { tcp: Duplex, udp: Udp },
 
     pub const RouteLog = struct {
@@ -253,36 +270,39 @@ pub const Session = struct {
     }
 
     pub fn prepare(self: *Session, cfg: *const config.Config, gpa: Allocator, now_ms: i64, projection: ?abi.Projection) !?abi.Route {
+        std.debug.assert(self.phase == .sniffing and self.phase.sniffing == null and self.sniffer == null);
         const host = self.name;
         const ip = self.address();
         const l4 = self.flow.protocol;
         const port = self.targetPort();
-        var attempt = try cfg.beginFlowSniff(gpa, host, projection, ip, l4, port, now_ms, self.process());
-        if (attempt == .started) {
-            self.sniffer = attempt.started;
-            attempt.started.projection = projection;
-            return null;
+        var decision = try cfg.policy.sniffDecision(host, projection, ip, l4, port, self.process());
+        var fixed_route: ?abi.Route = null;
+        if (decision != .start) {
+            // A queued first packet can carry an outbound index from the previous object.
+            const action = try cfg.policy.matchFlow(host, projection, ip, l4, port, null, self.process());
+            if (decision == .none and action.action == .proxy and host == null and
+                (l4 != linux.IPPROTO.UDP or (try cfg.settings.outbound(action.outbound)).udp))
+            {
+                decision = cfg.destinationSniffDecision(projection, ip, l4, port, self.process());
+            }
+            if (decision == .skip) logging.scoped(.proxy).debug("[{d} {f}] sniff skip", .{ self.id, logging.duration(now_ms - self.opened_ms) });
+            if (decision != .start) return action;
+            fixed_route = action;
         }
-        // A queued first packet can carry an outbound index from the previous object.
-        const action = try cfg.policy.matchFlow(host, projection, ip, l4, port, null, self.process());
-        if (attempt == .none and action.action == .proxy and host == null and
-            (l4 != linux.IPPROTO.UDP or (try cfg.settings.outbound(action.outbound)).udp))
-        {
-            attempt = try cfg.beginDestinationSniff(gpa, projection, ip, l4, port, now_ms, self.process());
-        }
-        switch (attempt) {
-            .started => |state| {
-                self.sniffer = state;
-                self.phase = .{ .sniffing = action };
-                return null;
-            },
-            .skip => logging.scoped(.proxy).debug("[{d} {f}] sniff skip", .{ self.id, logging.duration(now_ms - self.opened_ms) }),
-            .none => {},
-        }
-        return action;
+
+        const entries = if (fixed_route != null) cfg.destination_sniffers else cfg.policy.sniffers;
+        const state = try gpa.create(Sniffing);
+        state.* = .{
+            .session = cfg.sniffSession(entries, l4, port, now_ms),
+            .projection = if (fixed_route != null) null else projection,
+        };
+        self.sniffer = state;
+        self.phase = .{ .sniffing = fixed_route };
+        return null;
     }
 
     pub fn finishSniff(self: *Session, cfg: *const config.Config, gpa: Allocator, result: sniff.Result) !abi.Route {
+        std.debug.assert(self.phase == .sniffing and self.sniffer != null);
         const protocol = if (result == .found) result.found.protocol else null;
         const detected = if (result == .found) result.found.domain else null;
         self.detected_protocol = protocol;
@@ -298,8 +318,8 @@ pub const Session = struct {
 
     pub fn stopSniff(self: *Session, proxy: *Proxy) void {
         const state = self.sniffer orelse return;
-        proxy.buffered_bytes -= state.engine.bufferedBytes();
-        state.deinit(proxy.gpa);
+        proxy.uncharge(state.session.engine.bufferedBytes());
+        state.session.deinit(proxy.gpa);
         proxy.gpa.destroy(state);
         self.sniffer = null;
     }
@@ -380,7 +400,7 @@ const Pipe = struct {
     eof: bool = false,
 
     pub fn clear(self: *Pipe, proxy: *Proxy) void {
-        proxy.buffered_bytes -= self.pending.len;
+        proxy.uncharge(self.pending.len);
         proxy.gpa.free(self.pending);
         self.* = .{};
     }
@@ -418,7 +438,7 @@ const Pipe = struct {
         if (reading) {
             if (sent < data.len) {
                 self.pending = try proxy.gpa.dupe(u8, data[sent..]);
-                proxy.buffered_bytes += self.pending.len;
+                proxy.charge(self.pending.len);
                 self.end = @intCast(self.pending.len);
             }
         } else if (sent == data.len) {
@@ -445,7 +465,7 @@ pub const Queue = struct {
     bytes: usize = 0,
 
     pub fn clear(self: *Queue, proxy: *Proxy) void {
-        proxy.buffered_bytes -= self.bytes + self.packets.capacity * @sizeOf([]u8);
+        proxy.uncharge(self.bytes + self.packets.capacity * @sizeOf([]u8));
         for (self.packets.items) |data| proxy.gpa.free(data);
         self.packets.deinit(proxy.gpa);
         self.* = .{};
@@ -467,9 +487,9 @@ pub const Queue = struct {
         const growth = (capacity - old) * @sizeOf([]u8);
         if (growth + data.len > proxy.room()) return false;
         try self.packets.ensureTotalCapacityPrecise(proxy.gpa, capacity);
-        proxy.buffered_bytes += growth;
+        proxy.charge(growth);
         self.packets.appendAssumeCapacity(try proxy.gpa.dupe(u8, data));
-        proxy.buffered_bytes += data.len;
+        proxy.charge(data.len);
         self.bytes += data.len;
         return true;
     }

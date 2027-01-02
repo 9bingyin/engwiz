@@ -255,6 +255,15 @@ test "DTLS epoch zero, cookie and complete fragments" {
     try negative(.dtls, udp, comptime dtlsPacket(dtls_body[0..38] ++ rest));
 }
 
+test "DTLS rejects an empty datagram without losing pending fragments" {
+    var state: @import("tls.zig").Dtls = .{};
+    var name: [std.Io.net.HostName.max_len]u8 = undefined;
+    try t.expect(try state.feed(dtls_head, &name) == .need_more);
+    try t.expectError(error.Invalid, state.feed("", &name));
+    const result = try state.feed(dtls_tail, &name);
+    try t.expectEqualStrings("example.org", result.found.?);
+}
+
 test "DTLS reversed fragments, identical overlaps and complete retransmissions" {
     var engine: sniff.Engine = .{};
     defer engine.deinit(t.allocator);
@@ -345,7 +354,7 @@ fn fuzzDtls(_: void, smith: *t.Smith) !void {
             try check(try engine.feed(t.allocator, dtls_entries, udp, 443, dtls_tail), .dtls, "example.org");
         } else if (result == .found) {
             try t.expectEqual(Protocol.dtls, result.found.protocol);
-            if (result.found.domain) |name| _ = try @import("../route/policy.zig").domainName(.exact, name);
+            if (result.found.domain) |name| _ = try @import("../domain.zig").domainName(name);
         }
     }
 }
@@ -525,7 +534,7 @@ fn fuzzSniff(_: void, smith: *t.Smith) !void {
                 const result = try engine.feed(t.allocator, entries, l4, 1, bytes);
                 if (result == .found) {
                     try t.expectEqual(protocol, result.found.protocol);
-                    if (result.found.domain) |name| _ = try @import("../route/policy.zig").domainName(.exact, name);
+                    if (result.found.domain) |name| _ = try @import("../domain.zig").domainName(name);
                 }
             }
         }

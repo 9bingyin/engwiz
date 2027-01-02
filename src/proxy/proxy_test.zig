@@ -185,7 +185,7 @@ test "in-flight sniff keeps old regex and arena alive, then revalidates direct T
     var proxy = Proxy.init(t.io, t.allocator, undefined, undefined);
     defer s.stopSniff(&proxy);
     defer s.clearIdentity(t.allocator);
-    const result = try s.sniffer.?.feed(t.allocator, 1, "GET / HTTP/1.1\r\nHost: old.test\r\n\r\n");
+    const result = try s.sniffer.?.session.feed(t.allocator, 1, "GET / HTTP/1.1\r\nHost: old.test\r\n\r\n");
     try t.expectEqual(.direct, (try s.finishSniff(&s.gen.?.cfg, std.testing.allocator, result)).action);
     s.stopSniff(&proxy);
     try t.expectEqualStrings("old.test", s.name.?);
@@ -292,7 +292,7 @@ test "only eligible proxy flows sniff for the destination, never for a second ro
         var s = testSession(case[0], case[1], case[2]);
         try t.expect(try s.prepare(&cfg, a, 10, null) == null);
         try t.expectEqual(cfg.policy.fallback, s.phase.sniffing.?);
-        const state = s.sniffer.?;
+        const state = &s.sniffer.?.session;
         try t.expectEqual(3, state.entries.len);
         for (state.entries) |entry| {
             if (entry.accepts(case[0], case[1])) try t.expectEqual(case[3], entry.protocol);
@@ -337,7 +337,7 @@ test "multiple DNS names with one proxy action allow a new target but not a new 
     const projection = names.projection(&cfg.policy);
     try t.expect(!projection.pending());
     try t.expect(try s.prepare(&cfg, arena.allocator(), 0, projection) == null);
-    const result = try s.sniffer.?.feed(arena.allocator(), 1, "GET / HTTP/1.1\r\nHost: other.test\r\n\r\n");
+    const result = try s.sniffer.?.session.feed(arena.allocator(), 1, "GET / HTTP/1.1\r\nHost: other.test\r\n\r\n");
     try t.expectEqual(1, (try s.finishSniff(&cfg, arena.allocator(), result)).outbound);
     try t.expectEqualStrings("other.test", s.target().domain.?);
 }

@@ -13,6 +13,7 @@ pub fn add(self: *Fragments, offset: u64, data: []const u8) error{Invalid}!void 
     const start: usize = @intCast(offset);
     const end = start + data.len;
     for (self.ranges[0..self.count]) |part| {
+        std.debug.assert(part.start < part.end and part.end <= capacity);
         const lo = @max(start, part.start);
         const hi = @min(end, part.end);
         if (lo >= hi) continue;
@@ -34,5 +35,6 @@ pub fn contiguous(self: *const Fragments) []const u8 {
         }
         if (prefix == old) break;
     }
+    std.debug.assert(prefix <= capacity);
     return self.bytes[0..prefix];
 }

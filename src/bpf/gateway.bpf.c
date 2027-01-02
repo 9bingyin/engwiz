@@ -90,10 +90,11 @@ struct task_struct {
 
 // argv[0] may be much longer than a path. Bound capture work per socket.
 #define ENGWIZ_ARG_STEP 256
+#define ENGWIZ_ARG_SIZE (ENGWIZ_ARG_STEP + ENGWIZ_PROCESS_MAX + 2)
 
 struct engwiz_argv {
     // Keep a full basename and its preceding slash across the forced NUL.
-    __u8 arg[ENGWIZ_ARG_STEP + ENGWIZ_PROCESS_MAX + 2];
+    __u8 arg[ENGWIZ_ARG_SIZE];
     const char *start;
     __s32 n;
     __u32 base;
@@ -136,7 +137,7 @@ static __always_inline int engwiz_tag_process(struct bpf_sock *sk)
         bpf_loop(PATH_MAX / ENGWIZ_ARG_STEP - 1, engwiz_next_arg_chunk, &ctx, 0);
     int n = ctx.n;
     struct engwiz_process_name name = {};
-    if (n > 1 && n < sizeof(ctx.arg)) {
+    if (n > 1 && n < ENGWIZ_ARG_SIZE) {
         bpf_loop(ENGWIZ_PROCESS_MAX + 1, engwiz_basename, &ctx, 0);
         __u32 base = ctx.base;
         __u32 len = n - 1 - base;

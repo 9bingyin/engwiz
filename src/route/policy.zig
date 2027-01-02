@@ -83,18 +83,8 @@ const Prefix = struct {
 pub const DomainKind = enum { exact, suffix, keyword, regex, subdomain };
 
 pub fn domainName(kind: DomainKind, raw: []const u8) ![]const u8 {
-    var name = raw;
-    if (kind == .suffix and std.mem.startsWith(u8, name, ".")) name = name[1..];
-    if (std.mem.endsWith(u8, name, ".")) name = name[0 .. name.len - 1];
-    if (name.len == 0 or name.len >= std.Io.net.HostName.max_len) return error.InvalidDomain;
-    var labels = std.mem.splitScalar(u8, name, '.');
-    while (labels.next()) |label| {
-        if (label.len == 0 or label.len > 63) return error.InvalidDomain;
-        for (label) |ch| {
-            if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_') return error.InvalidDomain;
-        }
-    }
-    return name;
+    const name = if (kind == .suffix) std.mem.cutPrefix(u8, raw, ".") orelse raw else raw;
+    return @import("../domain.zig").domainName(name);
 }
 
 fn validateKeyword(raw: []const u8) !void {
@@ -394,7 +384,9 @@ pub const Policy = struct {
         return try self.sniffDecision(host, projection, ip, l4, port, process) == .start;
     }
 
-    pub fn sniffDecision(self: *const Policy, host: ?[]const u8, projection: ?abi.Projection, ip: Address, l4: u8, port: u16, process: ?abi.ProcessName) !enum { none, skip, start } {
+    pub const SniffDecision = enum { none, skip, start };
+
+    pub fn sniffDecision(self: *const Policy, host: ?[]const u8, projection: ?abi.Projection, ip: Address, l4: u8, port: u16, process: ?abi.ProcessName) !SniffDecision {
         const rules = self.serviceRules(l4, port);
         var pending = rules.protocol_slot;
         if (host == null and rules.domain_slot < Bitmap.capacity) {

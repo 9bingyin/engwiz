@@ -21,6 +21,7 @@ test {
     _ = abi;
     _ = @import("sniff/sniff.zig");
     _ = quic;
+    _ = @import("proxy/session.zig");
     _ = @import("proxy/socks5.zig");
     _ = transparent;
     _ = Proxy;

@@ -29,35 +29,23 @@ pub const Config = struct {
     policy: routing.Policy,
     destination_sniffers: []const sniff.Entry,
 
-    const SniffStart = union(enum) { none, skip, started: *sniff.Session };
-
-    pub fn beginFlowSniff(self: *const Config, gpa: std.mem.Allocator, host: ?Text, projection: ?abi.Projection, ip: abi.Address, l4: u8, port: u16, now_ms: i64, process: ?abi.ProcessName) !SniffStart {
-        return switch (try self.policy.sniffDecision(host, projection, ip, l4, port, process)) {
-            .none => .none,
-            .skip => .skip,
-            .start => .{ .started = try self.createSniffer(gpa, self.policy.sniffers, l4, port, now_ms) },
-        };
-    }
-
-    pub fn beginDestinationSniff(self: *const Config, gpa: std.mem.Allocator, projection: ?abi.Projection, ip: abi.Address, l4: u8, port: u16, now_ms: i64, process: ?abi.ProcessName) !SniffStart {
+    pub fn destinationSniffDecision(self: *const Config, projection: ?abi.Projection, ip: abi.Address, l4: u8, port: u16, process: ?abi.ProcessName) routing.Policy.SniffDecision {
         for (self.destination_sniffers) |entry| {
             if (!entry.accepts(l4, port)) continue;
             if (projection) |p| if (p.skip != 0) return .skip;
             if (self.policy.matchProcess(process).skip or self.policy.matchIp(ip).skip) return .skip;
-            return .{ .started = try self.createSniffer(gpa, self.destination_sniffers, l4, port, now_ms) };
+            return .start;
         }
         return .none;
     }
 
-    fn createSniffer(self: *const Config, gpa: std.mem.Allocator, entries: []const sniff.Entry, l4: u8, port: u16, now_ms: i64) !*sniff.Session {
-        const state = try gpa.create(sniff.Session);
-        state.* = .{
+    pub fn sniffSession(self: *const Config, entries: []const sniff.Entry, l4: u8, port: u16, now_ms: i64) sniff.Session {
+        return .{
             .entries = entries,
             .l4 = l4,
             .port = port,
             .deadline_ms = now_ms +| self.settings.sniffing.timeout_ms,
         };
-        return state;
     }
 
     pub fn deinit(self: *Config) void {
@@ -311,10 +299,9 @@ pub const Plan = struct {
         try policy.finish(a);
         var destination: std.ArrayList(sniff.Entry) = .empty;
         if (settings.sniffing.override_destination) {
-            for (policy.sniffers) |entry| switch (entry.protocol) {
-                .tls, .http, .quic => try destination.append(a, entry),
-                else => {},
-            };
+            for (policy.sniffers) |entry| {
+                if (entry.protocol.supportsDestinationSniff()) try destination.append(a, entry);
+            }
         }
 
         const result: Config = .{ .settings = settings.*, .policy = policy.*, .destination_sniffers = destination.items };

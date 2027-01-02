@@ -45,7 +45,7 @@ pub fn build(b: *std.Build) !void {
     }
     obj.root_module.addCSourceFile(.{
         .file = b.path("src/bpf/gateway.bpf.c"),
-        .flags = &.{ "-O2", "-g", "-Wall", "-Werror", "-fdebug-compilation-dir=.", "-fdebug-prefix-map=/nix/store=." },
+        .flags = &.{ "-O2", "-g", "-Wall", "-Wextra", "-Wshadow", "-Wundef", "-Werror", "-fdebug-compilation-dir=.", "-fdebug-prefix-map=/nix/store=." },
     });
 
     const pcre = if (system_pcre) null else (try b.dependencyLazy("pcre2", .{

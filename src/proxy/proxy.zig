@@ -87,11 +87,22 @@ fn sessionLimit(budget: usize) usize {
     // Two sockets and a cached reply fd per flow. Leave 8x headroom in engwiz_paths.
     const setup = @max(@sizeOf(socks.Handshake), @sizeOf(resolver.Lookup));
     const identity = Io.net.HostName.max_len + @sizeOf(abi.ProcessName);
-    const static_limit = 128 * 1024 * 1024 / (@sizeOf(Session) + @sizeOf(sniff.Session) + @sizeOf(Association) + setup + identity);
+    const static_limit = 128 * 1024 * 1024 / (@sizeOf(Session) + @sizeOf(session.Sniffing) + @sizeOf(Association) + setup + identity);
     return @min((budget -| 4) / 3, static_limit, 8192);
 }
 
+pub fn charge(self: *Proxy, bytes: usize) void {
+    std.debug.assert(bytes <= self.room());
+    self.buffered_bytes += bytes;
+}
+
+pub fn uncharge(self: *Proxy, bytes: usize) void {
+    std.debug.assert(bytes <= self.buffered_bytes);
+    self.buffered_bytes -= bytes;
+}
+
 pub fn room(self: *const Proxy) usize {
+    std.debug.assert(self.buffered_bytes <= self.high);
     return if (self.overloaded) 0 else self.high - self.buffered_bytes;
 }
 
@@ -504,14 +515,14 @@ fn begin(self: *Proxy, s: *Session, index: u32, process: ?abi.ProcessName) !void
     const snapshot: DomainTable.Snapshot = if (gen.table) |table| table.lookup(&buf, s.address()) else .{};
     if (snapshot.host) |host| try s.setHost(self.gpa, host);
     if (try s.prepare(&gen.cfg, self.gpa, self.now(), snapshot.projection)) |action| return self.dial(s, action);
-    self.schedule(s, s.sniffer.?.deadline_ms);
+    self.schedule(s, s.sniffer.?.session.deadline_ms);
     if (s.transport == .tcp) try s.front.interest(self, s.id, EP.IN);
 }
 
 fn route(self: *Proxy, s: *Session, result: sniff.Result, time: i64) !void {
     if (result != .found and log.enabled(.debug)) {
         log.debug("[{d} {f}] sniff {s}", .{
-            s.id, duration(time - s.opened_ms), if (time >= s.sniffer.?.deadline_ms) "timeout" else "none",
+            s.id, duration(time - s.opened_ms), if (time >= s.sniffer.?.session.deadline_ms) "timeout" else "none",
         });
     }
     const action = try s.finishSniff(&s.gen.?.cfg, self.gpa, result);
@@ -535,6 +546,7 @@ pub const testing = if (@hasDecl(@import("root"), "engwiz_integration")) struct 
 } else void;
 
 fn dial(self: *Proxy, s: *Session, action: abi.Route) !void {
+    std.debug.assert(s.phase == .sniffing and s.sniffer == null);
     const outbound = if (action.action == .proxy) try s.gen.?.cfg.settings.outbound(action.outbound) else null;
     if (log.enabled(.info)) log.info("[{d} {f}] {f}", .{
         s.id, duration(self.now() - s.opened_ms), Session.RouteLog{ .session = s, .route = action },
@@ -590,12 +602,12 @@ fn ready(self: *Proxy, s: *Session, back: bool, packet: *Datagram) !void {
                 const old = up.pending.len;
                 const capacity = @min(limit, @max(end, 2 * old));
                 up.pending = try self.gpa.realloc(up.pending, capacity);
-                self.buffered_bytes += capacity - old;
+                self.charge(capacity - old);
             }
             @memcpy(up.pending[up.end..end], packet[0..n]);
             up.end = @intCast(end);
             const time = self.now();
-            const result = try s.sniffer.?.feed(self.gpa, time, up.pending[0..end]);
+            const result = try s.sniffer.?.session.feed(self.gpa, time, up.pending[0..end]);
             if (result == .need_more and n != 0 and end < sniff_prefix_limit and self.room() != 0) return;
             return self.route(s, result, time);
         },
@@ -680,8 +692,19 @@ pub fn detach(self: *Proxy, s: *Session) void {
         self.current.controller.forgetInbound(s.flow) catch |err| self.release_warning.log(self.now(), "release inbound UDP", err);
         udp.inbound = false;
     }
-    if (udp.link.prev) |prev| prev.transport.udp.link.next = udp.link.next else a.head = udp.link.next;
-    if (udp.link.next) |next| next.transport.udp.link.prev = udp.link.prev;
+    if (udp.link.prev) |prev| {
+        const link = &prev.transport.udp.link;
+        std.debug.assert(link.assoc == a and link.next == s);
+        link.next = udp.link.next;
+    } else {
+        std.debug.assert(a.head == s);
+        a.head = udp.link.next;
+    }
+    if (udp.link.next) |next| {
+        const link = &next.transport.udp.link;
+        std.debug.assert(link.assoc == a and link.prev == s);
+        link.prev = udp.link.prev;
+    }
     udp.link = .{};
     udp.replied = false;
     udp.resolved_origin = null;
@@ -797,6 +820,7 @@ fn resolveNext(self: *Proxy, a: *Association, reason: anyerror) !void {
 }
 
 fn streamReady(self: *Proxy, s: *Session, packet: *Datagram) !void {
+    std.debug.assert(s.transport == .tcp and s.sniffer == null);
     try s.revalidate(self.gpa, self.current);
     if (s.phase == .handshake) self.gpa.destroy(s.phase.handshake);
     s.phase = .relay;
@@ -934,10 +958,13 @@ fn handleDatagram(self: *Proxy, s: *Session, data: []const u8) !void {
     // The datagram completing reassembly still belongs to the sniffing window.
     const sniffing = s.sniffer != null;
     if (s.sniffer) |state| {
+        const sniffer = &state.session;
         const time = self.now();
-        const before = state.engine.bufferedBytes();
-        const result = try state.feedLimited(self.gpa, time, data, self.room());
-        self.buffered_bytes += state.engine.bufferedBytes() - before;
+        const before = sniffer.engine.bufferedBytes();
+        const result = try sniffer.feedLimited(self.gpa, time, data, self.room());
+        const after = sniffer.engine.bufferedBytes();
+        std.debug.assert(before == 0 or before == after);
+        self.charge(after - before);
         if (result != .need_more) try self.route(s, result, time);
     }
     switch (s.phase) {
@@ -974,6 +1001,7 @@ fn startRelay(self: *Proxy, a: *Association, peer: IpAddress) !void {
 }
 
 fn flushDatagrams(self: *Proxy, s: *Session) !void {
+    std.debug.assert(s.sniffer == null and s.transport.udp.link.assoc.?.phase == .relay);
     s.phase = .relay;
     self.schedule(s, self.now() + s.udpIdle());
     for (s.transport.udp.queue.packets.items) |data| try self.sendDatagram(s, data);
@@ -1492,14 +1520,14 @@ fn checkDatagramPressure(gpa: Allocator, gen: *Generation) !void {
         errdefer proxy.clearSessions(error.Stopped);
         const s = try proxy.create(key, -1, .{});
         s.gen = gen.retain();
-        s.sniffer = try proxy.gpa.create(sniff.Session);
-        s.sniffer.?.* = .{ .entries = &.{.{ .protocol = .quic }}, .l4 = linux.IPPROTO.UDP, .port = 443, .deadline_ms = never };
+        s.sniffer = try proxy.gpa.create(session.Sniffing);
+        s.sniffer.?.* = .{ .session = .{ .entries = &.{.{ .protocol = .quic }}, .l4 = linux.IPPROTO.UDP, .port = 443, .deadline_ms = never } };
         const before = tracked.allocated_bytes;
         try proxy.handleDatagram(s, chunk);
         if (high == total) {
             try t.expect(proxy.overloaded);
             try t.expectEqual(high, proxy.buffered_bytes);
-            try t.expectEqual(@sizeOf(Quic), s.sniffer.?.engine.bufferedBytes());
+            try t.expectEqual(@sizeOf(Quic), s.sniffer.?.session.engine.bufferedBytes());
             try t.expectEqualStrings(chunk, s.transport.udp.queue.packets.items[0]);
         } else {
             const queue_rejected = high == total - 1;
@@ -1702,8 +1730,8 @@ fn checkPrefix(gpa: Allocator, gen: *Generation, reason: PrefixStop) !void {
         return err;
     };
     s.gen = gen.retain();
-    s.sniffer = try gpa.create(sniff.Session);
-    s.sniffer.?.* = .{ .entries = &.{.{ .protocol = .http }}, .l4 = linux.IPPROTO.TCP, .port = 80, .deadline_ms = never };
+    s.sniffer = try gpa.create(session.Sniffing);
+    s.sniffer.?.* = .{ .session = .{ .entries = &.{.{ .protocol = .http }}, .l4 = linux.IPPROTO.TCP, .port = 80, .deadline_ms = never } };
     var scratch: Datagram = undefined;
     const data = "GET /" ++ @as([sniff_prefix_limit - 4]u8, @splat('a'));
     for ([_][]const u8{ data[0..9000], data[9000..9001] }) |chunk| {
@@ -1836,8 +1864,8 @@ test "TCP flushes the sniff prefix before new data and expires half-close only a
     s.back.fd = back[0];
     s.gen = gen.retain();
     var packet: Datagram = undefined;
-    s.sniffer = try t.allocator.create(sniff.Session);
-    s.sniffer.?.* = .{ .entries = &.{.{ .protocol = .http }}, .l4 = linux.IPPROTO.TCP, .port = 80, .deadline_ms = never };
+    s.sniffer = try t.allocator.create(session.Sniffing);
+    s.sniffer.?.* = .{ .session = .{ .entries = &.{.{ .protocol = .http }}, .l4 = linux.IPPROTO.TCP, .port = 80, .deadline_ms = never } };
     const prefix = "GET / HTTP/1.1\r\nHost: exa";
     for ([_][]const u8{ prefix[0..20], prefix[20..] }) |chunk| {
         try t.expectEqual(chunk.len, linux.write(front[1], chunk.ptr, chunk.len));
