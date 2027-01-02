@@ -268,13 +268,13 @@ pub const Network = struct {
 
         var netkit = mode == .auto;
         if (netkit) {
-            rtnl.createLink(ns.fd, true) catch |err| {
+            rtnl.createLink(io, ns.fd, true) catch |err| {
                 if (err != error.EOPNOTSUPP) return err;
                 log.warn("netkit: {t}; falling back to veth", .{err});
                 netkit = false;
             };
         }
-        if (!netkit) try rtnl.createLink(ns.fd, false);
+        if (!netkit) try rtnl.createLink(io, ns.fd, false);
         const host_index = try index(host);
         errdefer removeLink(io, host_index);
         try ip(io, &.{ "ip", "link", "set", host, "addrgenmode", "none" });

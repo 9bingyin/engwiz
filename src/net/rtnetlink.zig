@@ -48,11 +48,20 @@ fn request(w: *std.Io.Writer, response: []u8) ![]const u8 {
     defer _ = linux.close(fd);
     const kernel: linux.sockaddr.nl = .{ .pid = 0, .groups = 0 };
     std.mem.writeInt(u32, w.buffer[0..4], @intCast(w.end), native_endian);
-    try errors.check(linux.sendto(fd, w.buffer.ptr, w.end, 0, @ptrCast(&kernel), @sizeOf(linux.sockaddr.nl)));
+    while (true) {
+        const sent = linux.sendto(fd, w.buffer.ptr, w.end, 0, @ptrCast(&kernel), @sizeOf(linux.sockaddr.nl));
+        if (linux.errno(sent) == .INTR) continue;
+        try errors.check(sent);
+        break;
+    }
     var sender: linux.sockaddr.nl = undefined;
-    var len: linux.socklen_t = @sizeOf(linux.sockaddr.nl);
-    const n = linux.recvfrom(fd, response.ptr, response.len, linux.MSG.TRUNC, @ptrCast(&sender), &len);
-    try errors.check(n);
+    const n = while (true) {
+        var len: linux.socklen_t = @sizeOf(linux.sockaddr.nl);
+        const received = linux.recvfrom(fd, response.ptr, response.len, linux.MSG.TRUNC, @ptrCast(&sender), &len);
+        if (linux.errno(received) == .INTR) continue;
+        try errors.check(received);
+        break received;
+    };
     if (n > response.len or n < @sizeOf(Header) or sender.pid != 0) return error.InvalidNetlinkReply;
     const msg = std.mem.bytesToValue(Header, response[0..@sizeOf(Header)]);
     if (msg.len < @sizeOf(Header) or msg.len > n or msg.seq != 1) return error.InvalidNetlinkReply;
@@ -66,7 +75,7 @@ fn request(w: *std.Io.Writer, response: []u8) ![]const u8 {
     return payload;
 }
 
-pub fn createLink(ns_fd: i32, netkit: bool) !void {
+pub fn createLink(io: std.Io, ns_fd: i32, netkit: bool) !void {
     var buf: [512]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     const hdr: Header = .{
@@ -98,7 +107,18 @@ pub fn createLink(ns_fd: i32, netkit: bool) !void {
     try finish(&w, data);
     try finish(&w, link);
     var ack: [1024]u8 = undefined;
-    _ = try request(&w, &ack);
+    // After SIGKILL the old netns may still own the name. Keep EXCL and
+    // allow up to 50 ms of backoff; never delete a link we did not create.
+    var retries: usize = 0;
+    while (true) {
+        _ = request(&w, &ack) catch |err| {
+            if (err != error.EEXIST or retries == 5) return err;
+            retries += 1;
+            try std.Io.sleep(io, .fromMilliseconds(10), .boot);
+            continue;
+        };
+        return;
+    }
 }
 
 // Socket lookup helpers take a network namespace ID relative to the host, not a cookie.

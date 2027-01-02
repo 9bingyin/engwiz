@@ -24,6 +24,12 @@ const Address = struct {
         return .{ .ip = .{ .bytes = bytes ++ @as([12]u8, @splat(0)) }, .version = 4, .port = port };
     }
 
+    fn fromStorage(addr: *const linux.sockaddr.storage, len: linux.socklen_t) !Address {
+        const bytes = std.mem.asBytes(addr);
+        if (len > bytes.len) return error.InvalidAddress;
+        return parse(bytes[0..len]);
+    }
+
     fn parse(bytes: []const u8) !Address {
         if (bytes.len == @sizeOf(linux.sockaddr.in)) {
             const addr = std.mem.bytesToValue(linux.sockaddr.in, bytes);
@@ -48,7 +54,7 @@ fn socketAddress(fd: i32, comptime get: anytype) !Address {
     var addr: linux.sockaddr.storage = undefined;
     var len: linux.socklen_t = @sizeOf(@TypeOf(addr));
     try errors.check(get(fd, @ptrCast(&addr), &len));
-    return Address.parse(std.mem.asBytes(&addr)[0..len]);
+    return Address.fromStorage(&addr, len);
 }
 
 pub fn tcpFlow(fd: i32) !abi.Flow {
@@ -96,7 +102,7 @@ pub fn receive(fd: i32, buffer: []u8) !struct { flow: abi.Flow, data: []u8 } {
     const n = linux.recvmsg(fd, &msg, linux.MSG.DONTWAIT);
     try errors.check(n);
     if (msg.flags & (linux.MSG.TRUNC | linux.MSG.CTRUNC) != 0) return error.TruncatedDatagram;
-    const peer = try Address.parse(std.mem.asBytes(&src)[0..msg.namelen]);
+    const peer = try Address.fromStorage(&src, msg.namelen);
     const dst = try originalDestination(control[0..msg.controllen]);
     return .{ .flow = try makeFlow(peer, dst, linux.IPPROTO.UDP), .data = buffer[0..n] };
 }
@@ -261,6 +267,11 @@ test "UDP destination skips unrelated aligned cmsgs and ignores invalid or trunc
     msg.level = linux.SOL.SOCKET;
     @memcpy(data[next..][0..header], std.mem.asBytes(&msg));
     try t.expect(destinationIp(&data, 0) == null);
+}
+
+test "reject a socket address longer than its storage" {
+    const addr: linux.sockaddr.storage = undefined;
+    try std.testing.expectError(error.InvalidAddress, Address.fromStorage(&addr, @sizeOf(@TypeOf(addr)) + 1));
 }
 
 test "mapped peer and IPv4 original destination preserve ABI bytes and ports" {

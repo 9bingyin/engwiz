@@ -1,6 +1,6 @@
 # Known Issues and Protocol Edge Cases
 
-This document tracks verified RFC edge cases and deliberate protocol trade-offs in Engwiz.
+This document tracks known limitations, RFC edge cases and deliberate protocol trade-offs in Engwiz.
 
 ## Potential Issues
 
@@ -25,6 +25,13 @@ This document tracks verified RFC edge cases and deliberate protocol trade-offs 
 - **Location**: `src/sniff/sniff.zig`, `src/sniff/sniff_test.zig`
 - **Behavior**: RFC 9110 Section 7.2 defines `Host = uri-host [ ":" port ]` using RFC 3986 `port = *DIGIT`, where an empty port (such as `Host: example.com:`, `Host: [::1]:`, or `GET http://example.com:/ HTTP/1.1`) defaults to port 80. `host()` currently requires at least one digit after `:` and classifies empty-port forms as `.not_applicable`.
 - **Impact**: Very low; mainstream HTTP clients strip trailing empty port separators before sending requests.
+
+### 4. Idle TCP Connections After Return Path Eviction
+
+- **Location**: `src/bpf/gateway.bpf.c` (`engwiz_paths`, `host_ingress`)
+- **Behavior**: If the 65,536-entry `engwiz_paths` LRU evicts an idle TCP flow, `host_ingress` drops packets from the proxy to the client, including server pushes and TCP keepalive probes. The cached route distinguishes local from forwarded traffic, but it lacks the original MAC addresses, the Ethernet flag and, for local traffic, the actual interface index.
+- **Impact**: Retransmissions can time out if the client stays silent. A packet from the client can restore the path while the peer socket still exists, even if `engwiz_routes` also evicted the flow.
+- **Trade-off**: A snapshot taken at accept time can go stale if the client's MAC address or interface changes. A separate map would need to track path changes, tuple reuse and session teardown. Engwiz drops packets rather than guessing the return path.
 
 ## Deliberate Protocol Trade-offs
 

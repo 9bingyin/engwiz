@@ -33,14 +33,30 @@ shutdown_test() {
         case "$line" in *'TCX active'*) break ;; esac
     done
     kill "-$2" "$pid"
-    wait "$pid"
+    status=0
+    wait "$pid" || status=$?
     exec 3<&-
+    if [ "$2" = KILL ]; then
+        [ "$status" = 137 ]
+        return
+    fi
+    [ "$status" = 0 ]
     clean
 }
 
 # LAN-only startup must not require a cgroup mount, even with a process rule.
 mkfifo /ready
 echo '{"gateway":{"lan":["lan"]},"route":{"rules":["PROCESS-NAME,foo,direct","MATCH,block"]}}' > /lan.json
+# Never take over an unrelated link, even after retrying a name collision.
+ip link add engwiz-host type dummy
+idx=$(cat /sys/class/net/engwiz-host/ifindex)
+if engwiz /lan.json > /collision 2>&1; then exit 1; fi
+grep -q EEXIST /collision
+[ "$(cat /sys/class/net/engwiz-host/ifindex)" = "$idx" ]
+ip link del engwiz-host
+
+# Restart immediately, without waiting for the killed process's netns to disappear.
+shutdown_test /lan.json KILL
 shutdown_test /lan.json INT
 
 mount -t cgroup2 cgroup2 /sys/fs/cgroup
