@@ -22,7 +22,13 @@ async def tcp(reader, writer):
     try:
         first = await reader.read(65536)
         if first:
-            writer.write(peer(writer.get_extra_info("peername"), writer.get_extra_info("sockname")[1]) + first)
+            writer.write(
+                peer(
+                    writer.get_extra_info("peername"),
+                    writer.get_extra_info("sockname")[1],
+                )
+                + first
+            )
             while chunk := await reader.read(65536):
                 writer.write(chunk)
                 await writer.drain()
@@ -33,7 +39,9 @@ async def tcp(reader, writer):
 async def banner(reader, writer):
     """Server-speaks-first protocol (FTP/SSH style) for sniff timeout verification."""
     try:
-        line = b"220 " + peer(writer.get_extra_info("peername"), writer.get_extra_info("sockname")[1])
+        line = b"220 " + peer(
+            writer.get_extra_info("peername"), writer.get_extra_info("sockname")[1]
+        )
         writer.write(line)
         await writer.drain()
         while chunk := await reader.read(65536):
@@ -47,7 +55,9 @@ async def halfclose(reader, writer):
     """Wait for client EOF (FIN) before sending a 128 KiB reply (RFC 9293 half-close)."""
     try:
         body = await reader.read()
-        head = peer(writer.get_extra_info("peername"), writer.get_extra_info("sockname")[1])
+        head = peer(
+            writer.get_extra_info("peername"), writer.get_extra_info("sockname")[1]
+        )
         writer.write(head + body + b"Z" * (128 * 1024))
         await writer.drain()
         if writer.can_write_eof():
@@ -101,7 +111,9 @@ async def stream_http(reader, writer):
 
         if target.path.startswith("/ws"):
             key = headers["sec-websocket-key"]
-            accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+            accept = base64.b64encode(
+                hashlib.sha1((key + WS_GUID).encode()).digest()
+            ).decode()
             writer.write(
                 f"HTTP/1.1 101 Switching Protocols\r\n"
                 f"Upgrade: websocket\r\n"
@@ -151,7 +163,9 @@ async def stream_http(reader, writer):
                         while not Path(f"/run/sse-{gate}").exists():
                             await asyncio.sleep(0.02)
                     writer.write(f"event: resumed\ndata: {gate}\n\n".encode())
-                writer.write(f": keepalive {i}\n\nid: {i}\nevent: tick\ndata: {ip}|{i}\n\n".encode())
+                writer.write(
+                    f": keepalive {i}\n\nid: {i}\nevent: tick\ndata: {ip}|{i}\n\n".encode()
+                )
                 await writer.drain()
                 await asyncio.sleep(interval)
             writer.write(f"event: done\ndata: {ip}|end\n\n".encode())
@@ -188,7 +202,10 @@ async def mail(reader, writer, tls, port, ip):
         await command(b"MAIL FROM:<a@test>", b"250 OK")
         await command(b"RCPT TO:<b@test>", b"250 OK")
         await command(b"DATA", b"354 Send message")
-        assert await reader.readuntil(b"\r\n.\r\n") == b"Subject: test\r\n\r\n..body\r\n.\r\n"
+        assert (
+            await reader.readuntil(b"\r\n.\r\n")
+            == b"Subject: test\r\n\r\n..body\r\n.\r\n"
+        )
         writer.write(b"250 Queued\r\n")
         await command(b"QUIT", b"221 Bye")
     elif port in (110, 995):
@@ -203,10 +220,14 @@ async def mail(reader, writer, tls, port, ip):
     else:
         writer.write(b"* OK " + ip + b"\r\n")
         if port == 143:
-            await command(b"a CAPABILITY", b"* CAPABILITY IMAP4rev1 STARTTLS\r\na OK capability")
+            await command(
+                b"a CAPABILITY", b"* CAPABILITY IMAP4rev1 STARTTLS\r\na OK capability"
+            )
             await command(b"b STARTTLS", b"b OK Ready")
             await writer.start_tls(tls)
-        await command(b"c LOGIN test test", b"c OK [CAPABILITY IMAP4rev1 IDLE] logged in")
+        await command(
+            b"c LOGIN test test", b"c OK [CAPABILITY IMAP4rev1 IDLE] logged in"
+        )
         await command(b"d SELECT INBOX", b"* 0 EXISTS\r\nd OK selected")
         tag, cmd = (await reader.readline()).split()
         assert cmd == b"IDLE" and tag in (b"e", b"keep", b"drop")
@@ -228,8 +249,13 @@ async def ftps(reader, writer, tls, ip):
     assert await reader.readline() == b"AUTH TLS\r\n"
     writer.write(b"234 Ready\r\n")
     await writer.start_tls(tls)
-    for command, reply in ((b"USER test", b"331 Password"), (b"PASS test", b"230 OK"),
-                           (b"PBSZ 0", b"200 OK"), (b"PROT P", b"200 OK"), (b"TYPE I", b"200 Binary")):
+    for command, reply in (
+        (b"USER test", b"331 Password"),
+        (b"PASS test", b"230 OK"),
+        (b"PBSZ 0", b"200 OK"),
+        (b"PROT P", b"200 OK"),
+        (b"TYPE I", b"200 Binary"),
+    ):
         assert await reader.readline() == command + b"\r\n"
         writer.write(reply + b"\r\n")
     assert await reader.readline() == b"EPSV\r\n"
@@ -238,14 +264,20 @@ async def ftps(reader, writer, tls, ip):
     def data_channel(_, data):
         connected.set_result(data)
 
-    async with await asyncio.start_server(data_channel, writer.get_extra_info("sockname")[0], 0, ssl=tls) as passive:
+    async with await asyncio.start_server(
+        data_channel, writer.get_extra_info("sockname")[0], 0, ssl=tls
+    ) as passive:
         port = passive.sockets[0].getsockname()[1]
         writer.write(f"229 Entering Extended Passive Mode (|||{port}|)\r\n".encode())
         assert await reader.readline() == b"RETR file.bin\r\n"
         writer.write(b"150 Opening data connection\r\n")
         data = await connected
         try:
-            data.write(data.get_extra_info("peername")[0].encode() + b"\n" + bytes(range(256)) * 256)
+            data.write(
+                data.get_extra_info("peername")[0].encode()
+                + b"\n"
+                + bytes(range(256)) * 256
+            )
             await data.drain()
         finally:
             data.close()
@@ -269,7 +301,12 @@ async def postgres(reader, writer, tls, ip):
     assert await reader.readexactly(len(query)) == query
     column = b"\0\1inet_client_addr\0" + struct.pack("!IhIhih", 0, 0, 869, -1, -1, 0)
     row = b"\0\1" + struct.pack("!I", len(ip)) + ip
-    writer.write(message(b"T", column) + message(b"D", row) + message(b"C", b"SELECT 1\0") + ready)
+    writer.write(
+        message(b"T", column)
+        + message(b"D", row)
+        + message(b"C", b"SELECT 1\0")
+        + ready
+    )
 
 
 async def mysql(reader, writer, tls, ip):
@@ -278,9 +315,14 @@ async def mysql(reader, writer, tls, ip):
 
     # CLIENT_PROTOCOL_41 | CLIENT_SSL | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH
     caps = 0x88A00
-    hello = (b"\x0a8.0.36\0" + struct.pack("<I", 1) + b"abcdefgh\0"
-             + struct.pack("<HBHHB", caps & 65535, 45, 2, caps >> 16, 21)
-             + bytes(10) + b"ijklmnopqrst\0mysql_native_password\0")
+    hello = (
+        b"\x0a8.0.36\0"
+        + struct.pack("<I", 1)
+        + b"abcdefgh\0"
+        + struct.pack("<HBHHB", caps & 65535, 45, 2, caps >> 16, 21)
+        + bytes(10)
+        + b"ijklmnopqrst\0mysql_native_password\0"
+    )
     writer.write(packet(0, hello))
     request = struct.pack("<IIB23x", caps, 1 << 24, 45)
     assert await reader.readexactly(36) == packet(1, request)
@@ -311,23 +353,43 @@ async def application(reader, writer, tls):
                     if not exc.partial and ip in (b"127.0.0.1", b"::1"):
                         return  # Local nc -z readiness check.
                     raise
-                assert request.startswith(b"CONNECT ") and request.endswith(b":443 HTTP/1.1\r\nHost: tunnel.test\r\n\r\n")
+                assert request.startswith(b"CONNECT ") and request.endswith(
+                    b":443 HTTP/1.1\r\nHost: tunnel.test\r\n\r\n"
+                )
                 writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 await writer.start_tls(tls)
-                assert await reader.readuntil(b"\r\n\r\n") == b"GET / HTTP/1.1\r\nHost: inner.cdn.test\r\n\r\n"
-                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(ip) + ip)
+                assert (
+                    await reader.readuntil(b"\r\n\r\n")
+                    == b"GET / HTTP/1.1\r\nHost: inner.cdn.test\r\n\r\n"
+                )
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(ip) + ip
+                )
             elif port in (6379, 6380):
-                pipeline = (b"*1\r\n$4\r\nPING\r\n*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$3\r\na\0b\r\n"
-                            b"*2\r\n$3\r\nGET\r\n$1\r\nk\r\n*2\r\n$3\r\nGET\r\n$4\r\npeer\r\n")
+                pipeline = (
+                    b"*1\r\n$4\r\nPING\r\n*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$3\r\na\0b\r\n"
+                    b"*2\r\n$3\r\nGET\r\n$1\r\nk\r\n*2\r\n$3\r\nGET\r\n$4\r\npeer\r\n"
+                )
                 assert await reader.readexactly(len(pipeline)) == pipeline
-                writer.write(b"+PONG\r\n+OK\r\n$3\r\na\0b\r\n$%d\r\n" % len(ip) + ip + b"\r\n")
+                writer.write(
+                    b"+PONG\r\n+OK\r\n$3\r\na\0b\r\n$%d\r\n" % len(ip) + ip + b"\r\n"
+                )
             elif port == 853:
                 for _ in range(3):
                     size = int.from_bytes(await reader.readexactly(2), "big")
                     query = await reader.readexactly(size)
-                    assert query[2:] == b"\1\0\0\1" + bytes(6) + b"\3who\4test\0\0\x10\0\1"
-                    reply = (query[:2] + b"\x81\x80\0\1\0\1" + bytes(4) + query[12:]
-                             + b"\xc0\x0c\0\x10\0\1" + struct.pack("!IHB", 60, len(ip) + 1, len(ip)) + ip)
+                    assert (
+                        query[2:] == b"\1\0\0\1" + bytes(6) + b"\3who\4test\0\0\x10\0\1"
+                    )
+                    reply = (
+                        query[:2]
+                        + b"\x81\x80\0\1\0\1"
+                        + bytes(4)
+                        + query[12:]
+                        + b"\xc0\x0c\0\x10\0\1"
+                        + struct.pack("!IHB", 60, len(ip) + 1, len(ip))
+                        + ip
+                    )
                     writer.write(len(reply).to_bytes(2, "big") + reply)
             else:
                 await mail(reader, writer, tls, port, ip)
@@ -342,25 +404,49 @@ async def main():
     for port in range(8000, 8007):
         for host in ("0.0.0.0", "::"):
             listeners.append(await asyncio.start_server(tcp, host, port, backlog=1024))
-            sock = socket.socket(socket.AF_INET6 if host == "::" else socket.AF_INET, socket.SOCK_DGRAM)
+            sock = socket.socket(
+                socket.AF_INET6 if host == "::" else socket.AF_INET, socket.SOCK_DGRAM
+            )
             if host == "::":
                 sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             sock.bind((host, port))
             await loop.create_datagram_endpoint(UDP, sock=sock)
     for port, handler in ((8007, banner), (8008, halfclose), (8009, stream_http)):
         for host in ("0.0.0.0", "::"):
-            listeners.append(await asyncio.start_server(handler, host, port, backlog=128))
+            listeners.append(
+                await asyncio.start_server(handler, host, port, backlog=128)
+            )
     if Path("/run/ca.pem").exists() and Path("/run/key.pem").exists():
         tls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls_ctx.load_cert_chain("/run/ca.pem", "/run/key.pem")
         for host in ("0.0.0.0", "::"):
-            listeners.append(await asyncio.start_server(stream_http, host, 8444, ssl=tls_ctx, backlog=128))
+            listeners.append(
+                await asyncio.start_server(
+                    stream_http, host, 8444, ssl=tls_ctx, backlog=128
+                )
+            )
         if "--apps" in sys.argv:
-            for port in (21, 110, 143, 465, 587, 853, 993, 995, 3306, 5432, 6379, 6380, 8080):
+            for port in (
+                21,
+                110,
+                143,
+                465,
+                587,
+                853,
+                993,
+                995,
+                3306,
+                5432,
+                6379,
+                6380,
+                8080,
+            ):
                 context = tls_ctx if port in (465, 853, 993, 995, 6380) else None
-                listeners.append(await asyncio.start_server(
-                    lambda r, w: application(r, w, tls_ctx), None, port, ssl=context
-                ))
+                listeners.append(
+                    await asyncio.start_server(
+                        lambda r, w: application(r, w, tls_ctx), None, port, ssl=context
+                    )
+                )
     await asyncio.Future()
 
 

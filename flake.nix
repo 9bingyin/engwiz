@@ -64,7 +64,10 @@
             projectRootFile = "flake.nix";
             settings.global.excludes = [ "zig-pkg/**" ];
             programs = {
+              clang-format.enable = true;
               nixfmt.enable = true;
+              ruff-format.enable = true;
+              shfmt.enable = true;
               zig.enable = true;
             };
           };

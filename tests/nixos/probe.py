@@ -93,7 +93,9 @@ def split_hello(record, host):
     # Split the handshake header and the SNI between records, then split record headers on TCP.
     hello = record[5:]
     cut = hello.index(host.encode()) + 2
-    records = b"".join(b"\x16\x03\x01" + vector(x) for x in (hello[:3], hello[3:cut], hello[cut:]))
+    records = b"".join(
+        b"\x16\x03\x01" + vector(x) for x in (hello[:3], hello[3:cut], hello[cut:])
+    )
     return [records[:2], records[2:9], records[9 : cut + 15], records[cut + 15 :]]
 
 
@@ -106,10 +108,15 @@ def https(address):
     with socket.create_connection((address, 8443), timeout=6) as sock:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         # Drop the first segment on an established connection. TCP must recover without redialing.
-        subprocess.run(["tc", "qdisc", "replace", "dev", "eth1", "root", "netem", "loss", "100%"], check=True)
+        subprocess.run(
+            ["tc", "qdisc", "replace", "dev", "eth1", "root", "netem", "loss", "100%"],
+            check=True,
+        )
         try:
             sock.sendall(parts[0])
-            stats = subprocess.check_output(["tc", "-s", "qdisc", "show", "dev", "eth1"])
+            stats = subprocess.check_output(
+                ["tc", "-s", "qdisc", "show", "dev", "eth1"]
+            )
             assert re.search(rb"dropped [1-9]", stats), stats
         finally:
             subprocess.run(["tc", "qdisc", "del", "dev", "eth1", "root"], check=True)
@@ -142,7 +149,13 @@ def dtls(name):
     body = b"\xfe\xfd" + bytes(32) + b"\0\0\0\x02\xc0\x2f\x01\0" + vector(sni)
     parts = []
     for i, (offset, data) in enumerate(((32, body[32:]), (0, body[:32]))):
-        hello = b"\x01" + len(body).to_bytes(3) + b"\0\1" + offset.to_bytes(3) + vector(data, 3)
+        hello = (
+            b"\x01"
+            + len(body).to_bytes(3)
+            + b"\0\1"
+            + offset.to_bytes(3)
+            + vector(data, 3)
+        )
         parts.append(b"\x16\xfe\xfd" + bytes(7) + bytes([i]) + vector(hello))
     return parts
 
@@ -152,7 +165,9 @@ def packets(kind, host):
         return [f"GET / HTTP/1.1\r\nHost: {host}\r\n\r\n".encode()]
     if kind in ("tls", "split"):
         out = ssl.MemoryBIO()
-        client = ssl.create_default_context().wrap_bio(ssl.MemoryBIO(), out, server_hostname=host)
+        client = ssl.create_default_context().wrap_bio(
+            ssl.MemoryBIO(), out, server_hostname=host
+        )
         hello = client_hello(client, out)
         return split_hello(hello, host) if kind == "split" else [hello]
     if kind == "dtls":
@@ -177,7 +192,9 @@ def check(address, port, transport, expected, kind="plain", host="example.test")
     chunks = packets(kind, host)
     family = socket.AF_INET6 if ":" in address else socket.AF_INET
     tcp = transport == "tcp"
-    with socket.socket(family, socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as sock:
+    with socket.socket(
+        family, socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM
+    ) as sock:
         timed = kind in ("partial", "malformed")
         sock.settimeout(3 if timed else 1.5 if expected == "block" else 6)
         if tcp:
@@ -288,7 +305,9 @@ def fin_rst_client(address, port, expected):
                     assert peer == expected.encode() + b"\n", (peer, expected)
                     assert f.read(len(msg)) == msg
                 if rst:
-                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    sock.setsockopt(
+                        socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                    )
 
 
 def leak_watch(iface, forbidden_ips, port, stop_file, out_file):
@@ -322,7 +341,9 @@ def leak_watch(iface, forbidden_ips, port, stop_file, out_file):
                     if dport == 8000:
                         controls.add(src)
                     if dport == port:
-                        leaks.append(f"v4:{ipaddress.IPv4Address(src)}->{dport} flags=0x{frame[14 + ihl + 13]:02x}")
+                        leaks.append(
+                            f"v4:{ipaddress.IPv4Address(src)}->{dport} flags=0x{frame[14 + ihl + 13]:02x}"
+                        )
             elif eth_type == 0x86DD and len(frame) >= 74:
                 proto = frame[20]
                 src = frame[22:38]
@@ -331,7 +352,9 @@ def leak_watch(iface, forbidden_ips, port, stop_file, out_file):
                     if dport == 8000:
                         controls.add(src)
                     if dport == port:
-                        leaks.append(f"v6:{ipaddress.IPv6Address(src)}->{dport} flags=0x{frame[67]:02x}")
+                        leaks.append(
+                            f"v6:{ipaddress.IPv6Address(src)}->{dport} flags=0x{frame[67]:02x}"
+                        )
         assert controls == forbidden, (controls, forbidden)
         # Linux SOL_PACKET / PACKET_STATISTICS (struct tpacket_stats).
         _, drops = struct.unpack("II", raw.getsockopt(263, 6, 8))
@@ -366,12 +389,24 @@ def strict_socks_server(port, ready_file, result_file):
                         atyp = req_head[3]
                         if atyp == 1:
                             req_addr = read_exact(f, 6)
-                            assert req_addr == bytes(6), f"non-unspecified IPv4 ASSOCIATE: {req_addr.hex()}"
-                            udp_af, bind_ip, bnd = socket.AF_INET, "0.0.0.0", b"\x01\x00\x00\x00\x00"
+                            assert req_addr == bytes(6), (
+                                f"non-unspecified IPv4 ASSOCIATE: {req_addr.hex()}"
+                            )
+                            udp_af, bind_ip, bnd = (
+                                socket.AF_INET,
+                                "0.0.0.0",
+                                b"\x01\x00\x00\x00\x00",
+                            )
                         elif atyp == 4:
                             req_addr = read_exact(f, 18)
-                            assert req_addr == bytes(18), f"non-unspecified IPv6 ASSOCIATE: {req_addr.hex()}"
-                            udp_af, bind_ip, bnd = socket.AF_INET6, "::", b"\x04" + bytes(16)
+                            assert req_addr == bytes(18), (
+                                f"non-unspecified IPv6 ASSOCIATE: {req_addr.hex()}"
+                            )
+                            udp_af, bind_ip, bnd = (
+                                socket.AF_INET6,
+                                "::",
+                                b"\x04" + bytes(16),
+                            )
                         else:
                             raise AssertionError(f"unexpected ASSOCIATE atyp: {atyp}")
                     with socket.socket(udp_af, socket.SOCK_DGRAM) as relay:
@@ -387,7 +422,9 @@ def strict_socks_server(port, ready_file, result_file):
                         assoc_count += 1
                         if assoc_count == 1:
                             # Inject a fragmented UDP reply (FRAG=1) that Engwiz MUST discard, then the valid reply.
-                            relay.sendto(b"\x00\x00\x01" + hdr[3:] + b"FRAG_MUST_DROP", src)
+                            relay.sendto(
+                                b"\x00\x00\x01" + hdr[3:] + b"FRAG_MUST_DROP", src
+                            )
                             relay.sendto(hdr + b"STRICT_1:" + body, src)
                             time.sleep(0.1)
                             # Closing TCP control connection must terminate this UDP association.
@@ -416,7 +453,7 @@ def strict_socks_client(address, port):
 
 def udp_mapping(address, expected):
     family = socket.AF_INET6 if ":" in address else socket.AF_INET
-    data, = packets("stun", "")
+    (data,) = packets("stun", "")
     with socket.socket(family, socket.SOCK_DGRAM) as sock:
         sock.settimeout(6)
         for port in (8000, 8001):
@@ -439,7 +476,9 @@ def udp_reload_client(address, port, stages, sync_dir):
                 (sync / f"done-{idx - 1}").touch()
                 deadline = time.monotonic() + 15
                 while not (sync / f"go-{idx}").exists():
-                    assert time.monotonic() < deadline, f"timed out waiting for reload stage {idx}"
+                    assert time.monotonic() < deadline, (
+                        f"timed out waiting for reload stage {idx}"
+                    )
                     time.sleep(0.02)
             msg = f"reload-udp-{idx}".encode()
             want = exp.encode() + b"\n" + msg
@@ -463,7 +502,9 @@ def tcp_reorder_client(address, port, expected, sync_dir):
             (sync / "ready").touch()
             deadline = time.monotonic() + 15
             while not (sync / "go").exists():
-                assert time.monotonic() < deadline, "timed out waiting for reorder reload"
+                assert time.monotonic() < deadline, (
+                    "timed out waiting for reorder reload"
+                )
                 time.sleep(0.02)
             sock.sendall(b"after-reorder\n")
             assert f.readline() == b"after-reorder\n"
@@ -532,15 +573,25 @@ def ws_check(scheme, address, port, host, expected, sync_dir="", reload_mode="ke
                 (sync / "ready").touch()
                 deadline = time.monotonic() + 20
                 while not (sync / "go").exists():
-                    assert time.monotonic() < deadline, "timed out waiting for ws reload signal"
+                    assert time.monotonic() < deadline, (
+                        "timed out waiting for ws reload signal"
+                    )
                     time.sleep(0.02)
                 if reload_mode == "drop":
                     sock.settimeout(4)
                     try:
                         ws_send_masked(sock, 0x01, b"after-route-change")
                         frame = ws_recv_frame(f)
-                        raise AssertionError(f"WS should have closed after route change, got {frame!r}")
-                    except (EOFError, ConnectionResetError, BrokenPipeError, ssl.SSLEOFError, ssl.SSLZeroReturnError):
+                        raise AssertionError(
+                            f"WS should have closed after route change, got {frame!r}"
+                        )
+                    except (
+                        EOFError,
+                        ConnectionResetError,
+                        BrokenPipeError,
+                        ssl.SSLEOFError,
+                        ssl.SSLZeroReturnError,
+                    ):
                         (sync / "done").touch()
                         return
                 # Unchanged route: connection stays alive and keeps exchanging frames cleanly.
@@ -562,7 +613,17 @@ def ws_check(scheme, address, port, host, expected, sync_dir="", reload_mode="ke
                 assert op == 0x08
 
 
-def sse_check(scheme, address, port, host, expected, count, interval_ms, sync_dir="", reload_mode="keep"):
+def sse_check(
+    scheme,
+    address,
+    port,
+    host,
+    expected,
+    count,
+    interval_ms,
+    sync_dir="",
+    reload_mode="keep",
+):
     """Verify WHATWG SSE zero-buffering streaming, keepalive comments, and reload continuity/teardown."""
     count = int(count)
     interval_ms = int(interval_ms)
@@ -594,7 +655,12 @@ def sse_check(scheme, address, port, host, expected, count, interval_ms, sync_di
                 if sync_dir and reload_mode == "drop" and notified:
                     try:
                         raw = f.readline()
-                    except (ConnectionResetError, BrokenPipeError, ssl.SSLEOFError, ssl.SSLZeroReturnError):
+                    except (
+                        ConnectionResetError,
+                        BrokenPipeError,
+                        ssl.SSLEOFError,
+                        ssl.SSLZeroReturnError,
+                    ):
                         break
                 else:
                     raw = f.readline()
@@ -607,7 +673,12 @@ def sse_check(scheme, address, port, host, expected, count, interval_ms, sync_di
                 if kind == "comment":
                     comments += 1
                 elif kind == "resumed":
-                    assert notified and not resumed and value == reload_mode == "keep" and len(events) == 3
+                    assert (
+                        notified
+                        and not resumed
+                        and value == reload_mode == "keep"
+                        and len(events) == 3
+                    )
                     resumed = True
                     times.clear()
                 elif kind == "done":
@@ -622,13 +693,19 @@ def sse_check(scheme, address, port, host, expected, count, interval_ms, sync_di
                         (sync / "ready").touch()
                         deadline = time.monotonic() + 20
                         while not (sync / "go").exists():
-                            assert time.monotonic() < deadline, "timed out waiting for sse reload signal"
+                            assert time.monotonic() < deadline, (
+                                "timed out waiting for sse reload signal"
+                            )
                             time.sleep(0.02)
                         if reload_mode == "drop":
                             sock.settimeout(4)
 
             if sync_dir and reload_mode == "drop":
-                assert notified and not got_done and events == [0, 1, 2], (notified, events, got_done)
+                assert notified and not got_done and events == [0, 1, 2], (
+                    notified,
+                    events,
+                    got_done,
+                )
                 (Path(sync_dir) / "done").touch()
                 return
             assert got_done and events == list(range(count)), (events, got_done)
@@ -650,9 +727,16 @@ def build_modern_hello(kind, host):
         name_bytes = host.encode()
         sni_ext = b"\x00\x00" + vector(vector(b"\x00" + vector(name_bytes)))
     pq_groups = b"\x00\x0a" + vector(vector(b"\x4a\x4a\x11\xec\x00\x1d\x00\x17"))
-    sig_algs = b"\x00\x0d" + vector(vector(b"\x04\x03\x08\x04\x04\x01\x05\x03\x08\x05\x08\x06"))
+    sig_algs = b"\x00\x0d" + vector(
+        vector(b"\x04\x03\x08\x04\x04\x01\x05\x03\x08\x05\x08\x06")
+    )
     mlkem_share = b"\x00\x33" + vector(
-        vector(b"\x4a\x4a\x00\x01\x00\x11\xec" + vector(b"\x55" * 1216) + b"\x00\x1d" + vector(b"\x33" * 32))
+        vector(
+            b"\x4a\x4a\x00\x01\x00\x11\xec"
+            + vector(b"\x55" * 1216)
+            + b"\x00\x1d"
+            + vector(b"\x33" * 32)
+        )
     )
     if kind == "tg":
         # Mirrors TelegramMessenger/Telegram-iOS MtProtoKit MTTcpConnection.m Safari Fake-TLS structure.
@@ -662,23 +746,31 @@ def build_modern_hello(kind, host):
             + pq_groups
             + sig_algs
             + mlkem_share
-            + b"\x00\x2b" + vector(vector(b"\x6a\x6a\x03\x04\x03\x03", 1))
+            + b"\x00\x2b"
+            + vector(vector(b"\x6a\x6a\x03\x04\x03\x03", 1))
             + b"\x2a\x2a\x00\x01\x00"
-            + b"\x00\x15" + vector(bytes(64))
+            + b"\x00\x15"
+            + vector(bytes(64))
         )
         sid = vector(os.urandom(32), 1)
     elif kind == "ech":
         # RFC 9849 §5.1 ClientHelloOuter: 0xfe0d type=0 (outer), kdf=1, aead=1, config_id=0x42, enc=32B, payload=256B.
-        ech_body = b"\x00\x00\x01\x00\x01\x42" + vector(os.urandom(32)) + vector(os.urandom(256))
+        ech_body = (
+            b"\x00\x00\x01\x00\x01\x42"
+            + vector(os.urandom(32))
+            + vector(os.urandom(256))
+        )
         ech_ext = b"\xfe\x0d" + vector(ech_body)
         exts = (
             sni_ext
             + pq_groups
             + sig_algs
             + mlkem_share
-            + b"\x00\x2b" + vector(vector(b"\x03\x04", 1))
+            + b"\x00\x2b"
+            + vector(vector(b"\x03\x04", 1))
             + ech_ext
-            + b"\x00\x15" + vector(bytes(64))
+            + b"\x00\x15"
+            + vector(bytes(64))
         )
         sid = vector(os.urandom(32), 1)
     else:
@@ -686,8 +778,10 @@ def build_modern_hello(kind, host):
             sni_ext
             + pq_groups
             + sig_algs
-            + b"\x00\x33" + vector(vector(b"\x00\x1d" + vector(b"\x33" * 32)))
-            + b"\x00\x2b" + vector(vector(b"\x03\x04", 1))
+            + b"\x00\x33"
+            + vector(vector(b"\x00\x1d" + vector(b"\x33" * 32)))
+            + b"\x00\x2b"
+            + vector(vector(b"\x03\x04", 1))
         )
         sid = b"\x00"
     suites = vector(b"\x1a\x1a\x13\x02\x13\x01\x13\x03\xc0\x2c\xc0\x2f")
@@ -698,6 +792,7 @@ def build_modern_hello(kind, host):
 
 def record_socks_server(port, ready_file):
     """Minimal SOCKS5 CONNECT server that echoes the exact received ATYP target, then echoes all bytes."""
+
     def handle(conn):
         with conn:
             conn.settimeout(10)
@@ -721,7 +816,7 @@ def record_socks_server(port, ready_file):
                     elif atyp == 3:
                         n = read_exact(f, 1)[0]
                         raw = read_exact(f, n + 2)
-                        target = f"domain:{raw[:n].decode()}:{struct.unpack('!H', raw[n:n+2])[0]}"
+                        target = f"domain:{raw[:n].decode()}:{struct.unpack('!H', raw[n : n + 2])[0]}"
                     else:
                         return
                     conn.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
@@ -765,12 +860,19 @@ def sni_probe(kind, address, port, host, expected_target):
             if expected_target == "block":
                 assert not got_target, (kind, got_target)
                 return
-            assert got_target == expected_target.encode() + b"\n", (kind, host, got_target, expected_target)
+            assert got_target == expected_target.encode() + b"\n", (
+                kind,
+                host,
+                got_target,
+                expected_target,
+            )
             echoed = f.read(len(payload))
             assert echoed == payload, (kind, len(echoed), len(payload))
     if kind == "apns-bin":
         # Verify sniffing.skip did NOT stall for the 1500ms sniff timeout.
-        assert time.monotonic() - t0 < 0.8, f"APNs skip stalled for {time.monotonic() - t0:.2f}s"
+        assert time.monotonic() - t0 < 0.8, (
+            f"APNs skip stalled for {time.monotonic() - t0:.2f}s"
+        )
 
 
 SERVER_FIRST = {"smtp": 587, "imap": 143, "pop3": 110, "ftps": 21, "mysql": 3306}
@@ -782,10 +884,23 @@ def ssh_check(address, peer):
     payload = bytes(range(256)) * 1024
     start = time.monotonic()
     with subprocess.Popen(
-        ["ssh", "-F", "/dev/null", "-i", "/run/app-key", "-oBatchMode=yes", "-oIdentitiesOnly=yes",
-         "-oHostKeyAlias=origin", "-oUserKnownHostsFile=/run/app-hosts", "-oStrictHostKeyChecking=yes",
-         "-oHostKeyAlgorithms=ssh-ed25519", f"root@{address}", 'echo "$SSH_CONNECTION"; cat'],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        [
+            "ssh",
+            "-F",
+            "/dev/null",
+            "-i",
+            "/run/app-key",
+            "-oBatchMode=yes",
+            "-oIdentitiesOnly=yes",
+            "-oHostKeyAlias=origin",
+            "-oUserKnownHostsFile=/run/app-hosts",
+            "-oStrictHostKeyChecking=yes",
+            "-oHostKeyAlgorithms=ssh-ed25519",
+            f"root@{address}",
+            'echo "$SSH_CONNECTION"; cat',
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
     ) as ssh:
         # Cover both the blocking greeting and the full-duplex transfer.
         timer = threading.Timer(10, ssh.kill)
@@ -810,24 +925,52 @@ def http_frames(kind, address, host, peer):
     }[kind]
     ip = f"[{address}]" if ":" in address else address
     result = subprocess.run(
-        ["curl", "-fsS", option, "--max-time", "10", "--cacert", CA, "--resolve", f"{host}:{port}:{ip}",
-         "--write-out", "%{stderr}%{http_version} %{response_code} %header{x-peer}:%header{x-alpn} %{time_starttransfer}",
-         f"{scheme}://{host}:{port}/"],
-        capture_output=True, check=False,
+        [
+            "curl",
+            "-fsS",
+            option,
+            "--max-time",
+            "10",
+            "--cacert",
+            CA,
+            "--resolve",
+            f"{host}:{port}:{ip}",
+            "--write-out",
+            "%{stderr}%{http_version} %{response_code} %header{x-peer}:%header{x-alpn} %{time_starttransfer}",
+            f"{scheme}://{host}:{port}/",
+        ],
+        capture_output=True,
+        check=False,
     )
-    assert result.returncode == 0 and result.stdout == b"engwiz-frames", (kind, result.stderr, result.stdout)
+    assert result.returncode == 0 and result.stdout == b"engwiz-frames", (
+        kind,
+        result.stderr,
+        result.stdout,
+    )
     status, elapsed = result.stderr.rsplit(b" ", 1)
     alpn = b"" if kind == "h2c" else kind.encode()
-    assert status == version.encode() + b" 200 " + peer + b":" + alpn, (kind, status, peer)
+    assert status == version.encode() + b" 200 " + peer + b":" + alpn, (
+        kind,
+        status,
+        peer,
+    )
     return float(elapsed)
 
 
 def app_protocol(kind, address, host, peer, gate):
-    port = {**SERVER_FIRST, **IMPLICIT, "postgres": 5432, "connect": 8080, "redis": 6379}[kind]
+    port = {
+        **SERVER_FIRST,
+        **IMPLICIT,
+        "postgres": 5432,
+        "connect": 8080,
+        "redis": 6379,
+    }[kind]
     tls = ssl.create_default_context(cafile=CA)
     with ExitStack() as stack:
         start = time.monotonic()
-        sock = stack.enter_context(socket.create_connection((address, port), timeout=15))
+        sock = stack.enter_context(
+            socket.create_connection((address, port), timeout=15)
+        )
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         f = stack.enter_context(sock.makefile("rb"))
         first = None
@@ -859,7 +1002,9 @@ def app_protocol(kind, address, host, peer, gate):
                 command(b"STARTTLS", b"220 Ready")
                 upgrade()
             command(b"EHLO client.test", b"250-mail.test\r\n250 AUTH PLAIN")
-            command(b"AUTH PLAIN " + base64.b64encode(b"\0test\0test"), b"235 Authenticated")
+            command(
+                b"AUTH PLAIN " + base64.b64encode(b"\0test\0test"), b"235 Authenticated"
+            )
             command(b"MAIL FROM:<a@test>", b"250 OK")
             command(b"RCPT TO:<b@test>", b"250 OK")
             command(b"DATA", b"354 Send message")
@@ -877,7 +1022,10 @@ def app_protocol(kind, address, host, peer, gate):
         elif kind in ("imap", "imaps"):
             exchange(None, b"* OK " + peer + b"\r\n")
             if kind == "imap":
-                command(b"a CAPABILITY", b"* CAPABILITY IMAP4rev1 STARTTLS\r\na OK capability")
+                command(
+                    b"a CAPABILITY",
+                    b"* CAPABILITY IMAP4rev1 STARTTLS\r\na OK capability",
+                )
                 command(b"b STARTTLS", b"b OK Ready")
                 upgrade()
             command(b"c LOGIN test test", b"c OK [CAPABILITY IMAP4rev1 IDLE] logged in")
@@ -906,11 +1054,17 @@ def app_protocol(kind, address, host, peer, gate):
             command(b"PROT P", b"200 OK")
             command(b"TYPE I", b"200 Binary")
             sock.sendall(b"EPSV\r\n")
-            passive = re.fullmatch(rb"229 Entering Extended Passive Mode \(\|\|\|(\d+)\|\)\r\n", f.readline())
+            passive = re.fullmatch(
+                rb"229 Entering Extended Passive Mode \(\|\|\|(\d+)\|\)\r\n",
+                f.readline(),
+            )
             assert passive and 1024 < int(passive[1]) <= 65535
             with socket.create_connection((address, int(passive[1])), timeout=8) as raw:
                 command(b"RETR file.bin", b"150 Opening data connection")
-                with tls.wrap_socket(raw, server_hostname="data.cdn.test") as data, data.makefile("rb") as stream:
+                with (
+                    tls.wrap_socket(raw, server_hostname="data.cdn.test") as data,
+                    data.makefile("rb") as stream,
+                ):
                     assert stream.readline() == peer + b"\n"
                     assert stream.read() == bytes(range(256)) * 256
             exchange(None, b"226 Complete\r\n")
@@ -934,6 +1088,7 @@ def app_protocol(kind, address, host, peer, gate):
             assert pg_message(b"D") == struct.pack("!HI", 1, len(peer)) + peer
             assert pg_message(b"C") == b"SELECT 1\0" and pg_message(b"Z") == b"I"
         elif kind == "mysql":
+
             def packet(seq):
                 header = read_exact(f, 4)
                 assert header[3] == seq
@@ -943,7 +1098,7 @@ def app_protocol(kind, address, host, peer, gate):
             first = time.monotonic() - start
             assert hello[0] == 10 and hello.endswith(b"mysql_native_password\0")
             flags = hello.index(0) + 14
-            assert int.from_bytes(hello[flags:flags + 2], "little") & 0x800
+            assert int.from_bytes(hello[flags : flags + 2], "little") & 0x800
             request = struct.pack("<IIB23x", 0x88A00, 1 << 24, 45)
             sock.sendall(b"\x20\0\0\1" + request)
             upgrade()
@@ -953,22 +1108,45 @@ def app_protocol(kind, address, host, peer, gate):
             sock.sendall(b"\1\0\0\0\x0e")
             assert packet(1) == b"\0\0\0\2\0\0\0" + peer
         elif kind == "connect":
-            command(f"CONNECT {host}:443 HTTP/1.1\r\nHost: tunnel.test\r\n".encode(), b"HTTP/1.1 200 Connection Established\r\n")
+            command(
+                f"CONNECT {host}:443 HTTP/1.1\r\nHost: tunnel.test\r\n".encode(),
+                b"HTTP/1.1 200 Connection Established\r\n",
+            )
             upgrade("inner.cdn.test")
-            exchange(b"GET / HTTP/1.1\r\nHost: inner.cdn.test\r\n\r\n",
-                     b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(peer) + peer)
+            exchange(
+                b"GET / HTTP/1.1\r\nHost: inner.cdn.test\r\n\r\n",
+                b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(peer) + peer,
+            )
         elif kind == "dot":
             for txid in (1, 0x1234, 65535):
                 header = struct.pack("!6H", txid, 0x100, 1, 0, 0, 0)
                 question = b"\3who\4test\0\0\x10\0\1"
-                answer = struct.pack("!HHHIH", 0xC00C, 16, 1, 60, len(peer) + 1) + vector(peer, 1)
-                exchange(vector(header + question), vector(struct.pack("!6H", txid, 0x8180, 1, 1, 0, 0) + question + answer))
+                answer = struct.pack(
+                    "!HHHIH", 0xC00C, 16, 1, 60, len(peer) + 1
+                ) + vector(peer, 1)
+                exchange(
+                    vector(header + question),
+                    vector(
+                        struct.pack("!6H", txid, 0x8180, 1, 1, 0, 0) + question + answer
+                    ),
+                )
         else:
             assert kind in ("redis", "rediss")
-            commands = [(b"PING",), (b"SET", b"k", b"a\0b"), (b"GET", b"k"), (b"GET", b"peer")]
-            pipeline = b"".join(b"*%d\r\n" % len(args) + b"".join(b"$%d\r\n%s\r\n" % (len(v), v) for v in args)
-                                for args in commands)
-            exchange(pipeline, b"+PONG\r\n+OK\r\n$3\r\na\0b\r\n$%d\r\n%s\r\n" % (len(peer), peer))
+            commands = [
+                (b"PING",),
+                (b"SET", b"k", b"a\0b"),
+                (b"GET", b"k"),
+                (b"GET", b"peer"),
+            ]
+            pipeline = b"".join(
+                b"*%d\r\n" % len(args)
+                + b"".join(b"$%d\r\n%s\r\n" % (len(v), v) for v in args)
+                for args in commands
+            )
+            exchange(
+                pipeline,
+                b"+PONG\r\n+OK\r\n$3\r\na\0b\r\n$%d\r\n%s\r\n" % (len(peer), peer),
+            )
         return first
 
 
@@ -999,7 +1177,10 @@ def applications(mode, address, expected, host, timeout_ms):
         else:
             first = app_protocol(kind, address, host, peer, gate)
         total = time.monotonic() - start
-        print(f"APP {mode} {kind} {address} {expected} first={first:.4f} total={total:.4f}", flush=True)
+        print(
+            f"APP {mode} {kind} {address} {expected} first={first:.4f} total={total:.4f}",
+            flush=True,
+        )
         if mode == "global" and kind in SERVER_FIRST:
             assert deadline * 0.9 <= first < deadline * 2, (kind, first)
         elif kind in SERVER_FIRST or kind in ("postgres", "redis", "h2c", "ssh"):

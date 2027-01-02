@@ -27,7 +27,11 @@ def reload_config(data, *, valid=True):
         gateway.succeed("systemctl start engwiz")
         return
     # READY and an unchanged PID also occur on rollback. Check only this reload.
-    cursor = gateway.succeed("journalctl -u engwiz -n1 --show-cursor").split("-- cursor: ")[-1].strip()
+    cursor = (
+        gateway.succeed("journalctl -u engwiz -n1 --show-cursor")
+        .split("-- cursor: ")[-1]
+        .strip()
+    )
     gateway.succeed("systemctl reload engwiz")
     expected = "reloaded generation" if valid else "keeping generation"
     gateway.wait_until_succeeds(
@@ -43,11 +47,28 @@ def configure(interfaces, rules, **extra):
     config = {
         "gateway": interfaces,
         "outbounds": {
-            "m": {"type": "socks5", "server": relay[0], "port": 1080, "username": "test", "password": "pass"},
+            "m": {
+                "type": "socks5",
+                "server": relay[0],
+                "port": 1080,
+                "username": "test",
+                "password": "pass",
+            },
             "s": {"type": "socks5", "server": origin[0], "port": 1080},
-            "m6": {"type": "socks5", "server": relay[1], "port": 1080, "username": "test", "password": "pass"},
+            "m6": {
+                "type": "socks5",
+                "server": relay[1],
+                "port": 1080,
+                "username": "test",
+                "password": "pass",
+            },
             "s6": {"type": "socks5", "server": origin[1], "port": 1080},
-            "tcp_only": {"type": "socks5", "server": origin[0], "port": 1080, "udp": False},
+            "tcp_only": {
+                "type": "socks5",
+                "server": origin[0],
+                "port": 1080,
+                "udp": False,
+            },
         },
         "route": {"rules": rules},
         **extra,
@@ -55,10 +76,14 @@ def configure(interfaces, rules, **extra):
     reload_config(config)
 
 
-def probe(node, expected, port=8000, transport="tcp", kind="plain", host="example.test"):
+def probe(
+    node, expected, port=8000, transport="tcp", kind="plain", host="example.test"
+):
     for i, address in enumerate(origin):
         peer = "block" if expected is None else expected[i]
-        with subtest(f"{node.name} {transport}/{kind} {address}:{port} {host} -> {peer}"):
+        with subtest(
+            f"{node.name} {transport}/{kind} {address}:{port} {host} -> {peer}"
+        ):
             if peer == "block":
                 before = server.succeed("wc -l < /run/peers")
             node.succeed(
@@ -92,7 +117,9 @@ ready = timedelta(seconds=45)
 for machine in (client, gateway, router, server):
     machine.wait_for_unit("multi-user.target", timeout=ready)
     print(machine.succeed("uname -r; ip -br addr"))
-    machine.wait_until_succeeds("! ip -6 addr | grep '2001:db8:.*tentative'", timeout=ready)
+    machine.wait_until_succeeds(
+        "! ip -6 addr | grep '2001:db8:.*tentative'", timeout=ready
+    )
 server.wait_for_unit("origin.service", timeout=ready)
 router.wait_for_open_port(1080, timeout=ready)
 server.wait_for_open_port(1080, timeout=ready)

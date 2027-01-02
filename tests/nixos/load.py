@@ -1,4 +1,5 @@
 """Traffic generators, P2P helpers, and RFC 5780 STUN probes run inside the guests."""
+
 import asyncio
 import base64
 import concurrent.futures
@@ -41,7 +42,10 @@ def https_range(index):
     address, host, peer = downloads[index % len(downloads)]
     start = index * MIB
     end = start + MIB - 1
-    with socket.create_connection((address, PORT), timeout=20) as sock, context.wrap_socket(sock, server_hostname=host) as tls:
+    with (
+        socket.create_connection((address, PORT), timeout=20) as sock,
+        context.wrap_socket(sock, server_hostname=host) as tls,
+    ):
         tls.sendall(
             f"GET /content HTTP/1.1\r\nHost: {host}\r\nRange: bytes={start}-{end}\r\nConnection: close\r\n\r\n".encode()
         )
@@ -49,7 +53,10 @@ def https_range(index):
             response.begin()
             assert response.status == 206, response.status
             assert response.getheader("X-Peer") == peer, (index, peer, response.headers)
-            assert response.getheader("Content-Range") == f"bytes {start}-{end}/{CHUNKS*MIB}"
+            assert (
+                response.getheader("Content-Range")
+                == f"bytes {start}-{end}/{CHUNKS * MIB}"
+            )
             data = response.read()
             assert data == block(index), index
             return data
@@ -69,14 +76,30 @@ def http3(item):
     ip = f"[{address}]" if ":" in address else address
     result = subprocess.run(
         [
-            "curl", "--silent", "--show-error", "--fail", "--http3-only", "--max-time", "90",
-            "--cacert", CA, "--resolve", f"{host}:{PORT}:{ip}", "--range", f"0-{16*MIB-1}",
-            "--write-out", "%{stderr}%{http_version} %{response_code} %header{x-peer}",
+            "curl",
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--http3-only",
+            "--max-time",
+            "90",
+            "--cacert",
+            CA,
+            "--resolve",
+            f"{host}:{PORT}:{ip}",
+            "--range",
+            f"0-{16 * MIB - 1}",
+            "--write-out",
+            "%{stderr}%{http_version} %{response_code} %header{x-peer}",
             f"https://{host}:{PORT}/content",
         ],
-        capture_output=True, check=False,
+        capture_output=True,
+        check=False,
     )
-    assert result.returncode == 0 and result.stderr.decode() == f"3 206 {peer}", (item, result.stderr)
+    assert result.returncode == 0 and result.stderr.decode() == f"3 206 {peer}", (
+        item,
+        result.stderr,
+    )
     assert len(result.stdout) == 16 * MIB
     for i in range(16):
         assert result.stdout[i * MIB : (i + 1) * MIB] == block(i), (item, i)
@@ -99,7 +122,11 @@ async def tcp(i, barrier):
     local, dest, peer, tag = flow(i)
     reader, writer = await asyncio.open_connection(*dest, local_addr=local)
     try:
-        hello = b"\x13BitTorrent protocol" + bytes(28) + tag.ljust(20, b"-") if dest[1] == 8005 else tag
+        hello = (
+            b"\x13BitTorrent protocol" + bytes(28) + tag.ljust(20, b"-")
+            if dest[1] == 8005
+            else tag
+        )
         writer.write(hello)
         actual = await reader.readline()
         assert actual == peer, (local, dest, peer, actual)
@@ -128,7 +155,9 @@ async def udp_hello(loop, sock, hello, peer, local, dest, stale=None):
             return retries
         except TimeoutError:
             if time.monotonic() >= deadline:
-                raise TimeoutError(f"udp hello timeout local={local} dest={dest} peer={peer!r} retries={retries}")
+                raise TimeoutError(
+                    f"udp hello timeout local={local} dest={dest} peer={peer!r} retries={retries}"
+                )
             retries += 1
 
 
@@ -139,18 +168,26 @@ async def udp(i, barrier):
         dest = (dest[0], 8004)
         peer = before.encode() + b"\n"
     loop = asyncio.get_running_loop()
-    with socket.socket(socket.AF_INET6 if ":" in dest[0] else socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    with socket.socket(
+        socket.AF_INET6 if ":" in dest[0] else socket.AF_INET, socket.SOCK_DGRAM
+    ) as sock:
         sock.bind(local)
         sock.connect(dest)
         sock.setblocking(False)
-        hello = b"d1:ad2:id20:" + tag.ljust(20, b"-") + b"e1:q4:ping1:t2:aa1:y1:qe" if dest[1] == 8005 else tag
+        hello = (
+            b"d1:ad2:id20:" + tag.ljust(20, b"-") + b"e1:q4:ping1:t2:aa1:y1:qe"
+            if dest[1] == 8005
+            else tag
+        )
         retries = await udp_hello(loop, sock, hello, peer, local, dest)
         await barrier.wait()
         stale = peer + hello
         if mode == "mixed":
             if i < 2:
                 peer = after.encode() + b"\n"
-            hello = hello.replace(b"2:aa", b"2:bb") if dest[1] == 8005 else tag + b"/after"
+            hello = (
+                hello.replace(b"2:aa", b"2:bb") if dest[1] == 8005 else tag + b"/after"
+            )
             retries += await udp_hello(loop, sock, hello, peer, local, dest, stale)
         for seq in range(0, 1024, 4):
             batch = {tag + n.to_bytes(4) for n in range(seq, seq + 4)}
@@ -178,7 +215,13 @@ async def udp(i, barrier):
                 payload = response[len(peer) :]
                 if payload == hello:
                     continue
-                assert payload.startswith(tag) and len(payload) == len(tag) + 4, (local, dest, peer, seq, payload)
+                assert payload.startswith(tag) and len(payload) == len(tag) + 4, (
+                    local,
+                    dest,
+                    peer,
+                    seq,
+                    payload,
+                )
                 num = int.from_bytes(payload[len(tag) :])
                 assert num < seq + 4, (local, dest, peer, seq, num)
                 if payload in batch:
@@ -188,7 +231,9 @@ async def udp(i, barrier):
 
 async def blocked_probe(address, port, ready, stop):
     loop = asyncio.get_running_loop()
-    with socket.socket(socket.AF_INET6 if ":" in address else socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    with socket.socket(
+        socket.AF_INET6 if ":" in address else socket.AF_INET, socket.SOCK_DGRAM
+    ) as sock:
         sock.connect((address, port))
         sock.setblocking(False)
         while not stop.is_set():
@@ -207,7 +252,9 @@ async def blocked_probe(address, port, ready, stop):
             try:
                 async with asyncio.timeout(0.05):
                     reply = await loop.sock_recv(sock, 256)
-                raise AssertionError(f"blocked UDP leaked from {address}:{port}: {reply!r}")
+                raise AssertionError(
+                    f"blocked UDP leaked from {address}:{port}: {reply!r}"
+                )
             except TimeoutError:
                 ready.set()
 
@@ -217,7 +264,9 @@ async def wss_mixed(item, barrier):
     address, host, peer = item
     key = base64.b64encode(os.urandom(16)).decode()
     want_accept = probe.ws_accept(key)
-    reader, writer = await asyncio.open_connection(address, 8444, ssl=context, server_hostname=host)
+    reader, writer = await asyncio.open_connection(
+        address, 8444, ssl=context, server_hostname=host
+    )
     try:
         writer.write(
             f"GET /ws HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
@@ -228,7 +277,10 @@ async def wss_mixed(item, barrier):
         lines = raw.decode().split("\r\n")
         assert " 101 " in lines[0], (item, lines[0])
         hdrs = probe.parse_http_headers(lines[1:])
-        assert hdrs.get("sec-websocket-accept") == want_accept and hdrs.get("x-peer") == peer, (item, hdrs)
+        assert (
+            hdrs.get("sec-websocket-accept") == want_accept
+            and hdrs.get("x-peer") == peer
+        ), (item, hdrs)
 
         async def send_frame(opcode, payload):
             writer.write(probe.ws_pack_masked(opcode, payload))
@@ -247,7 +299,9 @@ async def wss_mixed(item, barrier):
         assert await recv_frame() == (0x01, b"echo:pre-reload")
         await barrier.wait()
         for seq in range(12):
-            payload = f"ws-{host}-{seq}-".encode() + os.urandom(256 if seq % 3 == 0 else 16)
+            payload = f"ws-{host}-{seq}-".encode() + os.urandom(
+                256 if seq % 3 == 0 else 16
+            )
             await send_frame(0x02, payload)
             assert await recv_frame() == (0x02, b"echo:" + payload)
             if seq % 4 == 0:
@@ -264,7 +318,9 @@ async def wss_mixed(item, barrier):
 async def sse_mixed(item, barrier):
     """Long-lived HTTPS SSE stream established before reload, continuously streaming through mixed load."""
     address, host, peer = item
-    reader, writer = await asyncio.open_connection(address, 8444, ssl=context, server_hostname=host)
+    reader, writer = await asyncio.open_connection(
+        address, 8444, ssl=context, server_hostname=host
+    )
     try:
         writer.write(
             f"GET /sse?count=35&interval=120&gate=mixed HTTP/1.1\r\nHost: {host}\r\nAccept: text/event-stream\r\n\r\n".encode()
@@ -274,7 +330,10 @@ async def sse_mixed(item, barrier):
         lines = raw.decode().split("\r\n")
         assert " 200 " in lines[0], (item, lines[0])
         hdrs = probe.parse_http_headers(lines[1:])
-        assert hdrs.get("content-type") == "text/event-stream" and hdrs.get("x-peer") == peer, (item, hdrs)
+        assert (
+            hdrs.get("content-type") == "text/event-stream"
+            and hdrs.get("x-peer") == peer
+        ), (item, hdrs)
 
         events = []
         cur = {}
@@ -297,7 +356,12 @@ async def sse_mixed(item, barrier):
                 if not synced and len(events) == 3:
                     synced = True
                     await barrier.wait()
-        assert synced and resumed and got_done and events == list(range(35)), (item, synced, got_done, events)
+        assert synced and resumed and got_done and events == list(range(35)), (
+            item,
+            synced,
+            got_done,
+            events,
+        )
     finally:
         writer.close()
         await writer.wait_closed()
@@ -339,7 +403,7 @@ async def run():
         stop.set()
     total_retries = sum(t.result() for t in udp_tasks)
     print(
-        f"verified {streams} TCP connections, {packets*1024} small datagrams (retries={total_retries}), "
+        f"verified {streams} TCP connections, {packets * 1024} small datagrams (retries={total_retries}), "
         f"{len(long_live)} WSS + {len(long_live)} SSE streams",
         flush=True,
     )
@@ -347,11 +411,14 @@ async def run():
 
 # --- RFC 5389 / RFC 5780 STUN helpers ---
 
+
 def stun_request(txid, change_flags=0):
     attrs = b""
     if change_flags:
         attrs = struct.pack("!HHI", ATTR_CHANGE_REQUEST, 4, change_flags)
-    return struct.pack("!HHI12s", STUN_BINDING_REQ, len(attrs), STUN_COOKIE, txid) + attrs
+    return (
+        struct.pack("!HHI12s", STUN_BINDING_REQ, len(attrs), STUN_COOKIE, txid) + attrs
+    )
 
 
 def stun_address(kind, endpoint, txid):
@@ -361,7 +428,10 @@ def stun_address(kind, endpoint, txid):
     if kind == ATTR_XOR_MAPPED_ADDRESS:
         port ^= STUN_COOKIE >> 16
         raw = bytes(a ^ b for a, b in zip(raw, struct.pack("!I", STUN_COOKIE) + txid))
-    return struct.pack("!HHBBH", kind, 4 + len(raw), 0, 1 if ip.version == 4 else 2, port) + raw
+    return (
+        struct.pack("!HHBBH", kind, 4 + len(raw), 0, 1 if ip.version == 4 else 2, port)
+        + raw
+    )
 
 
 def stun_parse(data):
@@ -372,18 +442,24 @@ def stun_parse(data):
     while pos < len(data):
         kind, size = struct.unpack_from("!HH", data, pos)
         pos += 4
-        value = data[pos:pos + size]
+        value = data[pos : pos + size]
         assert len(value) == size and kind not in attrs
         pos += (size + 3) & ~3
         if kind == ATTR_CHANGE_REQUEST:
-            attrs[kind], = struct.unpack("!I", value)
-        elif kind in (ATTR_XOR_MAPPED_ADDRESS, ATTR_RESPONSE_ORIGIN, ATTR_OTHER_ADDRESS):
+            (attrs[kind],) = struct.unpack("!I", value)
+        elif kind in (
+            ATTR_XOR_MAPPED_ADDRESS,
+            ATTR_RESPONSE_ORIGIN,
+            ATTR_OTHER_ADDRESS,
+        ):
             _, family, port = struct.unpack("!BBH", value[:4])
             raw = value[4:]
             assert (family, len(raw)) in ((1, 4), (2, 16))
             if kind == ATTR_XOR_MAPPED_ADDRESS:
                 port ^= STUN_COOKIE >> 16
-                raw = bytes(a ^ b for a, b in zip(raw, struct.pack("!I", cookie) + txid))
+                raw = bytes(
+                    a ^ b for a, b in zip(raw, struct.pack("!I", cookie) + txid)
+                )
             attrs[kind] = (str(ipaddress.ip_address(raw)), port)
     assert pos == len(data)
     return msg_type, txid, attrs
@@ -424,10 +500,19 @@ def stun_server(spec):
                         control.sendto(cmd, (other[0], spec["ctrl_port"]))
                         continue
                 origin = (local[i], port)
-                attrs = (stun_address(ATTR_XOR_MAPPED_ADDRESS, target, txid)
-                         + stun_address(ATTR_RESPONSE_ORIGIN, origin, txid)
-                         + stun_address(ATTR_OTHER_ADDRESS, (other[i], alternate[port]), txid))
-                response = struct.pack("!HHI12s", STUN_BINDING_RESP, len(attrs), STUN_COOKIE, txid) + attrs
+                attrs = (
+                    stun_address(ATTR_XOR_MAPPED_ADDRESS, target, txid)
+                    + stun_address(ATTR_RESPONSE_ORIGIN, origin, txid)
+                    + stun_address(
+                        ATTR_OTHER_ADDRESS, (other[i], alternate[port]), txid
+                    )
+                )
+                response = (
+                    struct.pack(
+                        "!HHI12s", STUN_BINDING_RESP, len(attrs), STUN_COOKIE, txid
+                    )
+                    + attrs
+                )
                 sent = sockets[i, port].sendto(response, tuple(target))
                 assert sent == len(response)
                 with open("/run/stun-sent", "a") as log:
@@ -435,7 +520,10 @@ def stun_server(spec):
 
 
 def stun_exchange(sock, target, other, flags=0, receipts=None):
-    expected = (other[0] if flags & 4 else target[0], other[1] if flags & 2 else target[1])
+    expected = (
+        other[0] if flags & 4 else target[0],
+        other[1] if flags & 2 else target[1],
+    )
     txid = os.urandom(12)
     request = stun_request(txid, flags)
     if flags:
@@ -453,7 +541,11 @@ def stun_exchange(sock, target, other, flags=0, receipts=None):
             if tid != txid:
                 continue
             assert kind == STUN_BINDING_RESP
-            assert src[:2] == attrs[ATTR_RESPONSE_ORIGIN] == expected, (src, expected, attrs)
+            assert src[:2] == attrs[ATTR_RESPONSE_ORIGIN] == expected, (
+                src,
+                expected,
+                attrs,
+            )
             if not flags:
                 assert attrs[ATTR_OTHER_ADDRESS] == other, attrs
             return attrs[ATTR_XOR_MAPPED_ADDRESS]
@@ -472,13 +564,21 @@ def stun_probe(spec):
         a, b = case["primary"], case["secondary"]
         primary, alternate = (a, p1), (b, p2)
         # Keep both sockets bound to avoid reusing mapping state in the filtering test.
-        with socket.socket(af, socket.SOCK_DGRAM) as sock, socket.socket(af, socket.SOCK_DGRAM) as fresh:
+        with (
+            socket.socket(af, socket.SOCK_DGRAM) as sock,
+            socket.socket(af, socket.SOCK_DGRAM) as fresh,
+        ):
             sock.bind((case["local"], 0))
             fresh.bind((case["local"], 0))
             m1 = stun_exchange(sock, primary, alternate)
             m2 = stun_exchange(sock, (b, p1), (a, p2))
             m3 = stun_exchange(sock, alternate, primary)
-            assert all(m[0] == case["expected_ip"] for m in (m1, m2, m3)), (label, m1, m2, m3)
+            assert all(m[0] == case["expected_ip"] for m in (m1, m2, m3)), (
+                label,
+                m1,
+                m2,
+                m3,
+            )
             if m1 == m2:
                 mapping = "EIM"
                 assert m3 == m2
@@ -498,12 +598,19 @@ def stun_probe(spec):
             if changed:
                 assert port_only
             filtering = "EIF" if changed else "ADF" if port_only else "APDF"
-        results[label] = {"mapping": mapping, "filtering": filtering, "observed": [m1, m2, m3]}
-        assert mapping == case["expect_mapping"] and filtering == case["expect_filtering"], results
+        results[label] = {
+            "mapping": mapping,
+            "filtering": filtering,
+            "observed": [m1, m2, m3],
+        }
+        assert (
+            mapping == case["expect_mapping"] and filtering == case["expect_filtering"]
+        ), results
     print(json.dumps({"results": results, "receipts": receipts}))
 
 
 # --- P2P helpers: bidirectional echo, reverse-initiated peer, and UDP hole punching ---
+
 
 async def p2p_echo(spec):
     ports = spec["ports"]
@@ -533,7 +640,9 @@ async def p2p_echo(spec):
     for port in ports:
         for host in ("0.0.0.0", "::"):
             servers.append(await asyncio.start_server(handle_tcp, host, port))
-            sock = socket.socket(socket.AF_INET6 if host == "::" else socket.AF_INET, socket.SOCK_DGRAM)
+            sock = socket.socket(
+                socket.AF_INET6 if host == "::" else socket.AF_INET, socket.SOCK_DGRAM
+            )
             if host == "::":
                 sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             sock.bind((host, port))
@@ -591,7 +700,9 @@ async def p2p_rendezvous(spec):
             room, role = data.decode().split("|", 1)
             entry = rooms.setdefault(room, {})
             entry[role] = (addr[0], addr[1])
-            if room.startswith("snat-") and not all(len(rooms.get(f"snat-{i}", {})) == 2 for i in (0, 1)):
+            if room.startswith("snat-") and not all(
+                len(rooms.get(f"snat-{i}", {})) == 2 for i in (0, 1)
+            ):
                 return
             if len(entry) == 2:
                 roles = list(entry.keys())
@@ -600,7 +711,9 @@ async def p2p_rendezvous(spec):
                     self.transport.sendto(payload, entry[me])
 
     for host in ("0.0.0.0", "::"):
-        sock = socket.socket(socket.AF_INET6 if host == "::" else socket.AF_INET, socket.SOCK_DGRAM)
+        sock = socket.socket(
+            socket.AF_INET6 if host == "::" else socket.AF_INET, socket.SOCK_DGRAM
+        )
         if host == "::":
             sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
         sock.bind((host, port))
@@ -701,8 +814,17 @@ def p2p_punch(spec):
         if len(received) == 16:
             for _ in range(3):
                 sock.sendto(done, peer)
-        assert received == set(range(16)) and peer_done, (room, role, peer, len(received), peer_done)
-    print(f"p2p_punch verified room={room} role={role} local={local} peer={peer}", flush=True)
+        assert received == set(range(16)) and peer_done, (
+            room,
+            role,
+            peer,
+            len(received),
+            peer_done,
+        )
+    print(
+        f"p2p_punch verified room={room} role={role} local={local} peer={peer}",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":
