@@ -414,7 +414,7 @@ pub fn routingConfig(init: std.process.Init) !engwiz.config.Config {
     const config = engwiz.config;
     const arena = init.arena.allocator();
     const settings = try config.parseSettings(init.arena, io, "integration",
-        \\{"gateway":{"lan":["lan"],"wan":["wan"]},"outbounds":{"a":{"address":"127.0.0.1:1080"},"b":{"address":"127.0.0.1:1081"}},
+        \\{"gateway":{"lan":["lan"],"wan":["wan"]},"outbounds":{"a":{"type":"socks5","server":"127.0.0.1","port":1080},"b":{"type":"socks5","server":"127.0.0.1","port":1081}},
         \\ "route":{"rules":["DOMAIN-REGEX,^(?:first|host\\d{2,4})\\.test$,a","IP-CIDR,198.51.100.0/24,direct",
         \\ "DOMAIN,later.test,b","IP-CIDR,198.51.0.0/16,block","IP-CIDR,198.51.100.0/25,block",
         \\ "DST-PORT,443,a","IP-CIDR,203.0.113.0/24,direct","DST-PORT,8000-8010,block","IP-CIDR6,2001:db8::/32,block","IP-CIDR,2001:db8:1::/48,direct","DST-PORT,80,direct","MATCH,block"]}}

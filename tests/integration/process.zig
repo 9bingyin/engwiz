@@ -42,7 +42,7 @@ fn expectLocalPin(pins: *c.struct_bpf_map, flow: abi.Flow, present: bool) !void 
 fn inboundReload(init: std.process.Init) !void {
     const Proxy = engwiz.Proxy;
     const prefix =
-        \\{"gateway":{"wan":["wan"]},"outbounds":{"p":{"address":"127.0.0.1:1080"},"q":{"address":"127.0.0.1:1081"}},
+        \\{"gateway":{"wan":["wan"]},"outbounds":{"p":{"type":"socks5","server":"127.0.0.1","port":1080},"q":{"type":"socks5","server":"127.0.0.1","port":1081}},
         \\ "route":{"rules":[
     ;
     const gen = try Proxy.Generation.load(init.io, init.gpa, 1, "proxy", prefix ++
@@ -127,7 +127,7 @@ fn queuedReload(init: std.process.Init) !void {
     const Proxy = engwiz.Proxy;
     const prefix =
         \\{"gateway":{"wan":["wan"]},"sniffing":{"enable":true,"protocols":["stun"]},
-        \\ "outbounds":{"p":{"address":"127.0.0.1:1080"}},"route":{"rules":[
+        \\ "outbounds":{"p":{"type":"socks5","server":"127.0.0.1","port":1080}},"route":{"rules":[
     ;
     const rules = prefix ++
         \\"PROTOCOL,stun,block","PROCESS-NAME,engwiz-integration,p","MATCH,block"]}}

@@ -16,7 +16,7 @@ const transparent = @import("../net/transparent.zig");
 const retry = network.retry;
 const sniff = @import("../sniff/sniff.zig");
 const logging = @import("../log.zig");
-const socks = @import("socks5.zig");
+const outbound = @import("../outbound/outbound.zig");
 const Proxy = @import("proxy.zig");
 pub const never = std.math.maxInt(i64);
 pub const Datagram = [std.math.maxInt(u16)]u8;
@@ -53,7 +53,7 @@ pub const Generation = struct {
     pub fn resolve(self: *Generation, io: Io, bootstrap: anyerror!Io.net.HostName.ResolvConf, stop_fd: i32) !void {
         self.nodes = try self.arena.allocator().alloc(IpAddress, self.cfg.settings.outbounds.count());
         for (self.cfg.settings.outbounds.values(), self.nodes) |out, *node|
-            node.* = try resolver.resolveUntil(io, self.gpa, out.address, bootstrap, std.math.maxInt(i64), stop_fd);
+            node.* = try resolver.resolveUntil(io, self.gpa, out.server(), out.port(), bootstrap, std.math.maxInt(i64), stop_fd);
     }
 
     pub fn domainEpoch(self: *const Generation) u64 {
@@ -99,7 +99,7 @@ pub const Association = struct {
     // The relay fd doubles as the DNS socket while resolving a named relay.
     relay: Socket = .{},
     control: Socket = .{},
-    phase: union(enum) { connecting, handshake: *socks.Handshake, resolving: *resolver.Lookup, relay } = .connecting,
+    phase: union(enum) { connecting, handshake: *outbound.Handshake, resolving: *resolver.Lookup, relay } = .connecting,
     deadline: i64 = never,
     head: ?*Session = null,
 
@@ -155,6 +155,7 @@ test "session memory budget" {
     const budget = comptime if (builtin.mode.runtimeSafety()) 312 else 304;
     try std.testing.expectEqual(budget, @sizeOf(Session));
     try std.testing.expectEqual(352, @sizeOf(Sniffing));
+    try std.testing.expectEqual(88, @sizeOf(Association));
 }
 
 pub const Session = struct {
@@ -163,7 +164,7 @@ pub const Session = struct {
     tx_bytes: u64 = 0,
     rx_bytes: u64 = 0,
     flow: abi.Flow,
-    phase: union(enum) { sniffing: ?abi.Route, connecting, handshake: *socks.Handshake, waiting, relay, blocked } = .{ .sniffing = null },
+    phase: union(enum) { sniffing: ?abi.Route, connecting, handshake: *outbound.Handshake, waiting, relay, blocked } = .{ .sniffing = null },
     deadline: i64 = never,
     front: Socket = .{},
     back: Socket = .{},
@@ -228,7 +229,7 @@ pub const Session = struct {
         return .{ .ip = self.flow.dst, .version = self.flow.version };
     }
 
-    pub fn target(self: *const Session) socks.Target {
+    pub fn target(self: *const Session) outbound.Target {
         return .{
             .ip = transparent.endpoint(self.flow.dst, self.flow.version, self.flow.dport),
             .domain = if (self.name_source == .route_only) null else self.name,
@@ -281,7 +282,7 @@ pub const Session = struct {
             // A queued first packet can carry an outbound index from the previous object.
             const action = try cfg.policy.matchFlow(host, projection, ip, l4, port, null, self.process());
             if (decision == .none and action.action == .proxy and host == null and
-                (l4 != linux.IPPROTO.UDP or (try cfg.settings.outbound(action.outbound)).udp))
+                (l4 != linux.IPPROTO.UDP or (try cfg.settings.outbound(action.outbound)).supportsUdp()))
             {
                 decision = cfg.destinationSniffDecision(projection, ip, l4, port, self.process());
             }
@@ -354,8 +355,7 @@ pub const Session = struct {
                 const old = try prev.cfg.settings.outbound(self.outbound);
                 const out = try next.cfg.settings.outbound(action.outbound);
                 if (!prev.nodes[self.outbound - 1].eql(&next.nodes[action.outbound - 1]) or
-                    !std.mem.eql(u8, old.username orelse "", out.username orelse "") or
-                    !std.mem.eql(u8, old.password orelse "", out.password orelse "")) return error.Blocked;
+                    !old.sameCredentials(out)) return error.Blocked;
             },
         }
         self.outbound = action.outbound;
@@ -374,7 +374,7 @@ pub const Session = struct {
 
     pub fn destroy(self: *Session, proxy: *Proxy) void {
         const gpa = proxy.gpa;
-        if (self.transport == .udp) proxy.detach(self);
+        if (self.transport == .udp) @import("udp.zig").detach(proxy, self);
         self.clearIdentity(gpa);
         if (self.phase == .handshake) gpa.destroy(self.phase.handshake);
         if (self.front.fd >= 0) _ = linux.close(self.front.fd);

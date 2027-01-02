@@ -18,7 +18,6 @@ const column = schema.column;
 const portRange = schema.portRange;
 
 pub const Settings = schema.Settings;
-pub const Outbound = schema.Outbound;
 pub const Remote = schema.Remote;
 pub const DnsEndpoint = schema.DnsEndpoint;
 pub const readSettings = schema.readSettings;

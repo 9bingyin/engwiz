@@ -116,8 +116,8 @@ fn sameSource(a: config.Remote, b: config.Remote, current: *const Generation, ol
     if (a.outbound == 0 or b.outbound == 0) return a.outbound == b.outbound;
     const x = current.cfg.settings.outbounds.values()[a.outbound - 1];
     const y = old.cfg.settings.outbounds.values()[b.outbound - 1];
-    return eql(u8, x.address, y.address) and eql(u8, x.username orelse "", y.username orelse "") and
-        eql(u8, x.password orelse "", y.password orelse "") and current.nodes[a.outbound - 1].eql(&old.nodes[b.outbound - 1]);
+    return eql(u8, x.server(), y.server()) and x.sameCredentials(&y) and
+        current.nodes[a.outbound - 1].eql(&old.nodes[b.outbound - 1]);
 }
 
 fn modified(io: Io, path: Text) !i64 {
@@ -474,7 +474,7 @@ test "bootstrap validates static rules before resolving nodes or downloading mis
     defer _ = linux.close(stop);
     const start =
         \\{"gateway":{"wan":["eth"],"geoip":{"path":"ip.dat","url":"https://example.org/db"}},
-        \\ "outbounds":{"p":{"address":"127.0.0.1:1080"}},
+        \\ "outbounds":{"p":{"type":"socks5","server":"127.0.0.1","port":1080}},
     ;
     for ([_]struct { anyerror, Text }{
         .{ error.MissingMatch, start ++ "\"route\":{\"rules\":[]}}" },

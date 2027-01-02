@@ -2,11 +2,45 @@ const std = @import("std");
 const linux = std.os.linux;
 const net = std.Io.net;
 const errors = @import("../errors.zig");
-const Outbound = @import("../config/compile.zig").Outbound;
+const outbound = @import("outbound.zig");
+const Target = outbound.Target;
 
-pub const Target = struct {
-    ip: net.IpAddress,
-    domain: ?[]const u8 = null,
+pub const Config = struct {
+    server: []const u8,
+    port: u16,
+    username: ?[]const u8 = null,
+    password: ?[]const u8 = null,
+    udp: bool = true,
+
+    pub fn validate(self: *const Config) !void {
+        if (self.port == 0) return error.InvalidPort;
+        _ = net.IpAddress.parse(self.server, self.port) catch {
+            if (std.mem.findNone(u8, self.server, "0123456789.") == null) return error.InvalidAddress;
+            try net.HostName.validate(self.server);
+        };
+        // TODO: Remove once std.Io.net.IpAddress.parse rejects zero-width "::" (accepted in Zig 0.17.1).
+        if (std.mem.find(u8, self.server, "::") != null) {
+            var parts = std.mem.tokenizeScalar(u8, self.server, ':');
+            var groups: usize = 0;
+            while (parts.next() != null) groups += 1;
+            if (std.mem.findScalar(u8, self.server, '.') != null) groups += 1; // IPv4 tail occupies two groups.
+            if (groups >= 8) return error.InvalidAddress;
+        }
+        _ = try self.credentials();
+    }
+
+    fn credentials(self: *const Config) !?[2][]const u8 {
+        if (self.username == null and self.password == null) return null;
+        const user = self.username orelse return error.InvalidCredentials;
+        const pass = self.password orelse return error.InvalidCredentials;
+        if (user.len == 0 or user.len > 255 or pass.len == 0 or pass.len > 255) return error.InvalidCredentials;
+        return .{ user, pass };
+    }
+
+    pub fn sameCredentials(self: *const Config, other: *const Config) bool {
+        return std.mem.eql(u8, self.username orelse "", other.username orelse "") and
+            std.mem.eql(u8, self.password orelse "", other.password orelse "");
+    }
 };
 
 pub const max_udp_header: usize = 262;
@@ -62,7 +96,7 @@ pub fn udpHeader(buf: []u8, target: Target) !usize {
     return header(buf, .{ 0, 0, 0 }, target);
 }
 
-pub fn parseUdp(packet: []const u8) !struct { target: Target, data: []const u8 } {
+pub fn parseUdp(packet: []const u8) !outbound.Datagram {
     if (packet.len < 5 or packet[0] != 0 or packet[1] != 0) return error.InvalidUdpPacket;
     if (packet[2] != 0) return error.FragmentedUdp;
     const len = try headerLen(packet);
@@ -82,25 +116,17 @@ pub const Handshake = struct {
     auth_len: usize = 0,
     buf: [513]u8 = undefined,
 
-    const Command = enum { connect, associate };
-
-    pub fn create(gpa: std.mem.Allocator, out: *const Outbound, command: Command, target: Target) !*Handshake {
-        const value = try init(out, command, target);
-        const self = try gpa.create(Handshake);
-        self.* = value;
-        return self;
-    }
-
-    pub fn init(out: *const Outbound, command: Command, target: Target) !Handshake {
+    pub fn init(out: *const Config, command: outbound.Command, target: Target) !Handshake {
         if (target.domain) |domain| try checkDomain(domain);
-        var self: Handshake = .{ .target = target, .command = if (command == .connect) 1 else 3 };
-        if (out.username != null or out.password != null) {
+        var self: Handshake = .{ .target = target, .command = switch (command) {
+            .connect => 1,
+            .associate => 3,
+        } };
+        if (try out.credentials()) |fields| {
             self.hello[2] = 2;
             self.buf[0] = 1;
             self.auth_len = 1;
-            for ([_]?[]const u8{ out.username, out.password }) |field| {
-                const value = field orelse return error.InvalidCredentials;
-                if (value.len == 0 or value.len > 255) return error.InvalidCredentials;
+            for (fields) |value| {
                 self.buf[self.auth_len] = @intCast(value.len);
                 self.auth_len += 1;
                 @memcpy(self.buf[self.auth_len..][0..value.len], value);
@@ -194,13 +220,25 @@ pub const Handshake = struct {
 };
 
 const testing = std.testing;
-const plain: Outbound = .{ .address = "", .username = null, .password = null, .udp = true };
-const secure: Outbound = .{ .address = "", .username = "user", .password = "pw", .udp = true };
+const plain: Config = .{ .server = "127.0.0.1", .port = 1080 };
+const secure: Config = .{ .server = "127.0.0.1", .port = 1080, .username = "user", .password = "pw" };
 const dest: Target = .{ .ip = .{ .ip4 = .loopback(443) }, .domain = "test" };
 const v4 = "\x01\x7f\x00\x00\x01\x01\xbb";
 const v6 = "\x04" ++ @as([15]u8, @splat(0)) ++ "\x01\x01\xbb";
 const name = "\x03\x04test\x01\xbb";
 const success = "\x05\x00\x00";
+
+test "SOCKS5 IPv6 server compression must replace at least one group" {
+    var out = plain;
+    for ([_][]const u8{ "1:2:3:4:5:6:7::8", "::1:2:3:4:5:6:7:8", "1:2:3:4:5:6::192.0.2.1" }) |server| {
+        out.server = server;
+        try testing.expectError(error.InvalidAddress, out.validate());
+    }
+    for ([_][]const u8{ "1:2:3:4:5:6:7:8", "1:2:3:4:5:6::7", "1:2:3:4:5::192.0.2.1" }) |server| {
+        out.server = server;
+        try out.validate();
+    }
+}
 
 test "SOCKS5 UDP wire format, truncation and address bounds" {
     const longest: [255]u8 = @splat('a');
@@ -332,7 +370,7 @@ test "SOCKS5 ASSOCIATE drains available replies and reports EOF" {
 }
 
 // Feed only the server side of the exchange, without syscalls in the fuzzer.
-fn transcript(out: *const Outbound, bytes: []const u8) !void {
+fn transcript(out: *const Config, bytes: []const u8) !void {
     var hs = try Handshake.init(out, .connect, dest);
     var input = bytes;
     while (true) {
@@ -374,7 +412,7 @@ test "SOCKS5 rejects method mismatch, invalid authentication and malformed repli
 fn fuzzPacket(_: void, smith: *testing.Smith) !void {
     var input: [max_udp_header + 4]u8 = undefined;
     const packet = input[0..smith.slice(&input)];
-    for ([_]*const Outbound{ &plain, &secure }) |out| {
+    for ([_]*const Config{ &plain, &secure }) |out| {
         transcript(out, packet) catch |err| switch (err) {
             error.EndOfStream,
             error.InvalidMethod,

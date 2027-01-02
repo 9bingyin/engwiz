@@ -20,7 +20,7 @@ test "JSONC keeps escaped strings, strips comments and trailing commas regardles
     defer arena.deinit();
     const data =
         \\{ "gateway":{"lan":["lan"],}, // WAN omitted
-        \\  "outbounds":{"edge":{"address":"localhost:1080", "username":"abc", "password":"//x\"/* */\\",}},
+        \\  "outbounds":{"edge":{"type":"socks5","server":"localhost","port":1080, "username":"abc", "password":"//x\"/* */\\",}},
         \\  "dns":{"listen":["[fd00::1]:53",],"upstream":"127.0.0.1:5353","reject_qtypes":["HTTPS"]},
         \\  "route":{"rules":["NETWORK,tcp,direct","MATCH,edge", /*
         \\  */ ],}, }
@@ -28,8 +28,8 @@ test "JSONC keeps escaped strings, strips comments and trailing commas regardles
     for ([_][]const u8{ "a.json", "a.jsonc", "config" }) |name| {
         var cfg = try fixture(tmp, &arena, name, data);
         defer cfg.deinit();
-        try t.expectEqualStrings("//x\"/* */\\", cfg.settings.outbounds.get("edge").?.password.?);
-        try t.expect(cfg.settings.outbounds.get("edge").?.udp);
+        try t.expectEqualStrings("//x\"/* */\\", cfg.settings.outbounds.get("edge").?.socks5.password.?);
+        try t.expect(cfg.settings.outbounds.get("edge").?.supportsUdp());
         try t.expectEqualStrings("lan", cfg.settings.gateway.lan[0]);
         try t.expectEqual(0, cfg.settings.gateway.wan.len);
         try t.expectEqual(30, cfg.settings.sniffing.timeout_ms);
@@ -37,6 +37,53 @@ test "JSONC keeps escaped strings, strips comments and trailing commas regardles
         try t.expect(cfg.policy.usesProxy());
     }
     try t.expectError(error.UnterminatedComment, fixture(tmp, &arena, "b.jsonc", "{/*"));
+}
+
+test "outbound type selects a strict schema regardless of field order" {
+    t.log_level = .err;
+    defer t.log_level = .warn;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const start =
+        \\{"gateway":{"wan":["wan"]},"outbounds":{"p":{
+    ;
+    const end =
+        \\}},"route":{"rules":["MATCH,p"]}}
+    ;
+    const settings = try config.parseSettings(&arena, t.io, "test", start ++
+        \\"server":"::1","port":1080,"type":"socks5"
+    ++ end);
+    const out = try settings.outbound(1);
+    try t.expectEqualStrings("::1", out.server());
+    try t.expectEqual(1080, out.port());
+
+    for ([_]struct { anyerror, []const u8 }{
+        .{ error.MissingField, "\"server\":\"host\",\"port\":1080" },
+        .{ error.InvalidEnumTag, "\"type\":\"unknown\",\"server\":\"host\",\"port\":1080" },
+        .{ error.UnexpectedToken, "\"type\":1,\"server\":\"host\",\"port\":1080" },
+        .{ error.DuplicateField, "\"type\":\"socks5\",\"server\":\"host\",\"port\":1,\"type\":\"socks5\"" },
+        .{ error.UnknownField, "\"type\":\"socks5\",\"address\":\"host:1080\"" },
+        .{ error.UnknownField, "\"type\":\"socks5\",\"server\":\"host\",\"port\":1080,\"tls\":true" },
+        .{ error.MissingField, "\"type\":\"socks5\",\"port\":1080" },
+        .{ error.MissingField, "\"type\":\"socks5\",\"server\":\"host\"" },
+        .{ error.UnexpectedToken, "\"type\":\"socks5\",\"server\":[97],\"port\":1" },
+        .{ error.InvalidAddress, "\"type\":\"socks5\",\"server\":\"999.999.999.999\",\"port\":1" },
+        .{ error.InvalidHostName, "\"type\":\"socks5\",\"server\":\"[::1]\",\"port\":1" },
+        .{ error.InvalidHostName, "\"type\":\"socks5\",\"server\":\"host:1080\",\"port\":1" },
+        .{ error.InvalidHostName, "\"type\":\"socks5\",\"server\":\"-proxy.test\",\"port\":1" },
+        .{ error.InvalidPort, "\"type\":\"socks5\",\"server\":\"host\",\"port\":0" },
+        .{ error.Overflow, "\"type\":\"socks5\",\"server\":\"host\",\"port\":65536" },
+        .{ error.UnexpectedToken, "\"type\":\"socks5\",\"server\":\"host\",\"port\":\"1080\"" },
+        .{ error.InvalidCharacter, "\"type\":\"socks5\",\"server\":\"host\",\"port\":1.0" },
+        .{ error.UnexpectedToken, "\"type\":\"socks5\",\"server\":\"host\",\"port\":1,\"username\":null" },
+        .{ error.UnexpectedToken, "\"type\":\"socks5\",\"server\":\"host\",\"port\":1,\"password\":null" },
+        .{ error.UnexpectedToken, "\"type\":\"socks5\",\"server\":\"host\",\"port\":1,\"username\":null,\"password\":null" },
+        .{ error.InvalidCredentials, "\"type\":\"socks5\",\"server\":\"host\",\"port\":1,\"password\":\"pw\"" },
+        .{ error.InvalidCredentials, "\"type\":\"socks5\",\"server\":\"host\",\"port\":1,\"username\":\"\",\"password\":\"pw\"" },
+    }) |case| {
+        const data = try std.mem.concat(arena.allocator(), u8, &.{ start, case[1], end });
+        try t.expectError(case[0], config.parseSettings(&arena, t.io, "test", data));
+    }
 }
 
 test "interface lists allow shared names across roles and an empty side" {
@@ -114,7 +161,7 @@ test "reject incomplete, ambiguous and malformed policies" {
         .{ error.InvalidGeoSelector, rules ++ "GEOIP,ext:file.dat:cn,block" ++ end },
         .{ error.InvalidGeoSelector, rules ++ "GEOSITE,ext:file.dat:cn,block" ++ end },
         .{ error.InvalidRegex, rules ++ "DOMAIN-REGEX,ok,block\",\"DOMAIN-REGEX,(,direct" ++ end },
-        .{ error.InvalidCredentials, start ++ "\"outbounds\":{\"x\":{\"address\":\"a:1\",\"username\":\"u\"}}," ++ final },
+        .{ error.InvalidCredentials, start ++ "\"outbounds\":{\"x\":{\"type\":\"socks5\",\"server\":\"a\",\"port\":1,\"username\":\"u\"}}," ++ final },
         .{ error.InvalidPort, start ++ "\"dns\":{\"listen\":[\"[::1]:0\"],\"upstream\":\"127.0.0.1:53\"}," ++ final },
         .{ error.MissingDnsListener, start ++ "\"dns\":{\"upstream\":\"127.0.0.1:53\"}," ++ final },
         .{ error.InvalidPort, start ++ "\"dns\":{\"hijack\":[\"any:0\"],\"upstream\":\"127.0.0.1:53\"}," ++ final },
@@ -124,7 +171,7 @@ test "reject incomplete, ambiguous and malformed policies" {
         .{ error.DuplicateField, start ++ "\"route\":{\"rules\":[],\"rules\":[]}}" },
         .{ error.MissingField, start ++ "\"route\":{}}" },
         .{ error.UnknownOutbound, rules ++ "MATCH,missing\"]}}" },
-        .{ error.ReservedOutbound, start ++ "\"outbounds\":{\"block\":{\"address\":\"a:1\"}}," ++ final },
+        .{ error.ReservedOutbound, start ++ "\"outbounds\":{\"block\":{\"type\":\"socks5\",\"server\":\"a\",\"port\":1}}," ++ final },
         .{ error.UnknownField, start ++ "\"typo\":1," ++ final },
         .{ error.InvalidSkip, start ++ "\"sniffing\":{\"skip\":[\"NETWORK,udp\"]}," ++ final },
         .{ error.InvalidCondition, rules ++ "UNKNOWN,x,direct" ++ end },
@@ -147,7 +194,7 @@ test "first match across inherited CIDRs, exact, suffix, keyword, ports and prot
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var cfg = try config.parse(t.allocator, &arena, t.io, "test",
-        \\{"gateway":{"wan":["wan"]},"outbounds":{"p":{"address":"127.0.0.1:1080"}},
+        \\{"gateway":{"wan":["wan"]},"outbounds":{"p":{"type":"socks5","server":"127.0.0.1","port":1080}},
         \\ "sniffing":{"skip":["DOMAIN-SUFFIX,push.test","IP-CIDR,203.0.113.0/25"]},
         \\ "route":{"rules":["DOMAIN,Exact.test,p","IP-CIDR,203.0.0.0/16,direct",
         \\ "DOMAIN-SUFFIX,example.org,p","IP-CIDR,203.0.113.1/24,block","DOMAIN-KEYWORD,ALGOLIA,p",
@@ -208,7 +255,7 @@ test "configured order, protocol priority and static sniff short circuits" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var cfg = try config.parse(t.allocator, &arena, t.io, "test",
-        \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"address":"host:1080"}},
+        \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"type":"socks5","server":"host","port":1080}},
         \\ "sniffing":{"enable":true,"protocols":["http,80,8080-8880","tls,443","stun","quic,443"],
         \\ "skip":["IP-CIDR,192.0.2.0/24","DOMAIN,skip.test"]},
         \\ "route":{"rules":["DST-PORT,8081,block","DOMAIN,fast.test,direct","PROTOCOL,http,p",
@@ -273,7 +320,7 @@ test "protocol miss retains unambiguous domain decisions unless sniffing supplie
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var cfg = try config.parse(t.allocator, &arena, t.io, "projection",
-        \\{"gateway":{"lan":["a"]},"outbounds":{"p":{"address":"host:1080"},"q":{"address":"host:1081"}},
+        \\{"gateway":{"lan":["a"]},"outbounds":{"p":{"type":"socks5","server":"host","port":1080},"q":{"type":"socks5","server":"host","port":1081}},
         \\ "sniffing":{"enable":true,"protocols":["http"]},
         \\ "route":{"rules":["PROTOCOL,http,p","DOMAIN-SUFFIX,deny.test,block","DOMAIN-SUFFIX,pass.test,direct","DOMAIN-SUFFIX,via.test,q","MATCH,p"]}}
     );
@@ -386,7 +433,7 @@ test "DNS labels, regex deduplication, limits and cleanup" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var cfg = try config.parse(t.allocator, &arena, t.io, "test",
-        \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"address":"host:1080","udp":false}},
+        \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"type":"socks5","server":"host","port":1080,"udp":false}},
         \\ "sniffing":{"skip":["DOMAIN-REGEX,^x$"]},
         \\ "route":{"rules":["DOMAIN-REGEX,^x$,block","DOMAIN-REGEX,^x$,direct",
         \\ "DOMAIN-REGEX,(*NO_JIT)(*LIMIT_MATCH=1)^(a+)+$,block",
@@ -395,7 +442,7 @@ test "DNS labels, regex deduplication, limits and cleanup" {
     );
     defer cfg.deinit();
     const p = &cfg.policy;
-    try t.expect(!cfg.settings.outbounds.get("p").?.udp);
+    try t.expect(!cfg.settings.outbounds.get("p").?.supportsUdp());
     try t.expectEqual(2, p.regexes.count());
     try t.expectEqual(3, (try p.matchDomain("x")).words[0]);
     try t.expect(try p.shouldSkipSniff("x", ip));
@@ -535,7 +582,7 @@ test "RULE-SET shares slots across repeated references, classical conditions and
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const data =
-        \\{"gateway":{"wan":["eth"]},"outbounds":{"p":{"address":"127.0.0.1:1080"}},
+        \\{"gateway":{"wan":["eth"]},"outbounds":{"p":{"type":"socks5","server":"127.0.0.1","port":1080}},
         \\ "sniffing":{"enable":true,"protocols":["tls"],"skip":["RULE-SET,skip"]},
         \\ "rule_sets":{
         \\ "skip":{"type":"inline","behavior":"classical","payload":["DOMAIN-SUFFIX,ex.test","PROCESS-NAME, app ","IP-CIDR,203.0.113.0/24"]},
@@ -634,7 +681,7 @@ test "file YAML, HTTP text and missing remote GeoSite compile offline relative t
     try tmp.dir.writeFile(t.io, .{ .sub_path = "data/sites.yaml", .data = "payload:\n  - '+.a.test'\n  - \".b.test\"\n" });
     const data =
         \\{"gateway":{"lan":["eth"],"data_dir":"data","geosite":{"path":"site.dat","url":"https://rules.test/geo"}},
-        \\ "outbounds":{"p":{"address":"proxy.test:1080"}},
+        \\ "outbounds":{"p":{"type":"socks5","server":"proxy.test","port":1080}},
         \\ "rule_sets":{"a":{"type":"file","format":"yaml","behavior":"domain","path":"sites.yaml"},
         \\ "b":{"type":"http","format":"text","behavior":"ipcidr","path":"ip.txt","url":"https://rules.test/ip","headers":{"User-Agent":"engwiz"},"outbound":"p"}},
         \\ "route":{"rules":["RULE-SET,a,block","RULE-SET,b,block","GEOSITE,CN,block","MATCH,direct"]}}

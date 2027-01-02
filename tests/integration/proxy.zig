@@ -536,7 +536,7 @@ const Echo = struct {
 };
 
 const proxy_rules =
-    \\ "outbounds":{"plain":{"address":"127.0.0.1:1080"},"auth":{"address":"[::1]:1081","username":"bob","password":"pass"}},
+    \\ "outbounds":{"plain":{"type":"socks5","server":"127.0.0.1","port":1080},"auth":{"type":"socks5","server":"::1","port":1081,"username":"bob","password":"pass"}},
     \\ "sniffing":{"enable":true,"timeout_ms":5000,"protocols":["http,443","tls,443","quic,443"],"skip":["IP-CIDR,203.0.113.2/32"]},
     \\ "route":{"rules":["IP-CIDR,192.0.2.103/32,plain","DOMAIN,e.test,plain","DOMAIN,f.test,plain",
     \\ "DOMAIN,c.test,block","DOMAIN,a.test,plain","DOMAIN,b.test,auth","PROTOCOL,http,block",
@@ -610,13 +610,13 @@ fn proxyIntegration(init: std.process.Init, client: network.Namespace, mode: Pro
         ,
         .original_ip =>
         \\{"gateway":{"lan":["lan"]},"sniffing":{"enable":true,"override_destination":false,"protocols":["tls","quic"]},
-        \\ "outbounds":{"plain":{"address":"127.0.0.1:1080"}},"route":{"rules":["DOMAIN,b.test,plain","MATCH,block"]}}
+        \\ "outbounds":{"plain":{"type":"socks5","server":"127.0.0.1","port":1080}},"route":{"rules":["DOMAIN,b.test,plain","MATCH,block"]}}
         ,
         // Use the existing client veth as a real upstream on the WAN.
         .wan =>
         \\{"gateway":{"wan":["lan"]},"sniffing":{"enable":true,"timeout_ms":1000,"protocols":["http,8080,8082","tls,8080","stun,8081,8083","quic,8081"]},
         \\ "dns":{"listen":["127.0.0.1:5353","[::1]:5353"],"upstream":"tcp+udp://127.0.0.1:5354","reject_qtypes":["HTTPS"]},
-        \\ "outbounds":{"plain":{"address":"127.0.0.1:1080"},"tcp-only":{"address":"127.0.0.1:1080","udp":false},"other":{"address":"127.0.0.1:1082"}},
+        \\ "outbounds":{"plain":{"type":"socks5","server":"127.0.0.1","port":1080},"tcp-only":{"type":"socks5","server":"127.0.0.1","port":1080,"udp":false},"other":{"type":"socks5","server":"127.0.0.1","port":1082}},
         \\ "route":{"rules":["DST-PORT,8082,plain","DOMAIN,c.test,tcp-only","DOMAIN,e.test,plain","DOMAIN,f.test,other","PROTOCOL,stun,direct","DST-PORT,8444,tcp-only","DOMAIN,a.test,direct","DOMAIN,b.test,plain","DOMAIN,g.test,plain","MATCH,direct"]}}
         ,
     };

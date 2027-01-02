@@ -22,7 +22,9 @@ test {
     _ = @import("sniff/sniff.zig");
     _ = quic;
     _ = @import("proxy/session.zig");
-    _ = @import("proxy/socks5.zig");
+    _ = @import("proxy/tcp.zig");
+    _ = @import("proxy/udp.zig");
+    _ = @import("outbound/socks5.zig");
     _ = transparent;
     _ = Proxy;
     _ = @import("proxy/proxy_test.zig");

@@ -8,11 +8,11 @@ const Tls = std.crypto.tls.Client;
 const eql = std.ascii.eqlIgnoreCase;
 const network = @import("../net/network.zig");
 const resolver = @import("../dns/resolver.zig");
-const socks5 = @import("../proxy/socks5.zig");
+const outbound = @import("../outbound/outbound.zig");
 const errors = @import("../errors.zig");
 
 pub const Header = struct { name: []const u8, value: []const u8 };
-pub const Proxy = struct { node: IpAddress, out: *const @import("../config/compile.zig").Outbound };
+pub const Proxy = struct { node: IpAddress, out: *const outbound.Config };
 
 const max_head = 16 * 1024;
 const max_redirects = 5;
@@ -67,7 +67,7 @@ const Url = struct {
         return .{ .uri = uri, .host = host, .port = uri.port orelse if (tls) @as(u16, 443) else 80, .tls = tls };
     }
 
-    fn target(self: Url) socks5.Target {
+    fn target(self: Url) outbound.Target {
         const ip = IpAddress.parse(self.host, self.port) catch return .{
             .ip = .{ .ip4 = .unspecified(self.port) },
             .domain = self.host,
@@ -248,9 +248,7 @@ const Wait = struct {
     }
 
     fn resolve(self: Wait, gpa: Allocator, conf: anyerror!HostName.ResolvConf, url: Url) !IpAddress {
-        var buf: [HostName.max_len + 6]u8 = undefined;
-        const address = try std.mem.print(&buf, "{s}:{d}", .{ url.uri.host.?.percent_encoded, url.port });
-        return resolver.resolveUntil(self.io, gpa, address, conf, self.deadline, self.stop_fd);
+        return resolver.resolveUntil(self.io, gpa, url.host, url.port, conf, self.deadline, self.stop_fd);
     }
 };
 
@@ -271,7 +269,7 @@ const Socket = struct {
     }
 
     fn handshake(self: *Socket, proxy: Proxy, url: Url) !void {
-        var hs = try socks5.Handshake.init(proxy.out, .connect, url.target());
+        var hs = try outbound.Handshake.init(proxy.out, .connect, url.target());
         while (true) {
             try self.wait.poll(self.fd, hs.events());
             if (try hs.advance(self.fd) != null) return;
@@ -504,7 +502,7 @@ test "download uses SOCKS remote DNS, then streams HTTP and honors stop even whe
     const req = try request("http://a.test:8080?x", &.{});
     try socket.handshake(.{
         .node = .{ .ip4 = .loopback(1080) },
-        .out = &.{ .address = "127.0.0.1:1080", .username = null, .password = null, .udp = false },
+        .out = &.{ .socks5 = .{ .server = "127.0.0.1", .port = 1080, .udp = false } },
     }, req.url);
     try req.send(&socket.writer);
     const body = (try receive(&socket.reader, testing.allocator, 2)).done.?;

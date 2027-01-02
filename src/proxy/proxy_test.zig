@@ -35,7 +35,7 @@ fn testGeneration(id: u64, text: []const u8) !*Generation {
 
 test "route logs distinguish sniffed host from SOCKS target and escape fields" {
     const gen = try testGeneration(1,
-        \\{"gateway":{"lan":["lan"]},"outbounds":{"jp":{"address":"127.0.0.1:1082"}},"route":{"rules":["MATCH,jp"]}}
+        \\{"gateway":{"lan":["lan"]},"outbounds":{"jp":{"type":"socks5","server":"127.0.0.1","port":1082}},"route":{"rules":["MATCH,jp"]}}
     );
     defer gen.release();
     var s = testSession(linux.IPPROTO.TCP, 443, 1);
@@ -64,7 +64,7 @@ test "route logs distinguish sniffed host from SOCKS target and escape fields" {
 
 test "full-cone logs use the current outbound and escape the local process" {
     const gen = try testGeneration(1,
-        \\{"gateway":{"wan":["wan"]},"outbounds":{"jp":{"address":"127.0.0.1:1082"}},"route":{"rules":["MATCH,jp"]}}
+        \\{"gateway":{"wan":["wan"]},"outbounds":{"jp":{"type":"socks5","server":"127.0.0.1","port":1082}},"route":{"rules":["MATCH,jp"]}}
     );
     defer gen.release();
     var s = testSession(linux.IPPROTO.UDP, 443, 0);
@@ -81,7 +81,7 @@ test "full-cone logs use the current outbound and escape the local process" {
 
 test "reloading without a DNS entry retains only the original DNS identity" {
     const policy =
-        \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"address":"127.0.0.1:1080"}},
+        \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"type":"socks5","server":"127.0.0.1","port":1080}},
         \\ "sniffing":{"enable":true,"protocols":["tls"],"skip":["DOMAIN,a.test"]},
         \\ "route":{"rules":["PROTOCOL,tls,block","DOMAIN,a.test,p","MATCH,direct"]}}
     ;
@@ -103,7 +103,7 @@ test "reloading without a DNS entry retains only the original DNS identity" {
     // A destination override from a sniffer is not a DNS binding.
     s.name_source = .sniff;
     const last = try testGeneration(3,
-        \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"address":"127.0.0.1:1080"}},
+        \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"type":"socks5","server":"127.0.0.1","port":1080}},
         \\ "route":{"rules":["DOMAIN,a.test,p","MATCH,direct"]}}
     );
     defer last.release();
@@ -116,14 +116,14 @@ test "TCP reload compares resolved endpoints and both credentials, not outbound 
         \\{"gateway":{"wan":["eth"]},"outbounds":{
     ;
     const original =
-        \\"p":{"address":"127.0.0.1:1080","username":"a","password":"b"}
+        \\"p":{"type":"socks5","server":"127.0.0.1","port":1080,"username":"a","password":"b"}
     ;
     const end =
         \\},"route":{"rules":["MATCH,p"]}}
     ;
     const old = try testGeneration(1, prefix ++ original ++ end);
     defer old.release();
-    const same = try testGeneration(2, prefix ++ "\"other\":{\"address\":\"[::1]:1080\"}," ++ original ++ end);
+    const same = try testGeneration(2, prefix ++ "\"other\":{\"type\":\"socks5\",\"server\":\"::1\",\"port\":1080}," ++ original ++ end);
     defer same.release();
     var s = testSession(linux.IPPROTO.TCP, 443, 1);
     s.index = 1;
@@ -135,10 +135,10 @@ test "TCP reload compares resolved endpoints and both credentials, not outbound 
     try t.expectEqual(1, old.refs.load(.monotonic));
     try t.expectEqual(2, same.refs.load(.monotonic));
     for ([_][]const u8{
-        prefix ++ "\"p\":{\"address\":\"127.0.0.1:1081\",\"username\":\"a\",\"password\":\"b\"}" ++ end,
-        prefix ++ "\"p\":{\"address\":\"127.0.0.1:1080\",\"username\":\"x\",\"password\":\"b\"}" ++ end,
-        prefix ++ "\"p\":{\"address\":\"127.0.0.1:1080\",\"username\":\"a\",\"password\":\"x\"}" ++ end,
-        prefix ++ "\"p\":{\"address\":\"127.0.0.1:1080\"}" ++ end,
+        prefix ++ "\"p\":{\"type\":\"socks5\",\"server\":\"127.0.0.1\",\"port\":1081,\"username\":\"a\",\"password\":\"b\"}" ++ end,
+        prefix ++ "\"p\":{\"type\":\"socks5\",\"server\":\"127.0.0.1\",\"port\":1080,\"username\":\"x\",\"password\":\"b\"}" ++ end,
+        prefix ++ "\"p\":{\"type\":\"socks5\",\"server\":\"127.0.0.1\",\"port\":1080,\"username\":\"a\",\"password\":\"x\"}" ++ end,
+        prefix ++ "\"p\":{\"type\":\"socks5\",\"server\":\"127.0.0.1\",\"port\":1080}" ++ end,
         prefix ++ "},\"route\":{\"rules\":[\"MATCH,direct\"]}}",
         prefix ++ "},\"route\":{\"rules\":[\"MATCH,block\"]}}",
     }) |text| {
@@ -165,7 +165,7 @@ test "in-flight sniff keeps old regex and arena alive, then revalidates direct T
     const t = std.testing;
     const base =
         \\{"gateway":{"wan":["eth"]},"sniffing":{"enable":true,"protocols":["http"],"override_destination":false},
-        \\"outbounds":{"p":{"address":"127.0.0.1:1080"}},
+        \\"outbounds":{"p":{"type":"socks5","server":"127.0.0.1","port":1080}},
     ;
     var s = testSession(linux.IPPROTO.TCP, 80, 0);
     s.index = 1;
@@ -210,7 +210,7 @@ test "unique DNS rechecks a cached proxy route before dialing" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var cfg = try config.parse(t.allocator, &arena, t.io, "snapshot",
-        \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"address":"p:1080"},"q":{"address":"q:1080"}},
+        \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"type":"socks5","server":"p","port":1080},"q":{"type":"socks5","server":"q","port":1080}},
         \\ "route":{"rules":["DOMAIN,a.test,p","DOMAIN,b.test,q","MATCH,block"]}}
     );
     defer cfg.deinit();
@@ -228,7 +228,7 @@ test "UDP-disabled proxy skips destination sniff but still allows protocol routi
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var cfg = try config.parse(t.allocator, &arena, t.io, "udp",
-        \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"address":"p:1080","udp":false}},
+        \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"type":"socks5","server":"p","port":1080,"udp":false}},
         \\ "sniffing":{"enable":true,"protocols":["quic","stun,3478"]},
         \\ "route":{"rules":["PROTOCOL,stun,direct","MATCH,p"]}}
     );
@@ -245,7 +245,7 @@ test "unique DNS wins over SNI; disabling destination override still routes by S
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var cfg = try config.parse(t.allocator, &arena, t.io, "routing",
-        \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"address":"p:1080"},"q":{"address":"q:1080"}},
+        \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"type":"socks5","server":"p","port":1080},"q":{"type":"socks5","server":"q","port":1080}},
         \\ "sniffing":{"enable":true,"override_destination":false,"protocols":["http","tls"]},
         \\ "route":{"rules":["PROTOCOL,http,block","DOMAIN,dns.test,p","DOMAIN,sni.test,q","MATCH,block"]}}
     );
@@ -279,7 +279,7 @@ test "only eligible proxy flows sniff for the destination, never for a second ro
     defer arena.deinit();
     const a = arena.allocator();
     var cfg = try config.parse(t.allocator, &arena, t.io, "destination",
-        \\{"gateway":{"wan":["wan"]},"outbounds":{"p":{"address":"p:1080"}},
+        \\{"gateway":{"wan":["wan"]},"outbounds":{"p":{"type":"socks5","server":"p","port":1080}},
         \\ "sniffing":{"enable":true,"protocols":["dtls","stun","ntp","bittorrent","tls,443,8888","http,80,8080","quic,443"],
         \\ "skip":["IP-CIDR,203.0.113.2/32"]},
         \\ "route":{"rules":["DST-PORT,8080,direct","DST-PORT,8888,block","MATCH,p"]}}
@@ -326,7 +326,7 @@ test "multiple DNS names with one proxy action allow a new target but not a new 
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var cfg = try config.parse(t.allocator, &arena, t.io, "projection",
-        \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"address":"p:1080"}},
+        \\{"gateway":{"lan":["lan"]},"outbounds":{"p":{"type":"socks5","server":"p","port":1080}},
         \\ "sniffing":{"enable":true,"protocols":["http"]},
         \\ "route":{"rules":["DOMAIN,a.test,p","DOMAIN,b.test,p","MATCH,block"]}}
     );
@@ -347,7 +347,7 @@ test "destination sniff requires both enable and override_destination" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     inline for (.{ "\"enable\":false,\"override_destination\":true", "\"enable\":true,\"override_destination\":false" }) |options| {
-        var cfg = try config.parse(t.allocator, &arena, t.io, "disabled", "{\"gateway\":{\"lan\":[\"lan\"]},\"outbounds\":{\"p\":{\"address\":\"p:1080\"}}," ++
+        var cfg = try config.parse(t.allocator, &arena, t.io, "disabled", "{\"gateway\":{\"lan\":[\"lan\"]},\"outbounds\":{\"p\":{\"type\":\"socks5\",\"server\":\"p\",\"port\":1080}}," ++
             "\"sniffing\":{" ++ options ++ ",\"protocols\":[\"tls\"]},\"route\":{\"rules\":[\"MATCH,p\"]}}");
         defer cfg.deinit();
         var s = testSession(linux.IPPROTO.TCP, 443, 1);

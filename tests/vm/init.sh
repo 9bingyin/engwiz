@@ -44,7 +44,7 @@ echo '{"gateway":{"lan":["lan"]},"route":{"rules":["PROCESS-NAME,foo,direct","MA
 shutdown_test /lan.json INT
 
 mount -t cgroup2 cgroup2 /sys/fs/cgroup
-echo '{"gateway":{"lan":["lan"],"wan":["lan"]},"dns":{"listen":["127.0.0.1:5353"],"upstream":"resolver.test:5354"},"outbounds":{"p":{"address":"socks.test:1080"}},"route":{"rules":["MATCH,p"]}}' > /both.json
+echo '{"gateway":{"lan":["lan"],"wan":["lan"]},"dns":{"listen":["127.0.0.1:5353"],"upstream":"resolver.test:5354"},"outbounds":{"p":{"type":"socks5","server":"socks.test","port":1080}},"route":{"rules":["MATCH,p"]}}' > /both.json
 shutdown_test /both.json INT
 shutdown_test /both.json TERM
 ip link del lan

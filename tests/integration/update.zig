@@ -20,7 +20,7 @@ const settings =
     \\{"gateway":{"wan":["uplink"],"data_dir":"/tmp/engwiz-update/data",
     \\"geoip":{"path":"ip.dat","url":"http://127.0.0.1:18080/i","interval_sec":3600,"outbound":"direct","size_limit":256,"headers":{"X-Update":"i"}},
     \\"geosite":{"path":"site.dat","url":"http://127.0.0.1:18080/g","interval_sec":3600,"outbound":"direct","size_limit":256,"headers":{"X-Update":"g"}}},
-    \\"outbounds":{"a":{"address":"127.0.0.1:1080"},"b":{"address":"127.0.0.1:1081"},"fetch":{"address":"127.0.0.1:11080"}},
+    \\"outbounds":{"a":{"type":"socks5","server":"127.0.0.1","port":1080},"b":{"type":"socks5","server":"127.0.0.1","port":1081},"fetch":{"type":"socks5","server":"127.0.0.1","port":11080}},
     \\"sniffing":{"enable":true,"protocols":["http,8080"],"timeout_ms":5000},
     \\"rule_sets":{
     \\"names":{"type":"http","behavior":"domain","format":"mrs","path":"names.mrs","url":"http://rules.test/m","interval_sec":2,"outbound":"fetch","size_limit":96,"headers":{"X-Update":"m"}},

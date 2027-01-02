@@ -20,7 +20,7 @@ const dns =
     \\"dns":{"listen":["127.0.0.1:5353","[::1]:5353","127.0.0.1:53"],"upstream":"tcp+udp://127.0.0.1:5354","reject_qtypes":["HTTPS"]},
 ;
 const outbounds =
-    \\"outbounds":{"fixed":{"address":"127.0.0.1:1080"},"moving":{"address":"127.0.0.1:1082"}},
+    \\"outbounds":{"fixed":{"type":"socks5","server":"127.0.0.1","port":1080},"moving":{"type":"socks5","server":"127.0.0.1","port":1082}},
 ;
 const gateway =
     \\{"gateway":{"wan":["uplink","extra"],"geoip":"engwiz-reload.dat","geosite":"engwiz-site.dat"},
@@ -30,7 +30,7 @@ const rules =
 ;
 const initial =
     \\{"gateway":{"wan":["uplink"],"geoip":"engwiz-reload.dat","geosite":"engwiz-site.dat"},
-    \\"outbounds":{"fixed":{"address":"127.0.0.1:1080"},"moving":{"address":"127.0.0.1:1081"}},
+    \\"outbounds":{"fixed":{"type":"socks5","server":"127.0.0.1","port":1080},"moving":{"type":"socks5","server":"127.0.0.1","port":1081}},
     \\"dns":{"listen":["127.0.0.1:5353"],"upstream":"tcp+udp://127.0.0.1:5354","reject_qtypes":["HTTPS"]},
 ++ rules ++
     \\"GEOSITE,TEST,moving","DST-PORT,8080,direct","GEOIP,TEST,fixed","MATCH,direct"]}}
@@ -123,7 +123,7 @@ fn processCases(daemon: Daemon, peer: Peer, fixed: it.Socks, moving: it.Socks) !
 
     // Rebuilding the only flow on an unchanged endpoint must retain its control socket.
     try daemon.reload(gateway ++
-        \\"outbounds":{"moving":{"address":"127.0.0.1:1082"},"fixed":{"address":"127.0.0.1:1080"}},
+        \\"outbounds":{"moving":{"type":"socks5","server":"127.0.0.1","port":1082},"fixed":{"type":"socks5","server":"127.0.0.1","port":1080}},
         \\"route":{"rules":["PROCESS-NAME,engwiz-integration,fixed","MATCH,block"]}}
     );
     try it.writeBytes(udp, "same");
@@ -136,7 +136,7 @@ fn processCases(daemon: Daemon, peer: Peer, fixed: it.Socks, moving: it.Socks) !
 
     // Same numeric slot, different endpoint, then the same slot with UDP disabled/enabled.
     const reordered = gateway ++
-        \\"outbounds":{"moving":{"address":"127.0.0.1:1082"},"fixed":{"address":"127.0.0.1:1080"}},
+        \\"outbounds":{"moving":{"type":"socks5","server":"127.0.0.1","port":1082},"fixed":{"type":"socks5","server":"127.0.0.1","port":1080}},
         \\"route":{"rules":["PROCESS-NAME,engwiz-integration,moving","MATCH,block"]}}
     ;
     try daemon.reload(reordered);
@@ -146,7 +146,7 @@ fn processCases(daemon: Daemon, peer: Peer, fixed: it.Socks, moving: it.Socks) !
     defer _ = linux.close(switched);
     try moving.datagram(udp, target, target, "reordered");
     try daemon.reload(gateway ++
-        \\"outbounds":{"moving":{"address":"127.0.0.1:1082","udp":false}},"route":{"rules":["MATCH,moving"]}}
+        \\"outbounds":{"moving":{"type":"socks5","server":"127.0.0.1","port":1082,"udp":false}},"route":{"rules":["MATCH,moving"]}}
     );
     try it.writeBytes(udp, "denied");
     try it.eof(switched);

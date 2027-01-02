@@ -386,8 +386,8 @@ with subtest("strict RFC 1928 UDP ASSOCIATE: unspecified addr, FRAG drop, TCP-cl
         {
             "gateway": routed,
             "outbounds": {
-                "strict4": {"address": f"{origin[0]}:1089"},
-                "strict6": {"address": f"[{origin[1]}]:1090"},
+                "strict4": {"type": "socks5", "server": origin[0], "port": 1089},
+                "strict6": {"type": "socks5", "server": origin[1], "port": 1090},
             },
             "route": {"rules": ["DST-PORT,8001,strict4", "DST-PORT,8002,strict6", "MATCH,block"]},
         }
@@ -434,8 +434,8 @@ with subtest("hot reload reordering outbound slots preserves active TCP connecti
         {
             "gateway": routed,
             "outbounds": {
-                "m": {"address": f"{uplink[0]}:1080", "username": "test", "password": "pass"},
-                "s": {"address": f"{origin[0]}:1080"},
+                "m": {"type": "socks5", "server": uplink[0], "port": 1080, "username": "test", "password": "pass"},
+                "s": {"type": "socks5", "server": origin[0], "port": 1080},
             },
             "route": {"rules": ["DST-PORT,8001,m", "DST-PORT,8002,s", "MATCH,block"]},
         }
@@ -451,8 +451,8 @@ with subtest("hot reload reordering outbound slots preserves active TCP connecti
         {
             "gateway": routed,
             "outbounds": {
-                "s": {"address": f"{origin[0]}:1080"},
-                "m": {"address": f"{uplink[0]}:1080", "username": "test", "password": "pass"},
+                "s": {"type": "socks5", "server": origin[0], "port": 1080},
+                "m": {"type": "socks5", "server": uplink[0], "port": 1080, "username": "test", "password": "pass"},
             },
             "route": {"rules": ["DST-PORT,8001,m", "DST-PORT,8002,s", "MATCH,block"]},
         }
@@ -553,8 +553,8 @@ def rec_cfg(interfaces, rules, sniffing_cfg, extra_dns=None):
     cfg = {
         "gateway": interfaces,
         "outbounds": {
-            "rec": {"address": f"{origin[0]}:1091"},
-            "m": {"address": f"{(primary if interfaces == side else uplink)[0]}:1080", "username": "test", "password": "pass"},
+            "rec": {"type": "socks5", "server": origin[0], "port": 1091},
+            "m": {"type": "socks5", "server": (primary if interfaces == side else uplink)[0], "port": 1080, "username": "test", "password": "pass"},
         },
         "sniffing": sniffing_cfg,
         "route": {"rules": rules},

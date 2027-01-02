@@ -13,14 +13,14 @@ const Datagram = [std.math.maxInt(u16)]u8;
 // During reload the old WAN hooks are live. Use the relay's marked DNS
 // transport rather than letting the system resolver route through the proxy.
 pub fn resolve(io: Io, gpa: Allocator, address: []const u8, conf: anyerror!Io.net.HostName.ResolvConf) !IpAddress {
-    return resolveUntil(io, gpa, address, conf, std.math.maxInt(i64), -1);
+    if (IpAddress.parseLiteral(address)) |literal| return literal else |_| {}
+    const host, const port = std.mem.cutScalarLast(u8, address, ':') orelse return error.InvalidEndpoint;
+    return resolveUntil(io, gpa, host, try std.fmt.parseInt(u16, port, 10), conf, std.math.maxInt(i64), -1);
 }
 
-pub fn resolveUntil(io: Io, gpa: Allocator, address: []const u8, conf: anyerror!Io.net.HostName.ResolvConf, deadline: i64, cancel: i32) !IpAddress {
-    if (IpAddress.parseLiteral(address)) |literal| return literal else |_| {}
-    const parts = std.mem.cutScalarLast(u8, address, ':').?;
-    const host = parts[0];
-    const ip = resolveHost(io, gpa, host, parts[1], conf, deadline, cancel) catch |err| return resolveError(host, err);
+pub fn resolveUntil(io: Io, gpa: Allocator, host: []const u8, port: u16, conf: anyerror!Io.net.HostName.ResolvConf, deadline: i64, cancel: i32) !IpAddress {
+    if (IpAddress.parse(host, port)) |literal| return literal else |_| {}
+    const ip = resolveHost(io, gpa, host, port, conf, deadline, cancel) catch |err| return resolveError(host, err);
     log.debug("resolve host={f} -> {f}", .{ std.zig.fmtString(host), ip });
     return ip;
 }
@@ -30,9 +30,8 @@ fn resolveError(host: []const u8, err: anytype) @TypeOf(err) {
     return err;
 }
 
-fn resolveHost(io: Io, gpa: Allocator, host: []const u8, port_text: []const u8, conf: anyerror!Io.net.HostName.ResolvConf, deadline: i64, cancel: i32) !IpAddress {
+fn resolveHost(io: Io, gpa: Allocator, host: []const u8, port: u16, conf: anyerror!Io.net.HostName.ResolvConf, deadline: i64, cancel: i32) !IpAddress {
     try Io.net.HostName.validate(host);
-    const port = try std.fmt.parseInt(u16, port_text, 10);
     if (try hosts(io, gpa, host, port)) |ip| return ip;
     const rc = try conf;
     if (!std.mem.endsWith(u8, host, ".") and std.mem.countScalar(u8, host, '.') < rc.ndots) {

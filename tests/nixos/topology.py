@@ -43,11 +43,11 @@ def configure(interfaces, rules, **extra):
     config = {
         "gateway": interfaces,
         "outbounds": {
-            "m": {"address": f"{relay[0]}:1080", "username": "test", "password": "pass"},
-            "s": {"address": f"{origin[0]}:1080"},
-            "m6": {"address": f"[{relay[1]}]:1080", "username": "test", "password": "pass"},
-            "s6": {"address": f"[{origin[1]}]:1080"},
-            "tcp_only": {"address": f"{origin[0]}:1080", "udp": False},
+            "m": {"type": "socks5", "server": relay[0], "port": 1080, "username": "test", "password": "pass"},
+            "s": {"type": "socks5", "server": origin[0], "port": 1080},
+            "m6": {"type": "socks5", "server": relay[1], "port": 1080, "username": "test", "password": "pass"},
+            "s6": {"type": "socks5", "server": origin[1], "port": 1080},
+            "tcp_only": {"type": "socks5", "server": origin[0], "port": 1080, "udp": False},
         },
         "route": {"rules": rules},
         **extra,

@@ -74,18 +74,23 @@
     "reject_qtypes": ["HTTPS"],
   },
 
-  // SOCKS5 outbounds. Names "direct" and "block" are reserved.
+  // Map of named outbounds. Names "direct" and "block" are reserved.
+  // Required: type ("socks5"), server (hostname, IPv4 or unbracketed IPv6) and port (integer 1-65535).
   "outbounds": {
     "proxy": {
-      "address": "127.0.0.1:1080",
-      // Optional RFC 1929 credentials (both must be set if used).
+      "type": "socks5",
+      "server": "127.0.0.1",
+      "port": 1080,
+      // Optional RFC 1929 credentials (supply both or neither, 1-255 bytes each).
       // "username": "user",
       // "password": "secret",
       // Enable SOCKS5 UDP ASSOCIATE (default: true).
       "udp": true,
     },
     "japan": {
-      "address": "127.0.0.1:1082",
+      "type": "socks5",
+      "server": "127.0.0.1",
+      "port": 1082,
       "udp": true,
     },
   },

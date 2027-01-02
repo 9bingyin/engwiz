@@ -76,7 +76,7 @@ const specific = v4(0xc0a80902, 5355);
 const resolver_ip = 0xc0a80803;
 
 const base =
-    \\{"gateway":{"lan":["dns-lan","dns-wan"]},"outbounds":{"edge":{"address":"127.0.0.1:1080"}},
+    \\{"gateway":{"lan":["dns-lan","dns-wan"]},"outbounds":{"edge":{"type":"socks5","server":"127.0.0.1","port":1080}},
     \\ "route":{"rules":["DST-PORT,444,block","DOMAIN,a.test,edge","MATCH,direct"]},
     \\ "dns":{"listen":["192.168.8.1:5353"],"upstream":"resolver.test:5354"
 ;
@@ -268,7 +268,7 @@ const Hijack = struct {
         self.trace_start = try self.stderr.length(io);
         try self.daemon.reload(
             \\{"log_level":"trace","gateway":{"lan":["dns-lan","dns-wan"]},
-            \\ "outbounds":{"edge":{"address":"127.0.0.1:1080"}},
+            \\ "outbounds":{"edge":{"type":"socks5","server":"127.0.0.1","port":1080}},
             \\ "sniffing":{"enable":true,"protocols":["tls,443"],"timeout_ms":300,"skip":["IP-CIDR,192.168.9.3/32"]},
             \\ "route":{"rules":["DST-PORT,5355,block","MATCH,edge"]}}
         );
@@ -664,7 +664,7 @@ fn dnsTransports(init: std.process.Init, cfg: *engwiz.config.Config, controller:
 
 fn dnsProjection(init: std.process.Init) !void {
     var cfg = try engwiz.config.parse(init.gpa, init.arena, init.io, "dns",
-        \\{"gateway":{"lan":["lan"]},"outbounds":{"edge":{"address":"127.0.0.1:1080"}},
+        \\{"gateway":{"lan":["lan"]},"outbounds":{"edge":{"type":"socks5","server":"127.0.0.1","port":1080}},
         \\ "dns":{"listen":["127.0.0.1:5353","[::1]:5353"],"upstream":"tcp+udp://127.0.0.1:5354","reject_qtypes":["HTTPS"]},
         \\ "sniffing":{"enable":true,"protocols":["quic,443","stun,3478"],"skip":["DOMAIN,s.test"]},
         \\ "route":{"rules":["IP-CIDR,192.0.2.99/32,direct","DST-PORT,444,block","PROTOCOL,stun,direct",

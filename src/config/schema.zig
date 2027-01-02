@@ -13,10 +13,10 @@ fn Scalar(comptime T: type) type {
         value: T,
 
         pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-            if (T == u32) {
+            if (T == u32 or T == u16) {
                 const token = try source.next();
                 if (token != .number) return error.UnexpectedToken;
-                return .{ .value = try std.fmt.parseUnsigned(u32, token.number, 10) };
+                return .{ .value = try std.fmt.parseUnsigned(T, token.number, 10) };
             }
             if (try source.peekNextTokenType() != .string) return error.UnexpectedToken;
             return .{ .value = try std.json.innerParse(T, a, source, options) };
@@ -157,6 +157,28 @@ const Paths = struct {
 };
 
 const Level = @import("../log.zig").Level;
+const RawOutbound = struct {
+    type: String,
+    server: String,
+    port: Scalar(u16),
+    username: Scalar(?Text) = .{ .value = null },
+    password: Scalar(?Text) = .{ .value = null },
+    udp: bool = true,
+
+    fn decode(self: *const RawOutbound) !Outbound {
+        const kind = std.meta.stringToEnum(std.meta.Tag(Outbound), self.type.value) orelse return error.InvalidEnumTag;
+        return switch (kind) {
+            .socks5 => .{ .socks5 = .{
+                .server = self.server.value,
+                .port = self.port.value,
+                .username = self.username.value,
+                .password = self.password.value,
+                .udp = self.udp,
+            } },
+        };
+    }
+};
+
 const RawSettings = struct {
     log_level: String = .{ .value = "info" },
     rule_sets: std.json.ArrayHashMap(RawSet) = .{},
@@ -175,12 +197,7 @@ const RawSettings = struct {
         upstream: String,
         reject_qtypes: []const String = &.{},
     } = null,
-    outbounds: std.json.ArrayHashMap(struct {
-        address: String,
-        username: ?String = null,
-        password: ?String = null,
-        udp: bool = true,
-    }) = .{},
+    outbounds: std.json.ArrayHashMap(RawOutbound) = .{},
     sniffing: struct {
         enable: bool = false,
         override_destination: bool = true,
@@ -239,13 +256,9 @@ const RawSettings = struct {
             },
             .route = .{ .rules = try strings(a, raw.route.rules) },
         };
-        for (raw.outbounds.map.keys(), raw.outbounds.map.values()) |name, out| {
-            try settings.outbounds.putNoClobber(a, name, .{
-                .address = out.address.value,
-                .username = if (out.username) |v| v.value else null,
-                .password = if (out.password) |v| v.value else null,
-                .udp = out.udp,
-            });
+        try settings.outbounds.ensureTotalCapacity(a, raw.outbounds.map.count());
+        for (raw.outbounds.map.keys(), raw.outbounds.map.values()) |name, *out| {
+            settings.outbounds.putAssumeCapacityNoClobber(name, try out.decode());
         }
         if (g.geoip == null and g.geosite == null and g.data_dir == null and raw.rule_sets.map.count() == 0) return settings;
         const cwd = try std.process.currentPathAlloc(io, a);
@@ -292,12 +305,7 @@ const Gateway = struct {
     geosite: ?Text,
 };
 
-pub const Outbound = struct {
-    address: Text,
-    username: ?Text,
-    password: ?Text,
-    udp: bool,
-};
+const Outbound = @import("../outbound/outbound.zig").Config;
 
 pub const Settings = struct {
     log_level: Level = .info,
@@ -339,11 +347,7 @@ pub const Settings = struct {
         for (self.outbounds.keys(), self.outbounds.values()) |name, out| {
             if (eql(u8, name, "direct") or eql(u8, name, "block")) return error.ReservedOutbound;
             if (name.len == 0 or std.mem.findAny(u8, name, ",:\x00 \r\n\t") != null) return error.InvalidOutbound;
-            try endpoint(out.address, .connect);
-            if ((out.username == null) != (out.password == null)) return error.InvalidCredentials;
-            for ([_]?Text{ out.username, out.password }) |field| {
-                if (field) |s| if (s.len == 0 or s.len > 255) return error.InvalidCredentials;
-            }
+            try out.validate();
         }
         if (self.dns) |dns| {
             if (dns.listen.len == 0 and dns.hijack.len == 0) return error.MissingDnsListener;
