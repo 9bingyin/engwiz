@@ -101,7 +101,19 @@ fn signalFd(signals: []const std.posix.SIG) !i32 {
     var mask = std.posix.sigemptyset();
     for (signals) |sig| std.posix.sigaddset(&mask, sig);
     std.posix.sigprocmask(std.posix.SIG.BLOCK, &mask, null);
-    return std.posix.signalfd(-1, &mask, linux.SFD.CLOEXEC);
+    return std.posix.signalfd(-1, &mask, linux.SFD.CLOEXEC | linux.SFD.NONBLOCK);
+}
+
+fn readHup(fd: i32, revents: i16) !bool {
+    if (revents == 0) return false;
+    if (revents & linux.POLL.IN == 0) return error.SignalReadFailed;
+    var info: linux.signalfd_siginfo = undefined;
+    const n = std.posix.read(fd, std.mem.asBytes(&info)) catch |err| switch (err) {
+        error.WouldBlock => return false,
+        else => return err,
+    };
+    if (n != @sizeOf(linux.signalfd_siginfo)) return error.SignalReadFailed;
+    return info.signo == @backingInt(linux.SIG.HUP);
 }
 
 pub fn main(init: std.process.Init) !u8 {
@@ -120,6 +132,7 @@ pub fn main(init: std.process.Init) !u8 {
     logging.init(init);
     logging.setLevel(options.effective(.info));
     return execute(init, options) catch |err| {
+        if (err == error.Canceled and options.command == .run) return 0;
         log.err("{t}", .{err});
         return 1;
     };
@@ -145,7 +158,7 @@ fn execute(init: std.process.Init, options: Cli.Options) !u8 {
     var live = blk: {
         const bootstrap: Bootstrap = if (check) error.NoNameServer else std.Io.net.HostName.ResolvConf.init(init.io);
         const gen = Live.load(init.io, gpa, options, null, bootstrap, stop_fd) catch |err| {
-            if (err == error.Canceled and !check) return 0;
+            if (err == error.Canceled and !check) return err;
             log.err("{f}: {t}", .{ std.zig.fmtString(file), err });
             return 2;
         };
@@ -159,7 +172,7 @@ fn execute(init: std.process.Init, options: Cli.Options) !u8 {
         const g = gen.cfg.settings.gateway;
         net = try Network.init(init.io, gpa, g.lan, g.wan, g.link_mode);
         errdefer net.deinit(init.io);
-        break :blk try Live.prepare(&net, &net.ifaces, gen, null);
+        break :blk try Live.prepare(&net, &net.ifaces, gen, null, stop_fd);
     };
     defer net.deinit(init.io);
     defer live.deinit();
@@ -203,13 +216,8 @@ fn execute(init: std.process.Init, options: Cli.Options) !u8 {
         if (fds[2].revents != 0) return 1;
         if (fds[3].revents != 0 and !proxy.reap()) return 1;
         if (fds[4].revents != 0 or fds[5].revents != 0) try proxy.start();
-        if (fds[0].revents != 0) {
-            var signal: linux.signalfd_siginfo = undefined;
-            const n = linux.read(signal_fd, std.mem.asBytes(&signal), @sizeOf(linux.signalfd_siginfo));
-            if (linux.errno(n) == .INTR) continue;
-            if (n != @sizeOf(linux.signalfd_siginfo)) return error.SignalReadFailed;
-        }
-        if (fds[0].revents != 0 or fds[6].revents != 0) {
+        const hup = try readHup(signal_fd, fds[0].revents);
+        if (hup or fds[6].revents != 0) {
             notify.send(init.io, socket, .reloading);
             live.updates.stop();
             const next = live.reload(&net, &proxy, options, stop_fd) catch |err| {
@@ -226,7 +234,7 @@ fn execute(init: std.process.Init, options: Cli.Options) !u8 {
             live.deinit();
             live = next;
             notify.send(init.io, socket, .ready);
-            log.info("reloaded generation {d} trigger={s} kept={d} closed={d}", .{ live.gen.id, if (fds[0].revents != 0) "sighup" else "update", proxy.kept, proxy.closed });
+            log.info("reloaded generation {d} trigger={s} kept={d} closed={d}", .{ live.gen.id, if (hup) "sighup" else "update", proxy.kept, proxy.closed });
         }
         if (fds[1].revents == 0) {
             const at = retry_at orelse continue;
@@ -285,13 +293,13 @@ const Live = struct {
         return bootstrap;
     }
 
-    fn prepare(net: *Network, ifaces: *const engwiz.network.Interfaces, gen: *Generation, old: ?*Live) !*Live {
+    fn prepare(net: *Network, ifaces: *const engwiz.network.Interfaces, gen: *Generation, old: ?*Live, stop_fd: i32) !*Live {
         const self = try gen.arena.allocator().create(Live);
         self.gen = gen;
         const bootstrap = bootstrapResolver(gen.resolver, old);
         try self.updates.prepare(net.io, gen, if (old) |prev| &prev.updates else null);
         errdefer self.updates.deinit();
-        self.dns = try .initWithResolver(net.io, net.gpa, &gen.cfg, bootstrap);
+        self.dns = try .initWithResolver(net.io, net.gpa, &gen.cfg, bootstrap, stop_fd);
         errdefer self.dns.stop();
         self.controller = try engwiz.Controller.prepare(net.gpa, net, ifaces, &gen.cfg.policy, .{
             .dns = gen.cfg.settings.dns != null,
@@ -327,7 +335,7 @@ const Live = struct {
             const g = gen.cfg.settings.gateway;
             ifaces = try .init(net.gpa, g.lan, g.wan);
             errdefer ifaces.deinit(net.gpa);
-            break :blk try prepare(net, &ifaces, gen, self);
+            break :blk try prepare(net, &ifaces, gen, self, stop_fd);
         };
         errdefer ifaces.deinit(net.gpa);
         errdefer next.deinit();
@@ -344,6 +352,23 @@ const Live = struct {
         self.gen.release();
     }
 };
+
+test "SIGHUP signalfd is nonblocking and consumes each pending reload once" {
+    const t = std.testing;
+    var previous: std.posix.sigset_t = undefined;
+    std.posix.sigprocmask(std.posix.SIG.BLOCK, null, &previous);
+    defer std.posix.sigprocmask(std.posix.SIG.SETMASK, &previous, null);
+    const fd = try signalFd(&.{.HUP});
+    defer _ = linux.close(fd);
+    const flags = linux.fcntl(fd, linux.F.GETFL, 0);
+    try engwiz.errors.check(flags);
+    try t.expect(flags & linux.SFD.NONBLOCK != 0);
+    try t.expect(!try readHup(fd, linux.POLL.IN));
+    try std.posix.raise(.HUP);
+    try t.expect(try readHup(fd, linux.POLL.IN));
+    try t.expect(!try readHup(fd, linux.POLL.IN));
+    try t.expectError(error.SignalReadFailed, readHup(fd, linux.POLL.ERR));
+}
 
 test "CLI commands, default config, flags and literal paths" {
     const t = std.testing;

@@ -178,6 +178,22 @@ test "reject incomplete, ambiguous and malformed policies" {
         .{ error.UnknownOutbound, rules ++ "DOMAIN,a,missing" ++ end },
         .{ error.InvalidPort, rules ++ "DST-PORT,10-1,direct" ++ end },
         .{ error.InvalidCidr, rules ++ "IP-CIDR,1.2.3.4/33,direct" ++ end },
+        .{ error.InvalidCidr, rules ++ "IP-CIDR6,0:0:0:0:0:ffff::192.0.2.1/96,block" ++ end },
+        .{ error.InvalidCidr, start ++ "\"sniffing\":{\"skip\":[\"IP-CIDR,2001:db8:1:2:3:4:5::6/96\"]}," ++ final },
+        .{ error.InvalidCidr, rules ++ "IP-CIDR6,192.0.2.0/24,direct,no-resolve" ++ end },
+        .{ error.ExtraColumn, rules ++ "IP-CIDR,192.0.2.0/24,direct,NO-RESOLVE" ++ end },
+        .{ error.ExtraColumn, rules ++ "IP-CIDR,192.0.2.0/24,direct,no-resolve,no-resolve" ++ end },
+        .{ error.ExtraColumn, rules ++ "GEOIP,test,direct,other" ++ end },
+        .{ error.ExtraColumn, rules ++ "DOMAIN,example.org,direct,no-resolve" ++ end },
+        .{ error.ExtraColumn, rules ++ "PROCESS-NAME,app,direct,no-resolve" ++ end },
+        .{ error.ExtraColumn, rules ++ "MATCH,direct,no-resolve" ++ end },
+        .{ error.ExtraColumn, start ++ "\"sniffing\":{\"skip\":[\"PROCESS-NAME,app,no-resolve\"]}," ++ final },
+        .{ error.InvalidColumn, rules ++ "DOMAIN-WILDCARD,,direct" ++ end },
+        .{ error.InvalidDomain, rules ++ "DOMAIN-WILDCARD,foo bar,direct" ++ end },
+        .{ error.InvalidDomain, rules ++ "DOMAIN-WILDCARD,foo..bar,direct" ++ end },
+        .{ error.InvalidDomain, start ++ "\"sniffing\":{\"skip\":[\"DOMAIN-WILDCARD,bad+*.test\"]}," ++ final },
+        .{ error.InvalidDomain, rules ++ "DOMAIN-WILDCARD,*.bad\\u0007,direct" ++ end },
+        .{ error.InvalidDomain, rules ++ "DOMAIN-WILDCARD," ++ @as([254]u8, @splat('*')) ++ ",direct" ++ end },
         .{ error.InvalidProcessName, rules ++ "PROCESS-NAME,,block" ++ end },
         .{ error.InvalidProcessName, rules ++ "PROCESS-NAME," ++ @as([65]u8, @splat('x')) ++ ",block" ++ end },
         .{ error.InvalidProcessName, rules ++ "PROCESS-NAME,a/b,block" ++ end },
@@ -188,6 +204,97 @@ test "reject incomplete, ambiguous and malformed policies" {
         .{ error.ExtraColumn, rules ++ "NETWORK,tcp,block,x" ++ end },
         .{ error.InvalidGeoSelector, rules ++ "GEOSITE,tag@!,direct" ++ end },
     }) |case| try t.expectError(case[0], config.parse(t.allocator, &arena, t.io, "test", case[1]));
+}
+
+test "mapped IP-CIDR and IP-CIDR6 share IPv4 prefixes with ipcidr sets" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var cfg = try config.parse(t.allocator, &arena, t.io, "mapped",
+        \\{"gateway":{"lan":["a"]},"sniffing":{"skip":["IP-CIDR6,::ffff:203.0.113.7/128"]},
+        \\ "rule_sets":{"v4":{"type":"inline","behavior":"ipcidr","payload":["203.0.113.0/24"]}},
+        \\ "route":{"rules":["IP-CIDR,::ffff:203.0.113.1/120,block","RULE-SET,v4,direct",
+        \\ "IP-CIDR6,::ffff:0:0/96,block","IP-CIDR6,::ffff:0:0/95,direct","MATCH,direct"]}}
+    );
+    defer cfg.deinit();
+    const p = &cfg.policy;
+    try t.expectEqual(0b111, p.matchIp(ip).bits.words[0]);
+    try t.expect(p.matchIp(ip).skip);
+    var other = ip;
+    other.ip.bytes[3] = 8;
+    try t.expect(!p.matchIp(other).skip);
+    other.ip.bytes[2] = 114;
+    try t.expectEqual(0b100, p.matchIp(other).bits.words[0]);
+    const v6 = abi.Address.fromIp(try std.Io.net.IpAddress.parse("::fffe:1:2", 0));
+    try t.expectEqual(0b1000, p.matchIp(v6).bits.words[0]);
+}
+
+test "no-resolve is optional on IP conditions in routes, skip and classical sets" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const cidr = comptime field(1, "\xc0\x00\x02\x00") ++ "\x10\x18";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "geo.dat", .data = field(1, field(1, "test") ++ field(2, cidr)) });
+    var cfg = try fixture(tmp, &arena, "test.json",
+        \\{"gateway":{"lan":["a"],"geoip":"geo.dat"},
+        \\ "sniffing":{"skip":["IP-CIDR,203.0.113.0/24,no-resolve","IP-CIDR6,2001:db8::/32,no-resolve","GEOIP,test,no-resolve"]},
+        \\ "rule_sets":{"s":{"type":"inline","behavior":"classical","payload":[
+        \\ "IP-CIDR6,::ffff:203.0.113.0/120,no-resolve","IP-CIDR,2001:db8::/32,no-resolve","GEOIP,test,no-resolve"]}},
+        \\ "route":{"rules":["IP-CIDR,203.0.113.0/24,block,no-resolve","IP-CIDR6,2001:db8::/32,block,no-resolve",
+        \\ "GEOIP,test,block,no-resolve","RULE-SET,s,direct","MATCH,direct"]}}
+    );
+    defer cfg.deinit();
+    for ([_][]const u8{ "203.0.113.7", "2001:db8::1", "192.0.2.42" }) |addr| {
+        const hits = cfg.policy.matchIp(abi.Address.fromIp(try std.Io.net.IpAddress.parse(addr, 0)));
+        try t.expectEqual(0b11, hits.bits.words[0]);
+        try t.expect(hits.skip);
+    }
+}
+
+test "no-resolve as a target does not split a regex or process name at an embedded comma" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var cfg = try config.parse(t.allocator, &arena, t.io, "target",
+        \\{"gateway":{"wan":["a"]},"outbounds":{
+        \\ "worker":{"type":"socks5","server":"127.0.0.1","port":1080},
+        \\ "2}$":{"type":"socks5","server":"127.0.0.1","port":1081},
+        \\ "no-resolve":{"type":"socks5","server":"127.0.0.1","port":1082}},
+        \\ "route":{"rules":["DOMAIN-REGEX,^a{1,2}$,no-resolve","PROCESS-NAME,app,worker,no-resolve",
+        \\ "PROCESS-NAME,app,block,no-resolve","MATCH,direct"]}}
+    );
+    defer cfg.deinit();
+    const target = try cfg.settings.target("no-resolve");
+    try t.expectEqual(target, try cfg.policy.matchFlow("aa", null, ip, tcp, 443, null, null));
+    for ([_][]const u8{ "app,worker", "app,block" }) |name| {
+        var proc: abi.ProcessName = .{ .bytes = @splat(0) };
+        @memcpy(proc.bytes[0..name.len], name);
+        try t.expectEqual(target, try cfg.policy.matchFlow(null, null, ip, tcp, 443, null, proc));
+    }
+}
+
+test "DOMAIN-WILDCARD matches whole names across labels in routes, skip and classical sets" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var cfg = try config.parse(t.allocator, &arena, t.io, "wildcard",
+        \\{"gateway":{"lan":["a"]},"sniffing":{"skip":["DOMAIN-WILDCARD, BEACONS***.gvt?.com.\t","RULE-SET,s"]},
+        \\ "rule_sets":{"s":{"type":"inline","behavior":"classical","payload":[
+        \\ "DOMAIN-WILDCARD,*-pcdn-*.biliapi.net ","DOMAIN-WILDCARD,*.ad.*.prod.hosts.ooklaserver.net",
+        \\ "DOMAIN-WILDCARD,*-intake-*-datadoghq.com"]}},
+        \\ "route":{"rules":["DOMAIN,beacons.gvt1.com,direct","DOMAIN-WILDCARD, beacons*.gvt?.com , block",
+        \\ "DOMAIN-WILDCARD,qhimgs?.com,block","DOMAIN-WILDCARD,a?b.test,block","RULE-SET,s,block","MATCH,direct"]}}
+    );
+    defer cfg.deinit();
+    const p = &cfg.policy;
+    for ([_][]const u8{
+        "beacons.a.b.GVT1.com.", "QHIMGS9.com", "a.b.test", "a-pcdn-b.biliapi.net", "a.b.ad.c.d.prod.hosts.ooklaserver.net", "x-intake-y-datadoghq.com",
+    }) |name| try t.expectEqual(.block, (try p.matchFlow(name, null, ip, tcp, 443, null, null)).action);
+    for ([_][]const u8{
+        "a.qhimgs1.com", "qhimgs.com", "qhimgs12.com", "qhimgs1xcom", "qhimgs1.com.net", "ad.foo.prod.hosts.ooklaserver.net",
+    }) |name| try t.expectEqual(0, (try p.matchDomain(name)).words[0]);
+    try t.expectEqual(.direct, (try p.matchFlow("beacons.gvt1.com", null, ip, tcp, 443, null, null)).action);
+    try t.expect(try p.shouldSkipSniff("beacons.gvt1.com", ip));
+    try t.expect(try p.shouldSkipSniff("x-pcdn-y.biliapi.net", ip));
+    try t.expect(!try p.shouldSkipSniff("qhimgs1.com", ip));
 }
 
 test "first match across inherited CIDRs, exact, suffix, keyword, ports and protocol" {
@@ -623,6 +730,10 @@ test "RULE-SET validation rejects missing names, nesting, skip violations and co
         .{ error.InvalidSkip, start ++ inline_set ++ "[\"NETWORK,tcp\"]" ++ skip },
         .{ error.InvalidSkip, start ++ inline_set ++ "[\"DST-PORT,22\"]" ++ skip },
         .{ error.InvalidSkip, start ++ inline_set ++ "[\"PROTOCOL,tls\"]" ++ skip },
+        .{ error.ExtraColumn, start ++ inline_set ++ "[\"IP-CIDR,192.0.2.0/24,unknown\"]" ++ end },
+        .{ error.ExtraColumn, start ++ inline_set ++ "[\"DOMAIN-REGEX,foo,no-resolve\"]" ++ end },
+        .{ error.InvalidDomain, start ++ inline_set ++ "[\"DOMAIN-WILDCARD,foo[0-9].test\"]}},\"route\":{\"rules\":[\"MATCH,direct\"]}}" },
+        .{ error.InvalidCidr, start ++ inline_set ++ "[\"IP-CIDR6,::ffff:192.0.2.0/129,no-resolve\"]}},\"route\":{\"rules\":[\"MATCH,direct\"]}}" },
         .{ error.InvalidRuleSet, start ++ inline_set ++ "[]" ++ end },
         .{ error.InvalidRuleSet, start ++ inline_set ++ "[\"NETWORK,tcp\"],\"headers\":{}" ++ end },
         .{ error.InvalidRuleSet, start ++ inline_set ++ "[\"NETWORK,tcp\"],\"size_limit\":64" ++ end },

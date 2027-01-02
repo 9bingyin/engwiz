@@ -116,13 +116,13 @@ expiry_warning: log.Warning = .{},
 epoll_warning: log.Warning = .{},
 upstream_warning: log.Warning = .{},
 
-pub fn init(io: Io, gpa: std.mem.Allocator, settings: *const config.Settings, conf: anyerror!Io.net.HostName.ResolvConf) !Server {
+pub fn init(io: Io, gpa: std.mem.Allocator, settings: *const config.Settings, conf: anyerror!Io.net.HostName.ResolvConf, stop_fd: i32) !Server {
     const dns = settings.dns orelse return .{};
     const upstream = try config.DnsEndpoint.parse(dns.upstream, .upstream);
     return .{
         .io = io,
         .gpa = gpa,
-        .upstream = try @import("resolver.zig").resolve(io, gpa, upstream.address, conf),
+        .upstream = try @import("resolver.zig").resolve(io, gpa, upstream.address, conf, stop_fd),
         .transport = switch (upstream.transport) {
             .udp => .udp,
             .tcp => .tcp,
@@ -345,6 +345,18 @@ test "bootstrap ignores our exact and wildcard UDP listeners but keeps independe
     conf.nameservers_buffer[0] = ip;
     server.excludeListeners(&conf, &.{});
     try t.expectEqual(0, conf.nameservers().len);
+}
+
+test "DNS service cancels a pending upstream name lookup without consuming stop" {
+    const t = std.testing;
+    const Service = @import("service.zig").Service;
+    var cfg: config.Config = undefined;
+    cfg.settings.dns = .{ .upstream = "silent.test:53", .reject_qtypes = &.{} };
+    const stop_fd = try network.descriptor(linux.eventfd(1, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC));
+    defer _ = linux.close(stop_fd);
+    try t.expectError(error.Canceled, Service.initWithResolver(t.io, t.allocator, &cfg, error.NoNameServer, stop_fd));
+    var fds = [_]linux.pollfd{.{ .fd = stop_fd, .events = linux.POLL.IN }};
+    try t.expectEqual(1, try std.posix.poll(&fds, 0));
 }
 
 test "reload duplicates a live listener, gates workers and handles disabled DNS" {

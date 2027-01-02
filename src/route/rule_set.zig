@@ -111,27 +111,67 @@ pub fn item(behavior: Behavior, line: Text, sink: anytype) !void {
     if (value.len == 0 or std.mem.findAny(u8, line, "\r\n\x00") != null) return error.InvalidRule;
     switch (behavior) {
         .domain => try domain(value, sink),
-        .ipcidr => {
-            const pair = std.mem.cutScalar(u8, value, '/') orelse return error.InvalidCidr;
-            for (pair[1]) |c| if (!std.ascii.isDigit(c)) return error.InvalidCidr;
-            const len = std.fmt.parseInt(u8, pair[1], 10) catch return error.InvalidCidr;
-            const ip = try std.Io.net.IpAddress.parse(pair[0], 0);
-            switch (ip) {
-                inline else => |addr| {
-                    if (len > addr.bytes.len * 8) return error.InvalidCidr;
-                    if (addr.bytes.len == 16 and len >= 96) {
-                        if (std.Io.net.Ip4Address.fromIp6(addr)) |v4| return sink.prefix(&v4.bytes, len - 96);
-                    }
-                    try sink.prefix(&addr.bytes, len);
-                },
-            }
-        },
+        .ipcidr => try cidr(value, false, sink),
         .classical => {
-            const kind = std.mem.cutScalar(u8, value, ',') orelse return error.InvalidRule;
-            const process = std.mem.eql(u8, std.mem.trimEnd(u8, kind[0], " \t"), "PROCESS-NAME");
-            try sink.classical(if (process) std.mem.trimStart(u8, line, " \t") else value);
+            if (std.mem.findScalar(u8, value, ',') == null) return error.InvalidRule;
+            try sink.classical(std.mem.trimStart(u8, line, " \t"));
         },
     }
+}
+
+pub fn cidr(value: Text, require_v6: bool, sink: anytype) !void {
+    const pair = std.mem.cutScalar(u8, value, '/') orelse return error.InvalidCidr;
+    for (pair[1]) |c| if (!std.ascii.isDigit(c)) return error.InvalidCidr;
+    const len = std.fmt.parseInt(u8, pair[1], 10) catch return error.InvalidCidr;
+    const ip = try std.Io.net.IpAddress.parse(pair[0], 0);
+    if (require_v6 and ip != .ip6) return error.InvalidCidr;
+    if (ip == .ip6 and !@import("../ip.zig").validCompression(pair[0])) return error.InvalidCidr;
+    switch (ip) {
+        inline else => |addr| {
+            if (len > addr.bytes.len * 8) return error.InvalidCidr;
+            if (addr.bytes.len == 16 and len >= 96) {
+                if (std.Io.net.Ip4Address.fromIp6(addr)) |v4| return sink.prefix(&v4.bytes, len - 96);
+            }
+            try sink.prefix(&addr.bytes, len);
+        },
+    }
+}
+
+fn wildcardPart(w: *std.Io.Writer, part: Text) !void {
+    for (part) |ch| switch (ch) {
+        'a'...'z', 'A'...'Z', '0'...'9', '-', '_' => try w.writeByte(std.ascii.toLower(ch)),
+        '.' => try w.writeAll("\\."),
+        '?' => try w.writeByte('.'),
+        else => return error.InvalidDomain,
+    };
+}
+
+// Unlike domain providers, DOMAIN-WILDCARD spans label boundaries.
+pub fn wildcard(raw: Text, sink: anytype) !void {
+    const name = std.mem.cutSuffix(u8, raw, ".") orelse raw;
+    if (name.len == 0 or name.len >= std.Io.net.HostName.max_len or
+        name[0] == '.' or name[name.len - 1] == '.' or std.mem.find(u8, name, "..") != null)
+        return error.InvalidDomain;
+
+    var buf: [std.Io.net.HostName.max_len * 5 + 4]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try w.writeAll("\\A");
+    var parts = std.mem.splitScalar(u8, name, '*');
+    try wildcardPart(&w, parts.first());
+    while (parts.next()) |part| {
+        if (parts.peek() == null) {
+            try w.writeAll(".*");
+            try wildcardPart(&w, part);
+        } else if (part.len != 0) {
+            // Between stars the earliest match always suffices. Commit to it
+            // so later failures cannot backtrack across all previous stars.
+            try w.writeAll("(?>.*?");
+            try wildcardPart(&w, part);
+            try w.writeByte(')');
+        }
+    }
+    try w.writeAll("\\z");
+    try sink.domain(.regex, w.buffered());
 }
 
 fn domain(value: Text, sink: anytype) !void {
@@ -281,7 +321,7 @@ test "rule set rejects empty updates, broken scalars and invalid items" {
         try t.expectError(error.InvalidYaml, parse(t.allocator, .domain, .yaml, data, 256, &sink));
     for ([_]Text{ "+.", "..example", "+..example", "a*b.example", "a.*b.test", "x..test" }) |line|
         try t.expectError(error.InvalidDomain, item(.domain, line, &sink));
-    for ([_]Text{ "1.2.3.4", "1.2.3.4/33", "::/129", "::/1_0", "::/-1" }) |line|
+    for ([_]Text{ "1.2.3.4", "1.2.3.4/33", "::/129", "::/1_0", "::/-1", "0:0::0:0:0:ffff:c000:201/96" }) |line|
         try t.expectError(error.InvalidCidr, item(.ipcidr, line, &sink));
 }
 

@@ -359,7 +359,7 @@ pub const Settings = struct {
     }
 };
 
-pub fn number(s: Text) !u16 {
+fn number(s: Text) !u16 {
     for (s) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidNumber;
     return std.fmt.parseUnsigned(u16, s, 10);
 }

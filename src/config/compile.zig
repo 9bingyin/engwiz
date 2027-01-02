@@ -13,7 +13,6 @@ const sets = @import("../route/rule_set.zig");
 const Allocator = std.mem.Allocator;
 const schema = @import("schema.zig");
 const RuleSet = schema.RuleSet;
-const number = schema.number;
 const column = schema.column;
 const portRange = schema.portRange;
 
@@ -52,9 +51,29 @@ pub const Config = struct {
     }
 };
 
-const Condition = enum { DOMAIN, @"DOMAIN-SUFFIX", @"DOMAIN-KEYWORD", @"DOMAIN-REGEX", GEOSITE, @"IP-CIDR", @"IP-CIDR6", GEOIP, @"DST-PORT", NETWORK, PROTOCOL, @"PROCESS-NAME", @"RULE-SET", MATCH };
+const Condition = enum { DOMAIN, @"DOMAIN-SUFFIX", @"DOMAIN-KEYWORD", @"DOMAIN-WILDCARD", @"DOMAIN-REGEX", GEOSITE, @"IP-CIDR", @"IP-CIDR6", GEOIP, @"DST-PORT", NETWORK, PROTOCOL, @"PROCESS-NAME", @"RULE-SET", MATCH };
 
 const RuleState = enum { route, matched, skip };
+
+fn ruleParts(line: Text, targets: ?*const Settings) !struct { Condition, Text } {
+    const parts = std.mem.cutScalar(u8, line, ',') orelse return error.MissingColumn;
+    const kind = std.meta.stringToEnum(Condition, try column(parts[0])) orelse return error.InvalidCondition;
+    const body = parts[1];
+    const tail = std.mem.cutScalarLast(u8, body, ',') orelse return .{ kind, body };
+    if (!eql(u8, std.mem.trim(u8, tail[1], " \t"), "no-resolve")) return .{ kind, body };
+    if (targets) |settings| {
+        if (kind == .MATCH) return error.ExtraColumn;
+        if (std.mem.findScalar(u8, tail[0], ',') == null) return .{ kind, body };
+        // Commas belong to the argument when the last column names an outbound.
+        if ((kind == .@"DOMAIN-REGEX" or kind == .@"PROCESS-NAME") and settings.outbounds.contains("no-resolve"))
+            return .{ kind, body };
+    }
+    // Transparent routing already uses the packet's destination IP.
+    return switch (kind) {
+        .@"IP-CIDR", .@"IP-CIDR6", .GEOIP => .{ kind, tail[0] },
+        else => error.ExtraColumn,
+    };
+}
 
 fn argument(kind: Condition, raw: Text) !Text {
     if (kind == .@"PROCESS-NAME") return raw;
@@ -80,9 +99,8 @@ const Sink = struct {
     }
 
     pub fn classical(self: *Sink, line: Text) !void {
-        const parts = std.mem.cutScalar(u8, line, ',') orelse return error.MissingColumn;
-        const kind = std.meta.stringToEnum(Condition, try column(parts[0])) orelse return error.InvalidCondition;
-        try self.condition(kind, try argument(kind, parts[1]));
+        const kind, const body = try ruleParts(line, null);
+        try self.condition(kind, try argument(kind, body));
     }
 
     fn condition(self: *Sink, kind: Condition, value: Text) !void {
@@ -101,17 +119,11 @@ const Sink = struct {
                 };
                 try self.domain(domain_kind, value);
             },
+            .@"DOMAIN-WILDCARD" => try sets.wildcard(value, self),
             .@"DOMAIN-REGEX" => try self.domain(.regex, value),
             .GEOIP => try self.sources.ip.add(self.sources.scratch.allocator(), value, hits),
             .GEOSITE => try self.sources.site.add(self.sources.scratch.allocator(), value, hits),
-            .@"IP-CIDR", .@"IP-CIDR6" => {
-                const cidr = std.mem.cutScalar(u8, value, '/') orelse return error.InvalidCidr;
-                const ip = try std.Io.net.IpAddress.parse(cidr[0], 0);
-                if (kind == .@"IP-CIDR6" and ip != .ip6) return error.InvalidCidr;
-                switch (ip) {
-                    inline else => |addr| try policy.addPrefix(arena, &addr.bytes, try number(cidr[1]), hits),
-                }
-            },
+            .@"IP-CIDR", .@"IP-CIDR6" => try sets.cidr(value, kind == .@"IP-CIDR6", self),
             .@"DST-PORT" => {
                 if (skip) return error.InvalidSkip;
                 const range = try portRange(value);
@@ -139,17 +151,16 @@ const Sink = struct {
 };
 
 fn rule(arena: Allocator, settings: *const Settings, policy: *routing.Policy, sources: *geo.Sources, matches: []routing.Match, line: Text, state: RuleState) !RuleState {
-    const parts = std.mem.cutScalar(u8, line, ',') orelse return error.MissingColumn;
-    const kind = std.meta.stringToEnum(Condition, try column(parts[0])) orelse return error.InvalidCondition;
+    const kind, const body = try ruleParts(line, if (state == .skip) null else settings);
     if (state == .matched) return if (kind == .MATCH) error.DuplicateMatch else error.MatchNotLast;
     const skip = state == .skip;
     if (kind == .MATCH) {
         if (skip) return error.InvalidSkip;
-        policy.fallback = try settings.target(try column(parts[1]));
+        policy.fallback = try settings.target(try column(body));
         return .matched;
     }
-    const pair = if (skip) null else std.mem.cutScalarLast(u8, parts[1], ',') orelse return error.MissingColumn;
-    const value = try argument(kind, if (pair) |p| p[0] else parts[1]);
+    const pair = if (skip) null else std.mem.cutScalarLast(u8, body, ',') orelse return error.MissingColumn;
+    const value = try argument(kind, if (pair) |p| p[0] else body);
     const hits: routing.Match = if (pair) |p| try policy.slot(arena, try settings.target(try column(p[1]))) else .{ .skip = true };
     if (kind == .@"RULE-SET") {
         const index = settings.rule_sets.getIndex(value) orelse return error.UnknownRuleSet;

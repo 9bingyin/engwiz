@@ -16,6 +16,7 @@ pub const Proxy = struct { node: IpAddress, out: *const outbound.Config };
 
 const max_head = 16 * 1024;
 const max_redirects = 5;
+const max_interim_responses = 8;
 
 fn digits(s: []const u8) bool {
     for (s) |c| if (!std.ascii.isDigit(c)) return false;
@@ -178,7 +179,8 @@ fn chunks(r: *Io.Reader, gpa: Allocator, limit: usize) ![]u8 {
 
 fn receive(r: *Io.Reader, gpa: Allocator, limit: usize) !Response {
     var http: std.http.Reader = .{ .in = r, .interface = undefined, .state = .ready, .max_head_len = max_head, .side = .response };
-    while (true) {
+    // Allow one final response after the bounded sequence of 1xx heads.
+    for (0..max_interim_responses + 1) |_| {
         const head = try http.receiveHead();
         if (head.len > max_head) return error.HttpHeadersOversize;
         if (!std.mem.endsWith(u8, head, "\r\n\r\n")) return error.InvalidHeader;
@@ -222,6 +224,7 @@ fn receive(r: *Io.Reader, gpa: Allocator, limit: usize) !Response {
         }
         return .{ .done = try r.allocRemaining(gpa, .limited(limit)) };
     }
+    return error.TooManyInterimResponses;
 }
 
 const Wait = struct {
@@ -460,6 +463,14 @@ test "download distinguishes 304, interim responses, redirects and failed reques
     try testing.expectError(error.UnexpectedStatus, response("HTTP/1.1 101 Switching Protocols\r\n\r\n", 0));
     try testing.expectError(error.MissingLocation, response("HTTP/1.1 302 Found\r\n\r\n", 0));
     try testing.expectError(error.UnexpectedStatus, response("HTTP/1.1 404 Not Found\r\n\r\n", 0));
+}
+
+test "download accepts eight interim responses and rejects a ninth before the final response" {
+    const pair = "HTTP/1.1 102 Processing\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\n";
+    const hints = pair ++ pair ++ pair ++ pair;
+    const cached = try response(hints ++ "HTTP/1.1 304 Not Modified\r\n\r\n", 0);
+    try testing.expect(cached.done == null);
+    try testing.expectError(error.TooManyInterimResponses, response(hints ++ "HTTP/1.1 100 Continue\r\n\r\n", 0));
 }
 
 test "download enforces exact bounds with length, EOF and chunked framing" {

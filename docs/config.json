@@ -119,8 +119,8 @@
     ],
 
     // Conditions (without target action) that bypass sniffing.
-    // Supported: DOMAIN, DOMAIN-SUFFIX, DOMAIN-KEYWORD, DOMAIN-REGEX, GEOSITE,
-    //            IP-CIDR, IP-CIDR6, GEOIP, PROCESS-NAME, RULE-SET.
+    // Supported: DOMAIN, DOMAIN-SUFFIX, DOMAIN-KEYWORD, DOMAIN-WILDCARD,
+    //            DOMAIN-REGEX, GEOSITE, IP-CIDR, IP-CIDR6, GEOIP, PROCESS-NAME, RULE-SET.
     "skip": [
       "DOMAIN-SUFFIX,push.apple.com",
       "GEOIP,telegram",
@@ -166,10 +166,17 @@
   },
 
   // Ordered routing rules; first match wins. Targets: "direct", "block", or an outbound name.
-  // Conditions: DOMAIN, DOMAIN-SUFFIX, DOMAIN-KEYWORD, DOMAIN-REGEX (PCRE2),
+  // Conditions: DOMAIN, DOMAIN-SUFFIX, DOMAIN-KEYWORD, DOMAIN-WILDCARD, DOMAIN-REGEX (PCRE2),
   //             GEOSITE (<tag>[@[!]attr]), IP-CIDR, IP-CIDR6, GEOIP,
   //             DST-PORT (<port|start-end>), NETWORK (tcp|udp),
   //             PROTOCOL (<enabled-sniffer>), PROCESS-NAME, RULE-SET, MATCH.
+  // DOMAIN-WILDCARD matches the whole name ignoring case. '*' matches zero or more
+  // characters (including dots), '?' exactly one. Example: DOMAIN-WILDCARD,beacons*.gvt?.com,block
+  // IP-CIDR, IP-CIDR6 and GEOIP already use the destination IP without resolving names.
+  // Optional lowercase suffix: IP-CIDR,192.0.2.0/24,block,no-resolve in route.rules,
+  // or IP-CIDR,192.0.2.0/24,no-resolve in sniffing.skip and classical rule sets.
+  // In DOMAIN-REGEX and PROCESS-NAME routes, a configured outbound named "no-resolve"
+  // is the target; earlier commas remain part of the argument.
   // The final rule must be `MATCH,<target>`.
   "route": {
     "rules": [

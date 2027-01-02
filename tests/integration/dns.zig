@@ -424,6 +424,35 @@ fn hijack(init: std.process.Init) !void {
     defer socks.deinit();
     const fd = try service.notifySocket(notify);
     defer _ = linux.close(fd);
+    // The VM's default resolver is loopback. Wait for a real query before
+    // signaling, so neither case can pass by stopping before DNS preparation.
+    const pending =
+        \\{"gateway":{"lan":["dns-lan"]},"route":{"rules":["MATCH,direct"]},
+        \\ "dns":{"listen":["127.0.0.1:5353"],"upstream":"silent.test:53"}}
+    ;
+    for ([_]bool{ false, true }) |reload| {
+        const silent = try it.bound(v4(0x7f000001, 53), linux.SOCK.DGRAM);
+        defer _ = linux.close(silent);
+        try cwd.writeFile(io, .{ .sub_path = config, .data = if (reload) plain else pending });
+        var child = try service.launch(init, config, notify);
+        defer child.kill(io);
+        const daemon: service.Daemon = .{ .io = io, .pid = child.id.?, .fd = fd, .config = config };
+        const pidfd = try network.descriptor(linux.pidfd_open(daemon.pid, 0));
+        defer _ = linux.close(pidfd);
+        if (reload) {
+            try daemon.expect("READY=1");
+            try cwd.writeFile(io, .{ .sub_path = config, .data = pending });
+            const start = try service.micros();
+            try check(linux.kill(daemon.pid, .HUP));
+            try daemon.expectReloading(start);
+        }
+        try it.readable(silent);
+        try check(linux.kill(daemon.pid, if (reload) .TERM else .INT));
+        try it.readable(pidfd);
+        try expect((try child.wait(io)).success());
+        if (reload) try daemon.expect("STOPPING=1");
+        try expect(@import("c").if_nametoindex("engwiz-host") == 0);
+    }
     const path = "/tmp/dns.stderr";
     const argv = [_][]const u8{ "/bin/engwiz", "-c", config, "-l", "warn" };
     const Mode = enum { reload, warn, invalid, no_cgroup };
@@ -744,7 +773,7 @@ fn bootstrap(init: std.process.Init) !void {
     const Conf = std.Io.net.HostName.ResolvConf;
     const Worker = struct {
         fn run(io: std.Io, conf: Conf, result: *anyerror!Ip) void {
-            result.* = engwiz.resolver.resolve(io, std.heap.page_allocator, "boot.test:1080", conf);
+            result.* = engwiz.resolver.resolve(io, std.heap.page_allocator, "boot.test:1080", conf, -1);
         }
 
         const Query = struct { peer: linux.sockaddr.in, msg: [27]u8 };

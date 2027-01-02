@@ -406,11 +406,11 @@ pub const Service = struct {
     frozen: bool = false,
 
     pub fn init(io: std.Io, gpa: Allocator, cfg: *const Config) !Service {
-        return initWithResolver(io, gpa, cfg, std.Io.net.HostName.ResolvConf.init(io));
+        return initWithResolver(io, gpa, cfg, std.Io.net.HostName.ResolvConf.init(io), -1);
     }
 
-    pub fn initWithResolver(io: std.Io, gpa: Allocator, cfg: *const Config, conf: anyerror!std.Io.net.HostName.ResolvConf) !Service {
-        return .{ .server = try Server.init(io, gpa, &cfg.settings, conf), .cfg = cfg };
+    pub fn initWithResolver(io: std.Io, gpa: Allocator, cfg: *const Config, conf: anyerror!std.Io.net.HostName.ResolvConf, stop_fd: i32) !Service {
+        return .{ .server = try Server.init(io, gpa, &cfg.settings, conf, stop_fd), .cfg = cfg };
     }
 
     pub fn hijack(self: *const Service) Controller.Hijack {

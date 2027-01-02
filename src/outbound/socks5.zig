@@ -18,14 +18,7 @@ pub const Config = struct {
             if (std.mem.findNone(u8, self.server, "0123456789.") == null) return error.InvalidAddress;
             try net.HostName.validate(self.server);
         };
-        // TODO: Remove once std.Io.net.IpAddress.parse rejects zero-width "::" (accepted in Zig 0.17.1).
-        if (std.mem.find(u8, self.server, "::") != null) {
-            var parts = std.mem.tokenizeScalar(u8, self.server, ':');
-            var groups: usize = 0;
-            while (parts.next() != null) groups += 1;
-            if (std.mem.findScalar(u8, self.server, '.') != null) groups += 1; // IPv4 tail occupies two groups.
-            if (groups >= 8) return error.InvalidAddress;
-        }
+        if (!@import("../ip.zig").validCompression(self.server)) return error.InvalidAddress;
         _ = try self.credentials();
     }
 
