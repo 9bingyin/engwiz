@@ -1,23 +1,36 @@
-{ pkgs, kernels }:
-pkgs.stdenv.mkDerivation (finalAttrs: {
+{
+  lib,
+  stdenv,
+  pkgs,
+  zig,
+  pkg-config,
+  libbpf,
+  pcre2,
+  kernels,
+}:
+stdenv.mkDerivation (finalAttrs: {
   name = "engwiz";
-  src = pkgs.lib.fileset.toSource {
+
+  src = lib.fileset.toSource {
     root = ../.;
-    fileset = pkgs.lib.fileset.unions [
+    fileset = lib.fileset.unions [
       ../build.zig
       ../build.zig.zon
       ../build
       ../src
     ];
   };
+
   nativeBuildInputs = [
-    pkgs.zig.hook
-    pkgs.pkg-config
+    zig.hook
+    pkg-config
   ];
+
   buildInputs = [
-    pkgs.libbpf
-    pkgs.pcre2
+    libbpf
+    pcre2
   ];
+
   dontSetZigDefaultFlags = true;
   zigBuildFlags = [
     "--system"
@@ -26,19 +39,29 @@ pkgs.stdenv.mkDerivation (finalAttrs: {
     "-Dcpu=baseline"
   ];
 
-  passthru = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 {
-    tests = pkgs.lib.genAttrs [ "e2e" "load" ] (
+  passthru.tests = lib.optionalAttrs stdenv.hostPlatform.isx86_64 (
+    lib.genAttrs [ "e2e" "load" ] (
       suite:
       pkgs.linkFarm "engwiz-${suite}" (
-        map ({ name, kernel, ... }: {
-          inherit name;
-          path = import ../tests/nixos/e2e.nix {
-            inherit pkgs kernel;
-            engwiz = finalAttrs.finalPackage;
-            load = suite == "load";
-          };
-        }) kernels
+        map (
+          { name, kernel, ... }:
+          {
+            inherit name;
+            path = import ../tests/nixos/e2e.nix {
+              inherit pkgs kernel;
+              engwiz = finalAttrs.finalPackage;
+              load = suite == "load";
+            };
+          }
+        ) kernels
       )
-    );
+    )
+  );
+
+  meta = {
+    description = "eBPF Network Gateway Written in Zig";
+    license = lib.licenses.gpl3Plus;
+    mainProgram = "engwiz";
+    platforms = lib.platforms.linux;
   };
 })

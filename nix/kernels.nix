@@ -1,11 +1,6 @@
 { pkgs }:
-let
-  names = [
-    "linux"
-    "linux_latest"
-    "linux_testing"
-  ];
-  add =
+builtins.foldl'
+  (
     groups: name:
     let
       kernel = pkgs.${name};
@@ -20,6 +15,11 @@ let
           inherit name kernel;
           aliases = [ name ];
         }
-      ];
-in
-builtins.foldl' add [ ] names
+      ]
+  )
+  [ ]
+  [
+    "linux"
+    "linux_latest"
+    "linux_testing"
+  ]

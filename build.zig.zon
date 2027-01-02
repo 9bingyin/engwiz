@@ -1,7 +1,7 @@
 .{
     .name = .engwiz,
     .fingerprint = 0x3c590fc58ed88fb7,
-    .version = "0.1.0",
+    .version = "0.0.0",
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .bpf = .{
@@ -26,5 +26,5 @@
             .lazy = true,
         },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "build", "src" },
+    .paths = .{ "LICENSE", "build.zig", "build.zig.zon", "build", "src" },
 }
